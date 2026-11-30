@@ -29,7 +29,9 @@ come from ``slot``.
 
 from __future__ import annotations
 
+import weakref
 from collections import deque
+from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
@@ -41,7 +43,7 @@ from .host_weights import get_global_host_weight_store
 from .slot_remap import resolve_runtime_host_slot
 
 _H2D_OP_LIBRARY = torch.library.Library("magi", "FRAGMENT")
-_H2D_LOAD_SCHEMA = "h2d_load(Tensor shard, int slot, int max_inflight_bytes=0) -> Tensor"
+_H2D_LOAD_SCHEMA = "h2d_load(Tensor shard, int slot) -> Tensor"
 
 
 @lru_cache(maxsize=1)
@@ -56,63 +58,87 @@ def get_h2d_stream() -> torch.cuda.Stream:
     return torch.cuda.Stream()
 
 
-class _InflightLoads:
-    """The H2D loads the host has issued and the device may not have finished, oldest first."""
+@dataclass(frozen=True)
+class _RetiredLoadEntry:
+    compute_release_event: torch.cuda.Event
+    load_done_event: torch.cuda.Event
+
+    def is_completed(self) -> bool:
+        return self.compute_release_event.query() and self.load_done_event.query()
+
+    def synchronize(self) -> None:
+        self.compute_release_event.synchronize()
+        self.load_done_event.synchronize()
+
+
+class _RetiredLoads:
+    """Host-freed H2D loads whose device work may not have finished, oldest first."""
 
     def __init__(self) -> None:
-        self._loads: deque[tuple[torch.cuda.Event, int]] = deque()
-        self.nbytes = 0
+        self._entries: deque[_RetiredLoadEntry] = deque()
 
-    def add(self, done: torch.cuda.Event, nbytes: int, cap: int) -> None:
-        """Track a load, then drop the finished ones and wait for the oldest while more than *cap* bytes remain.
+    def __len__(self) -> int:
+        return len(self._entries)
 
-        The newest load is never waited on: waiting for the copy just issued would drain the device's queue.
-        """
-        self._loads.append((done, nbytes))
-        self.nbytes += nbytes
-        while len(self._loads) > 1 and (self.nbytes > cap or self._loads[0][0].query()):
-            oldest, size = self._loads.popleft()
-            oldest.synchronize()
-            self.nbytes -= size
+    def wait_before_alloc(self) -> None:
+        while self._entries and self._entries[0].is_completed():
+            self._entries.popleft()
+        # Keep the newest retired load unsynchronized so the host can enqueue the next consumer before blocking.
+        while len(self._entries) > 1:
+            self._entries.popleft().synchronize()
 
-
-_INFLIGHT_LOADS = _InflightLoads()
+    def record_retired_load(self, *, compute_stream: torch.cuda.Stream, load_done_event: torch.cuda.Event) -> None:
+        compute_release_event = compute_stream.record_event()
+        self._entries.append(_RetiredLoadEntry(compute_release_event=compute_release_event, load_done_event=load_done_event))
 
 
-def _h2d_load(shard: torch.Tensor, slot: int, max_inflight_bytes: int = 0) -> torch.Tensor:
+_RETIRED_LOADS = _RetiredLoads()
+
+
+def _h2d_load(shard: torch.Tensor, slot: int) -> torch.Tensor:
     # Resident slots copy from the device; other slots copy from pinned host storage.
     slot = resolve_runtime_host_slot(slot)
     store = get_global_host_weight_store()
     copy_source = store.validated_copy_source(shard=shard, slot=slot)
-    # Allocate on the consuming compute stream;
-    # record_stream below prevents reuse while the H2D stream is still writing.
-    loaded_weight = torch.empty(copy_source.shape, dtype=copy_source.dtype, device=shard.device)
-
     if store.is_resident(slot):
         # D2D runs on the compute stream without a Work; wait_tensor is then a no-op.
         # Keep a separate output: Inductor may reuse a fallback output's storage,
         # so aliasing the parameter would let a later kernel overwrite its weights.
+        loaded_weight = torch.empty(copy_source.shape, dtype=copy_source.dtype, device=shard.device)
         loaded_weight.copy_(copy_source)
         return loaded_weight
+
+    # Wait for the oldest host-freed loads before allocating so the caching allocator can reuse their blocks.
+    _RETIRED_LOADS.wait_before_alloc()
+    compute_stream = torch.cuda.current_stream(shard.device)
+    # Allocate on the consuming compute stream;
+    # record_stream below prevents reuse while the H2D stream is still writing.
+    loaded_weight = torch.empty(copy_source.shape, dtype=copy_source.dtype, device=shard.device)
 
     copy_stream = get_h2d_stream()
     # loaded_weight may reuse a block the compute stream freed before its kernel finishes;
     # the H2D stream must wait for the compute stream before writing it.
-    copy_stream.wait_stream(torch.cuda.current_stream())
+    copy_stream.wait_stream(compute_stream)
     with torch.cuda.stream(copy_stream):
         loaded_weight.copy_(copy_source, non_blocking=True)
         load_done_event = torch.cuda.Event()
         load_done_event.record(copy_stream)
     loaded_weight.record_stream(copy_stream)
-    # Bound how far the host runs ahead: record_stream holds each buffer until the device is past its free.
-    if max_inflight_bytes:
-        _INFLIGHT_LOADS.add(load_done_event, loaded_weight.nbytes, max_inflight_bytes)
+    if loaded_weight.nbytes > 0:
+        # Tracking storage retirement leaves live hoisted loads unthrottled until their last view is dropped.
+        finalizer = weakref.finalize(
+            loaded_weight.untyped_storage(),
+            _RETIRED_LOADS.record_retired_load,
+            compute_stream=compute_stream,
+            load_done_event=load_done_event,
+        )
+        finalizer.atexit = False
     # The registry takes ownership of the Work.
     _c10d._register_work(loaded_weight, EventWork(load_done_event))
     return loaded_weight
 
 
-def _h2d_load_meta(shard: torch.Tensor, slot: int, max_inflight_bytes: int = 0) -> torch.Tensor:
+def _h2d_load_meta(shard: torch.Tensor, slot: int) -> torch.Tensor:
     return torch.empty_like(shard)
 
 
