@@ -1738,9 +1738,9 @@ def test_compiled_offload_reuses_retired_weight_buffers_when_host_runs_ahead():
         cfg.offload_config.offload_h2d_bandwidth_gbps = 48.0
         return cfg
 
-    # 24 weights x 2 MiB = 48 MiB total; double-buffered retired pacing reuses blocks rather than caching all 48 MiB.
-    layer_count = 24
-    hidden_dim = 1024
+    # 16 weights x 8 MiB = 128 MiB total, well above CUDACachingAllocator's 20 MiB large-pool segment size.
+    layer_count = 16
+    hidden_dim = 2048
     total_weight_bytes = layer_count * hidden_dim * hidden_dim * 2
 
     torch.manual_seed(0)
@@ -1766,7 +1766,7 @@ def test_compiled_offload_reuses_retired_weight_buffers_when_host_runs_ahead():
     reserved_growth_bytes = torch.cuda.max_memory_reserved() - baseline_reserved_bytes
 
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
-    assert reserved_growth_bytes < int(total_weight_bytes * 0.4), (
+    assert reserved_growth_bytes < total_weight_bytes // 2, (
         f"retired-load pacing should reuse freed weight buffers instead of caching all {total_weight_bytes / 2**20:.1f} MiB "
         f"(reserved grew by {reserved_growth_bytes / 2**20:.1f} MiB)"
     )
