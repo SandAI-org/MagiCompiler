@@ -850,6 +850,86 @@ def test_h2d_load_paces_retired_loads_without_throttling_live_loads(monkeypatch)
 
 
 @requires_cuda
+def test_h2d_load_coalesces_same_wave_retirements_and_keeps_latest_load_event(monkeypatch):
+    """Multi-tensor ops free several offloaded tensors together; they must coalesce into one wave without draining the GPU."""
+    from magi_compiler.passes.weight_offload.runtime import h2d_op
+
+    weights = [torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16) for _ in range(4)]
+    expected = [w.clone() for w in weights]
+    slots = [_park_weight_in_host_store(w) for w in weights]
+    synchronized_events = []
+    recorded_copy_events = []
+    original_synchronize = torch.cuda.Event.synchronize
+    original_record = torch.cuda.Event.record
+
+    def observe_synchronize(event):
+        synchronized_events.append(event)
+        return original_synchronize(event)
+
+    def observe_record(event, stream=None):
+        if stream is h2d_op.get_h2d_stream():
+            recorded_copy_events.append(event)
+        return original_record(event, stream)
+
+    monkeypatch.setattr(torch.cuda.Event, "synchronize", observe_synchronize)
+    monkeypatch.setattr(torch.cuda.Event, "record", observe_record)
+
+    warmup_out = h2d_op.H2D_LOAD(weights[0], slots[0])
+    _WAIT_TENSOR_OP(warmup_out)
+    _ = warmup_out.clone()
+    del warmup_out
+    torch.cuda.synchronize()
+    synchronized_events.clear()
+    recorded_copy_events.clear()
+
+    tracker = h2d_op._RetiredLoads()
+    monkeypatch.setattr(h2d_op, "_RETIRED_LOADS", tracker)
+
+    torch.cuda._sleep(500_000_000)
+    live_outputs = [h2d_op.H2D_LOAD(weight, slot) for weight, slot in zip(weights, slots)]
+    first_wave_latest_copy_event = recorded_copy_events[1]
+
+    # Retire two tensors from the same consumer op in reverse load order before the next allocation.
+    _WAIT_TENSOR_OP(live_outputs[0])
+    _WAIT_TENSOR_OP(live_outputs[1])
+    wave_one_copies = [live_outputs[0].clone(), live_outputs[1].clone()]
+    live_outputs[1] = None
+    live_outputs[0] = None
+    assert len(tracker) == 1 and not synchronized_events
+
+    # Subsequent hoisted allocations must leave the single coalesced wave unsynchronized.
+    unblocked_first = h2d_op.H2D_LOAD(weights[0], slots[0])
+    unblocked_second = h2d_op.H2D_LOAD(weights[1], slots[1])
+    assert len(tracker) == 1 and not synchronized_events
+
+    # Retiring a second multi-tensor wave paces the next allocation by synchronizing wave 1 only.
+    _WAIT_TENSOR_OP(live_outputs[2])
+    _WAIT_TENSOR_OP(live_outputs[3])
+    wave_two_copies = [live_outputs[2].clone(), live_outputs[3].clone()]
+    live_outputs[2] = None
+    live_outputs[3] = None
+    assert len(tracker) == 2 and not synchronized_events
+
+    paced_output = h2d_op.H2D_LOAD(weights[2], slots[2])
+    assert len(synchronized_events) == 2
+    assert first_wave_latest_copy_event in synchronized_events
+    assert len(tracker) == 1
+
+    for out, want in [
+        (wave_one_copies[0], expected[0]),
+        (wave_one_copies[1], expected[1]),
+        (wave_two_copies[0], expected[2]),
+        (wave_two_copies[1], expected[3]),
+    ]:
+        torch.testing.assert_close(out, want)
+    for out, want in [(unblocked_first, expected[0]), (unblocked_second, expected[1]), (paced_output, expected[2])]:
+        _WAIT_TENSOR_OP(out)
+        torch.testing.assert_close(out, want)
+    del unblocked_first, unblocked_second, paced_output
+    torch.cuda.synchronize()
+
+
+@requires_cuda
 def test_h2d_load_meta_kernel_preserves_layout():
     """Inductor traces the op with fake tensors; a wrong meta shape shows up as a
     lowering error far away from here."""

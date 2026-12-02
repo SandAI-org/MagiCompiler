@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import weakref
 from collections import deque
-from dataclasses import dataclass
 from functools import lru_cache
 
 import torch
@@ -58,38 +57,86 @@ def get_h2d_stream() -> torch.cuda.Stream:
     return torch.cuda.Stream()
 
 
-@dataclass(frozen=True)
-class _RetiredLoadEntry:
-    compute_release_event: torch.cuda.Event
-    load_done_event: torch.cuda.Event
+class _RetiredLoadWave:
+    """Loads retired since the previous H2D allocation, tracked by the latest event on each stream."""
+
+    def __init__(self) -> None:
+        self._compute_release_events: dict[torch.cuda.Stream, torch.cuda.Event] = {}
+        self._load_done_events: dict[torch.cuda.Stream, tuple[int, torch.cuda.Event]] = {}
+
+    def record(
+        self,
+        *,
+        compute_stream: torch.cuda.Stream,
+        compute_release_event: torch.cuda.Event,
+        copy_stream: torch.cuda.Stream,
+        load_order: int,
+        load_done_event: torch.cuda.Event,
+    ) -> None:
+        # Later retirements on the same compute stream strictly dominate earlier ones.
+        self._compute_release_events[compute_stream] = compute_release_event
+        # Tensors may be freed out of load order; keep the highest load_order per copy stream.
+        previous = self._load_done_events.get(copy_stream)
+        if previous is None or load_order > previous[0]:
+            self._load_done_events[copy_stream] = (load_order, load_done_event)
 
     def is_completed(self) -> bool:
-        return self.compute_release_event.query() and self.load_done_event.query()
+        return all(event.query() for event in self._compute_release_events.values()) and all(
+            event.query() for _, event in self._load_done_events.values()
+        )
 
     def synchronize(self) -> None:
-        self.compute_release_event.synchronize()
-        self.load_done_event.synchronize()
+        for event in self._compute_release_events.values():
+            event.synchronize()
+        for _, event in self._load_done_events.values():
+            event.synchronize()
 
 
 class _RetiredLoads:
-    """Host-freed H2D loads whose device work may not have finished, oldest first."""
+    """Host-freed H2D loads grouped into retirement waves between allocations, oldest first."""
 
     def __init__(self) -> None:
-        self._entries: deque[_RetiredLoadEntry] = deque()
+        self._sealed_waves: deque[_RetiredLoadWave] = deque()
+        self._pending_wave: _RetiredLoadWave | None = None
+        self._next_load_order: int = 0
 
     def __len__(self) -> int:
-        return len(self._entries)
+        return len(self._sealed_waves) + (1 if self._pending_wave is not None else 0)
+
+    def next_load_order(self) -> int:
+        load_order = self._next_load_order
+        self._next_load_order += 1
+        return load_order
 
     def wait_before_alloc(self) -> None:
-        while self._entries and self._entries[0].is_completed():
-            self._entries.popleft()
-        # Keep the newest retired load unsynchronized so the host can enqueue the next consumer before blocking.
-        while len(self._entries) > 1:
-            self._entries.popleft().synchronize()
+        if self._pending_wave is not None:
+            self._sealed_waves.append(self._pending_wave)
+            self._pending_wave = None
+        while self._sealed_waves and self._sealed_waves[0].is_completed():
+            self._sealed_waves.popleft()
+        # Keep the newest retirement wave unsynchronized so a multi-tensor consumer op
+        # does not drain the GPU queue on the very next H2D allocation.
+        while len(self._sealed_waves) > 1:
+            self._sealed_waves.popleft().synchronize()
 
-    def record_retired_load(self, *, compute_stream: torch.cuda.Stream, load_done_event: torch.cuda.Event) -> None:
+    def record_retired_load(
+        self,
+        *,
+        compute_stream: torch.cuda.Stream,
+        copy_stream: torch.cuda.Stream,
+        load_order: int,
+        load_done_event: torch.cuda.Event,
+    ) -> None:
         compute_release_event = compute_stream.record_event()
-        self._entries.append(_RetiredLoadEntry(compute_release_event=compute_release_event, load_done_event=load_done_event))
+        if self._pending_wave is None:
+            self._pending_wave = _RetiredLoadWave()
+        self._pending_wave.record(
+            compute_stream=compute_stream,
+            compute_release_event=compute_release_event,
+            copy_stream=copy_stream,
+            load_order=load_order,
+            load_done_event=load_done_event,
+        )
 
 
 _RETIRED_LOADS = _RetiredLoads()
@@ -108,7 +155,7 @@ def _h2d_load(shard: torch.Tensor, slot: int) -> torch.Tensor:
         loaded_weight.copy_(copy_source)
         return loaded_weight
 
-    # Wait for the oldest host-freed loads before allocating so the caching allocator can reuse their blocks.
+    # Wait for the oldest host-freed wave before allocating so the caching allocator can reuse its blocks.
     _RETIRED_LOADS.wait_before_alloc()
     compute_stream = torch.cuda.current_stream(shard.device)
     # Allocate on the consuming compute stream;
@@ -119,6 +166,7 @@ def _h2d_load(shard: torch.Tensor, slot: int) -> torch.Tensor:
     # loaded_weight may reuse a block the compute stream freed before its kernel finishes;
     # the H2D stream must wait for the compute stream before writing it.
     copy_stream.wait_stream(compute_stream)
+    load_order = _RETIRED_LOADS.next_load_order()
     with torch.cuda.stream(copy_stream):
         loaded_weight.copy_(copy_source, non_blocking=True)
         load_done_event = torch.cuda.Event()
@@ -130,6 +178,8 @@ def _h2d_load(shard: torch.Tensor, slot: int) -> torch.Tensor:
             loaded_weight.untyped_storage(),
             _RETIRED_LOADS.record_retired_load,
             compute_stream=compute_stream,
+            copy_stream=copy_stream,
+            load_order=load_order,
             load_done_event=load_done_event,
         )
         finalizer.atexit = False
