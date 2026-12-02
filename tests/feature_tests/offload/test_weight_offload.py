@@ -483,6 +483,47 @@ def test_a_failed_host_registration_is_not_downgraded(monkeypatch):
         host_memory_pool.HostMemPool(pinned=True).alloc(shape=(host_memory_pool.EXACT_PINNED_MIN_BYTES,), dtype=torch.uint8)
 
 
+def test_a_refused_pin_with_pageable_fallback_stays_pageable(monkeypatch):
+    """With pageable_fallback a refused pin returns pageable storage and clears the runtime's error once; later
+    fallback requests skip the pin, and a request without the fallback still raises."""
+    from magi_compiler.passes.weight_offload.runtime import host_memory_pool
+
+    original_empty = torch.empty
+    pin_attempts, clears = [], []
+
+    def fail_pinned(*args, pin_memory=False, **kwargs):
+        if pin_memory:
+            pin_attempts.append(args)
+            raise RuntimeError("pinned allocation failed")
+        return original_empty(*args, pin_memory=False, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fail_pinned)
+    monkeypatch.setattr(host_memory_pool, "_clear_runtime_error", lambda: clears.append(True))
+    pool = host_memory_pool.HostMemPool(pinned=True, slab_bytes=1024)
+    first = pool.alloc(shape=(8,), dtype=torch.float32, pageable_fallback=True)
+    second = pool.alloc(shape=(2, 2), dtype=torch.float32, pageable_fallback=True)
+
+    assert not first.is_pinned() and first.shape == (8,) and second.shape == (2, 2)
+    assert len(pin_attempts) == 1 and len(clears) == 1
+    assert pool.pageable_bytes == 12 * 4
+    with pytest.raises(RuntimeError, match="pinned allocation failed"):
+        pool.alloc(shape=(8,), dtype=torch.float32)
+
+
+@requires_cuda
+def test_clearing_a_refused_registration_keeps_the_next_kernel_launch_clean():
+    """A refused cudaHostRegister leaves its error for the next launch check to raise unless it is cleared."""
+    from magi_compiler.passes.weight_offload.runtime import host_memory_pool
+
+    device_tensor = torch.ones(4, device="cuda")
+    already_pinned = torch.empty(1 << 20, dtype=torch.uint8).pin_memory()
+    error = torch.cuda.cudart().cudaHostRegister(already_pinned.data_ptr(), 1 << 20, 0)
+    assert error != torch.cuda.cudart().cudaError.success
+
+    host_memory_pool._clear_runtime_error()
+    assert (device_tensor * 2).sum().item() == 8
+
+
 @requires_cuda
 def test_many_shards_share_one_pinned_slab():
     """The sixteen small same-dtype shards share one backing pinned slab."""

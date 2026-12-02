@@ -78,11 +78,16 @@ def classify_deferred_host_weight_sharing(
 
 
 def materialize_deferred_host_weights(
-    example_inputs: Sequence[Any], *, host_weight_sharing: HostWeightSharing, region_label: str
+    example_inputs: Sequence[Any],
+    *,
+    host_weight_sharing: HostWeightSharing,
+    region_label: str,
+    pageable_fallback: bool = False,
 ) -> None:
     """Complete every deferred slot of the models whose weights this compiled graph reads.
 
     Unless ``host_weight_sharing`` is "off", this is a collective over WORLD on every compile.
+    With ``pageable_fallback``, private host copies whose pins the driver refuses stay pageable.
     """
     store = get_global_host_weight_store()
     graph_input_slots = _host_slots_of_graph_inputs(example_inputs=example_inputs, store=store)
@@ -92,7 +97,9 @@ def materialize_deferred_host_weights(
     resident_slots = [slot for slot in pending_slots if store.is_resident(slot)]
     offloaded_slots = [slot for slot in pending_slots if not store.is_resident(slot)]
     if host_weight_sharing == "off":
-        host_copy_bytes = _complete_with_private_host_copies(store=store, offloaded_slots=offloaded_slots)
+        host_copy_bytes = _complete_with_private_host_copies(
+            store=store, offloaded_slots=offloaded_slots, pageable_fallback=pageable_fallback
+        )
     else:
         host_copy_bytes = _complete_with_shared_host_copies(
             store=store,
@@ -102,6 +109,7 @@ def materialize_deferred_host_weights(
             offloaded_slots=offloaded_slots,
             host_weight_sharing=host_weight_sharing,
             region_label=region_label,
+            pageable_fallback=pageable_fallback,
         )
     # Last: a shared region's writer may still have needed these CPU originals.
     for slot in resident_slots:
@@ -116,6 +124,12 @@ def materialize_deferred_host_weights(
         host_copy_bytes.private_bytes / 2**20,
         host_copy_bytes.shared_bytes / 2**20,
     )
+    if store.pageable_host_bytes:
+        magi_logger.warning(
+            "host offload: %.1f MiB of this rank's private host copies are pageable, their pins refused; "
+            "their host-to-device copies are synchronous",
+            store.pageable_host_bytes / 2**20,
+        )
 
 
 def _release_host_memory() -> None:
@@ -145,19 +159,25 @@ def _any_rank_has_pending_slots(*, has_pending_slots: bool, host_weight_sharing:
     return rank_sync.any_rank_has_flag(has_pending_slots)
 
 
-def _copy_into_private_host_buffer(*, store: HostWeightStore, slot: int) -> torch.Tensor:
+def _copy_into_private_host_buffer(*, store: HostWeightStore, slot: int, pageable_fallback: bool) -> torch.Tensor:
     cpu_original = store.pending_source(slot)
     host_buffer = store.reserve_host_buffer(
-        shape=cpu_original.shape, dtype=cpu_original.dtype, parameter_name=store.parameter_name(slot)
+        shape=cpu_original.shape,
+        dtype=cpu_original.dtype,
+        parameter_name=store.parameter_name(slot),
+        pageable_fallback=pageable_fallback,
     )
     host_buffer.copy_(cpu_original)
     return host_buffer
 
 
-def _complete_with_private_host_copies(*, store: HostWeightStore, offloaded_slots: Sequence[int]) -> _HostCopyBytes:
+def _complete_with_private_host_copies(
+    *, store: HostWeightStore, offloaded_slots: Sequence[int], pageable_fallback: bool
+) -> _HostCopyBytes:
     # One slot at a time, so a CPU original in anonymous memory is freed before the next copy.
     for slot in offloaded_slots:
-        store.complete_pending_slot_in_host_buffer(slot, _copy_into_private_host_buffer(store=store, slot=slot))
+        host_buffer = _copy_into_private_host_buffer(store=store, slot=slot, pageable_fallback=pageable_fallback)
+        store.complete_pending_slot_in_host_buffer(slot, host_buffer)
     return _HostCopyBytes(private_bytes=sum(store.slot_bytes(slot) for slot in offloaded_slots), shared_bytes=0)
 
 
@@ -197,6 +217,7 @@ def _complete_with_shared_host_copies(
     offloaded_slots: Sequence[int],
     host_weight_sharing: HostWeightSharing,
     region_label: str,
+    pageable_fallback: bool,
 ) -> _HostCopyBytes:
     """Offer every weight some rank keeps on the host, so a group shares it even where it is resident on a few ranks.
     Private copies follow the last round: no collective comes after them, so a local failure cannot strand peers."""
@@ -211,7 +232,9 @@ def _complete_with_shared_host_copies(
         sharing_scope=host_weight_sharing,
     )
     if parking_plan is None:
-        return _complete_with_private_host_copies(store=store, offloaded_slots=offloaded_slots)
+        return _complete_with_private_host_copies(
+            store=store, offloaded_slots=offloaded_slots, pageable_fallback=pageable_fallback
+        )
     offloaded_slot_by_key = {key: slot for key, slot in offered_slot_by_key.items() if not store.is_resident(slot)}
     shared_bytes = 0
     with intra_op_threads(parking_plan.parking_threads):
@@ -224,7 +247,9 @@ def _complete_with_shared_host_copies(
                     offloaded_slot_by_key=offloaded_slot_by_key,
                 )
     still_pending_slots = [slot for slot in offloaded_slots if store.is_pending(slot)]
-    private_bytes = _complete_with_private_host_copies(store=store, offloaded_slots=still_pending_slots).private_bytes
+    private_bytes = _complete_with_private_host_copies(
+        store=store, offloaded_slots=still_pending_slots, pageable_fallback=pageable_fallback
+    ).private_bytes
     return _HostCopyBytes(private_bytes=private_bytes, shared_bytes=shared_bytes)
 
 
