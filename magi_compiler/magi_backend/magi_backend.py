@@ -815,6 +815,7 @@ class MagiBackend:
                 example_inputs=example_inputs,
                 host_weight_sharing=offload_config.offload_host_weight_sharing,
                 region_label=self.model_tag,
+                pageable_fallback=offload_config.offload_pageable_host_fallback,
             )
 
         self._called_once = True

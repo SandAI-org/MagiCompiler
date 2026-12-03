@@ -266,6 +266,15 @@ class OffloadConfig(BaseModel):
             "Env var: MAGI_COMPILE_OFFLOAD_CONFIG__DEFER_HOST_MATERIALIZATION."
         ),
     )
+    offload_pageable_host_fallback: bool = Field(
+        False,
+        description=(
+            "With defer_host_materialization: when the driver refuses to page-lock a rank-private host copy (its "
+            "lockable host memory used up), keep that copy and every later one pageable instead of failing the "
+            "compile. Pageable copies load synchronously, so off unless a node cannot pin all its offloaded weights. "
+            "Env var: MAGI_COMPILE_OFFLOAD_CONFIG__OFFLOAD_PAGEABLE_HOST_FALLBACK."
+        ),
+    )
     offload_max_device_weight_mib: int = Field(
         0,
         ge=0,
