@@ -23,16 +23,25 @@ reservation of host RAM.  Paged suits data that is only staged on the host.
 
 The pool hands out views and never frees one individually; ``reset`` drops
 everything at once.  What a region holds, and who reads it, is the caller's.
+
+A pinned pool raises when the driver refuses a pin, unless the request asks for
+``pageable_fallback``: a node's driver may page-lock less host memory than the
+offloaded weights need (8x Hygon BW1000: ~470 GiB, a rank-shared region counted
+once per rank that registers it).
 """
 
 from __future__ import annotations
 
+import ctypes
 import mmap
+import os
 import weakref
 from dataclasses import dataclass
 from typing import Sequence
 
 import torch
+
+from magi_compiler.utils import magi_logger
 
 SLAB_BYTES = 1 << 30
 """Default cap on one slab (1 GiB).
@@ -71,6 +80,27 @@ def _unregister_host_memory(address: int) -> None:
     torch.cuda.cudart().cudaHostUnregister(address)
 
 
+_RUNTIME_LIBRARY_PREFIXES = ("libcudart.so", "libamdhip64.so", "libgalaxyhip.so")
+
+
+def _clear_runtime_error() -> None:
+    """Reset the last error a refused pin leaves in the runtime, which the next kernel launch check would raise.
+
+    torch binds no cudaGetLastError, so it is called in every runtime library the process has loaded.
+    """
+    name = "hipGetLastError" if torch.version.hip else "cudaGetLastError"
+    try:
+        with open("/proc/self/maps") as maps:
+            paths = {fields[5] for fields in map(str.split, maps) if len(fields) >= 6}
+    except OSError:
+        return
+    for path in sorted(paths):
+        if os.path.basename(path).startswith(_RUNTIME_LIBRARY_PREFIXES):
+            get_last_error = getattr(ctypes.CDLL(path), name, None)
+            if get_last_error is not None:
+                get_last_error()
+
+
 def _exact_pinned_region(nbytes: int) -> torch.Tensor:
     """``nbytes`` of page-aligned anonymous memory, page-locked with cudaHostRegister.
 
@@ -94,7 +124,8 @@ class _Slab:
 class HostMemPool:
     """Bump allocator over host slabs, one dtype per slab, pinned or paged.
 
-    Pinned allocation failures propagate; pageable storage requires ``pinned=False``.
+    Pinned allocation failures propagate unless a request asks for ``pageable_fallback``; once a pin is refused,
+    every later fallback request is served pageable without trying to pin again.
     """
 
     def __init__(self, pinned: bool = True, slab_bytes: int = SLAB_BYTES, align_bytes: int = ALIGN_BYTES) -> None:
@@ -102,26 +133,53 @@ class HostMemPool:
         self._slab_bytes = slab_bytes
         self._align_bytes = align_bytes
         self._slabs: list[_Slab] = []
+        self._pageable_pool: HostMemPool | None = None
+        self._pin_refused = False
+        self._pageable_bytes = 0
 
     @property
     def pinned(self) -> bool:
         return self._pinned
 
+    @property
+    def pageable_bytes(self) -> int:
+        """Bytes a pinned pool handed out pageable because a pin was refused."""
+        return self._pageable_bytes
+
     def reset(self) -> None:
         """Forget every slab.  Regions already handed out keep theirs alive."""
         self._slabs.clear()
+        self._pageable_pool = None
+        self._pin_refused = False
+        self._pageable_bytes = 0
 
-    def alloc(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
+    def alloc(self, shape: Sequence[int], dtype: torch.dtype, *, pageable_fallback: bool = False) -> torch.Tensor:
         """An uninitialized host region of ``shape`` and ``dtype``.
 
         Returns a *view* into a slab.  Views keep the slab alive, so the slab
         list is only there to make the reservation explicit and resettable.
+        With ``pageable_fallback`` a refused pin returns pageable memory, whose
+        host-to-device copies are synchronous, instead of raising.
         """
         shape = tuple(int(d) for d in shape)
         numel = 1
         for d in shape:
             numel *= d
-        return self._allocate_slab_region(numel=numel, dtype=dtype).view(shape)
+        if not (pageable_fallback and self._pinned):
+            return self._allocate_slab_region(numel=numel, dtype=dtype).view(shape)
+        if not self._pin_refused:
+            try:
+                return self._allocate_slab_region(numel=numel, dtype=dtype).view(shape)
+            except RuntimeError as error:
+                _clear_runtime_error()
+                self._pin_refused = True
+                magi_logger.warning(
+                    "host pool: %s; this and every later fallback request take pageable host memory", error
+                )
+        if self._pageable_pool is None:
+            self._pageable_pool = HostMemPool(pinned=False, slab_bytes=self._slab_bytes, align_bytes=self._align_bytes)
+        self._pageable_bytes += numel * dtype.itemsize
+        return self._pageable_pool.alloc(shape, dtype)
 
     def _allocate_slab_region(self, numel: int, dtype: torch.dtype) -> torch.Tensor:
         align_numel = max(1, self._align_bytes // dtype.itemsize)

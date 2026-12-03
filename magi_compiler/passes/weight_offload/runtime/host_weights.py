@@ -114,16 +114,24 @@ class HostWeightStore:
                 "artifact replayed in a fresh process, or reset() between compile and run."
             ) from None
 
-    def reserve_host_buffer(self, shape: Sequence[int], dtype: torch.dtype, parameter_name: str = "") -> torch.Tensor:
-        """Reserve pinned host storage that a checkpoint loader can fill directly.
+    def reserve_host_buffer(
+        self, shape: Sequence[int], dtype: torch.dtype, parameter_name: str = "", *, pageable_fallback: bool = False
+    ) -> torch.Tensor:
+        """Reserve pinned host storage that a checkpoint loader can fill directly; pageable if the pin is
+        refused and ``pageable_fallback`` is set.
         No slot is created until ``bind_host_buffer`` pairs it with a CUDA stand-in."""
-        host_buffer = self._pool.alloc(shape, dtype)
+        host_buffer = self._pool.alloc(shape, dtype, pageable_fallback=pageable_fallback)
         magi_logger.debug(
             "host offload: reserved %.1f MiB of pinned host memory for %s",
             host_buffer.numel() * host_buffer.element_size() / 2**20,
             parameter_name,
         )
         return host_buffer
+
+    @property
+    def pageable_host_bytes(self) -> int:
+        """Bytes of host buffers left pageable because their pins were refused."""
+        return self._pool.pageable_bytes
 
     def bind_host_buffer(self, host_buffer: torch.Tensor, device_standin: torch.Tensor, parameter_name: str = "") -> int:
         """Pair a filled host buffer with a storage-free device tensor.  Returns its slot.
