@@ -37,7 +37,11 @@ from magi_compiler.magi_depyf.timeline import observe_lifecycle, observe_lifecyc
 from magi_compiler.offload.offload_warpper import OffloadWrapper, is_python_scalar_input, mark_python_scalar_inputs
 from magi_compiler.passes import CustomJointGraphPartitionFn, FullGraphPassManager, PostGradPassManager, pass_context
 from magi_compiler.passes.snode_utils import waits_follow_their_collectives
-from magi_compiler.passes.weight_offload import OffloadCache, materialize_deferred_host_weights
+from magi_compiler.passes.weight_offload import (
+    OffloadCache,
+    classify_deferred_host_weight_sharing,
+    materialize_deferred_host_weights,
+)
 from magi_compiler.utils import compilation_counter, compute_code_hash, compute_graph_hash, compute_hash, magi_logger
 from magi_compiler.utils.visualize import save_fx_graph_visualization
 
@@ -104,7 +108,9 @@ class CompilerManager:
         return self.compiler.hash
 
     @contextmanager
-    def compile_context(self, runtime_shape: int | None = None, graph_index: int | None = None):
+    def compile_context(
+        self, runtime_shape: int | None = None, graph_index: int | None = None, expect_restart_analysis: bool = False
+    ):
         """Provide compilation context for the duration of compilation to set
         any torch global properties we want to scope to a single Inductor
         compilation (e.g. pass context)."""
@@ -120,7 +126,7 @@ class CompilerManager:
         with (
             torch_cache_context,
             observe_lifecycle_context("pass_context", runtime_shape=runtime_shape, subgraph_index=graph_index),
-            pass_context(runtime_shape, graph_index),
+            pass_context(runtime_shape, graph_index, expect_restart_analysis),
         ):
             yield
 
@@ -199,7 +205,21 @@ class CompilerManager:
             self.cache.clear()
             self._remaining_restart_skips = {}
             if self.compile_config.assert_cache_hit:
-                raise RuntimeError(f"MAGI_COMPILE_ASSERT_CACHE_HIT: {reason}. Re-bake the compile cache.")
+                raise RuntimeError(
+                    f"MAGI_COMPILE_ASSERT_CACHE_HIT: {self._unbaked_cache_dir() or reason}. Re-bake the compile cache."
+                )
+
+    def _unbaked_cache_dir(self) -> str | None:
+        """Why nothing can hit when no bake wrote this hash's directory, else None.
+
+        Every lookup misses there, and the first one (the host_slots sidecar, or a subgraph's index entry) would
+        otherwise be reported as the cause."""
+        if self.cache_file_path.exists():
+            return None
+        return (
+            f"no compile cache under {self.cache_dir}: nothing was baked under this hash, which covers the compile and "
+            "Inductor configs, the device name, the torch build, the traced code, and the graph and its inputs"
+        )
 
     @observe_lifecycle("compiler_manager_load")
     def load(self, graph: fx.GraphModule, example_inputs: list[Any], cache_entry: CacheEntry) -> Callable | None:
@@ -260,8 +280,11 @@ class CompilerManager:
         if compiled_graph is not None:
             return compiled_graph
 
+        expect_restart_analysis = False
         if self.compile_config.assert_cache_hit:
             if cache_entry not in self.cache:
+                if unbaked := self._unbaked_cache_dir():
+                    raise RuntimeError(f"MAGI_COMPILE_ASSERT_CACHE_HIT: {unbaked}. Re-bake the compile cache.")
                 raise RuntimeError(
                     f"MAGI_COMPILE_ASSERT_CACHE_HIT: cache miss for runtime_shape={runtime_shape} "
                     f"graph_index={graph_index}. The pre-baked compile cache does not cover this subgraph."
@@ -277,15 +300,22 @@ class CompilerManager:
             # Fall through to normal compile path: standalone_compile will trigger
             # TensorifyScalarRestartAnalysis (same as bake), dynamo re-traces, and
             # on retry load() succeeds (graph shape matches cached artifact).
+            expect_restart_analysis = True
 
         # Step2: Compile the graph
         key = f"artifact_shape_{runtime_shape}_subgraph_{graph_index}"
 
-        with self.compile_context(runtime_shape, graph_index):
+        with self.compile_context(runtime_shape, graph_index, expect_restart_analysis):
             compiled_graph, cache_handle = self.compiler.compile(
                 graph, example_inputs, inductor_compile_config, runtime_shape, key
             )
             assert compiled_graph is not None, "Failed to compile the graph"
+        if expect_restart_analysis:
+            # An Inductor cache hit skips the post-grad passes, so the PostGradPassManager check never ran.
+            raise RuntimeError(
+                f"MAGI_COMPILE_ASSERT_CACHE_HIT: expected a restart-analysis replay for runtime_shape={runtime_shape} "
+                f"graph_index={graph_index} but the compile returned without restarting."
+            )
 
         # Step3: Store the artifact in the cache
         self._maybe_store_cache_entry(cache_entry, cache_handle, runtime_shape, key)
@@ -767,6 +797,15 @@ class MagiBackend:
         compilation_counter.num_piecewise_capturable_graphs_seen += len(submod_names_to_compile)
         magi_logger.info(f"Piecewise modules waiting for compilation: {submod_names_to_compile}")
 
+        offload_config = self.compile_config.offload_config
+        if offload_config.graph_weight_offload and offload_config.defer_host_materialization:
+            # Classify host-shared vs rank-private weights before placement selects residents.
+            classify_deferred_host_weight_sharing(
+                example_inputs=example_inputs,
+                host_weight_sharing=offload_config.offload_host_weight_sharing,
+                region_label=self.model_tag,
+            )
+
         # Compile piecewise submodules with symbolic shapes
         # NOTE: `tensorify_python_scalars` pass triggers dynamo recapture by raising `TensorifyScalarRestartAnalysis` error.
         # So that we need to update `_called_once` after all compilation is done.
@@ -775,7 +814,6 @@ class MagiBackend:
             split_gm, self.compiler_manager, submod_names_to_compile, self.compile_config, self.inductor_compile_config
         ).run(*example_inputs)
 
-        offload_config = self.compile_config.offload_config
         if offload_config.graph_weight_offload and offload_config.defer_host_materialization:
             # Placement has fixed the resident weights, and Dynamo runs the graph on real inputs right after.
             materialize_deferred_host_weights(

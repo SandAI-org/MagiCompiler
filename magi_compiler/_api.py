@@ -28,7 +28,7 @@ from unittest.mock import patch
 import torch
 from torch import distributed as dist
 from torch import nn
-from torch._dynamo.symbolic_convert import InliningInstructionTranslator
+from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
 from magi_compiler.accelerator import PLATFORM, pin_memory_in_place
 from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, triton_cache_dump_path
@@ -501,6 +501,15 @@ def _compilation_context(state: MagiCompileState):
     (a full snapshot-restore), which also catches any implicit config
     mutations made by Dynamo internals during compilation.
 
+    Float specializations: ``TensorifyState`` is emptied on entry and on exit.
+    A ``TensorifyScalarRestartAnalysis`` records the float inputs to specialize
+    by symbol name ("zf0", ...) and Dynamo leaves them set once that compile
+    succeeds; every later frame names its floats from "zf0" again, so a stale
+    entry specializes them on the first attempt and skips the restart. Ranks
+    whose compile histories differ would then take different compile paths
+    (skip-and-recompile vs restart-and-load) and pair the collectives inside
+    compilation across those paths.
+
     Tracing hooks:
     - _hijack_inline_call: collect traced Python source files for
       compilation cache invalidation.
@@ -523,24 +532,25 @@ def _compilation_context(state: MagiCompileState):
         patch.object(torch._dynamo.config, "force_nn_module_property_static_shapes", False),
         patch.object(torch._dynamo.config, "enable_aot_compile", True),
         _hijack_inline_call_to_collect_traced_files(state),
-        patch.dict(
-            os.environ,
-            {
-                "TORCHINDUCTOR_CACHE_DIR": (_inductor_cache_dump_path).as_posix(),
-                "TRITON_CACHE_DIR": (_triton_cache_dump_path).as_posix(),
-                # Enable Triton autotune result disk cache.  With
-                # autotune_at_compile_time=False, autotuning runs on the first
-                # forward pass.  This flag persists the selected configs as
-                # .autotune.json in TRITON_CACHE_DIR (which points to
-                # persistent AFS).  Subsequent cold starts (verify pods) read
-                # the cached results and skip benchmarking entirely,
-                # eliminating ~3-5 min first-forward overhead.
-                "TRITON_CACHE_AUTOTUNING": "1",
-            },
-        ),
+        # Scope only the cache env vars; patch.dict(os.environ, ...) clears and restores the whole environ on exit,
+        # wiping unrelated env vars set by lazy imports during compilation.
+        envs.set_env_var("TORCHINDUCTOR_CACHE_DIR", _inductor_cache_dump_path.as_posix()),
+        envs.set_env_var("TRITON_CACHE_DIR", _triton_cache_dump_path.as_posix()),
+        # Enable Triton autotune result disk cache.  With
+        # autotune_at_compile_time=False, autotuning runs on the first
+        # forward pass.  This flag persists the selected configs as
+        # .autotune.json in TRITON_CACHE_DIR (which points to
+        # persistent AFS).  Subsequent cold starts (verify pods) read
+        # the cached results and skip benchmarking entirely,
+        # eliminating ~3-5 min first-forward overhead.
+        envs.set_env_var("TRITON_CACHE_AUTOTUNING", "1"),
         explain_compilation(_debug_dump_path.as_posix()),
     ):
-        yield
+        TensorifyState.clear()
+        try:
+            yield
+        finally:
+            TensorifyState.clear()
 
 
 # Collect all relevant files traced by Dynamo, re-compile the model when any of these files change.

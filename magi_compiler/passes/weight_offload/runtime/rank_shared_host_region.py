@@ -23,6 +23,7 @@ An allocation-time ENOSPC keeps that chunk's weights private."""
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import mmap
 import os
@@ -101,6 +102,7 @@ class SharedHostChunk:
     def __init__(self, *, plan: SharedHostParkingPlan, chunk: _Chunk) -> None:
         self.is_writer = dist.get_rank() == plan.writer_rank
         self.is_shared = chunk.nbytes > 0
+        self.group_size = plan.group_size if self.is_shared else 1
         self.weight_names = tuple(chunk.slice_by_weight_name)
         self._plan = plan
         self._chunk = chunk
@@ -172,12 +174,17 @@ class SharedHostChunk:
 @dataclass(frozen=True)
 class SharedHostParkingPlan:
     writer_rank: int
+    group_size: int
     chunks: tuple[_Chunk, ...]
     round_count: int
     region_label: str
     numa_policy: _NumaPolicy | None
     parking_threads: int
     gloo_group: dist.ProcessGroup
+
+    @property
+    def shared_weight_names(self) -> frozenset[str]:
+        return frozenset(name for chunk in self.chunks for name in chunk.slice_by_weight_name)
 
     def open_chunk(self, round_index: int) -> SharedHostChunk:
         """Every rank, every round: groups with fewer chunks than ``round_count`` take part with an empty one."""
@@ -216,6 +223,7 @@ def plan_shared_host_parking(
     host_rank_count = sum(plan_input.hostname == local_plan_input.hostname for plan_input in plan_input_by_rank)
     return SharedHostParkingPlan(
         writer_rank=local_group_plan.ranks[0],
+        group_size=len(local_group_plan.ranks),
         chunks=local_group_plan.chunks,
         round_count=round_count,
         region_label=region_label,
@@ -316,8 +324,26 @@ def _plan_group_chunks(group_plan_inputs: list[_RankPlanInput]) -> tuple[_Chunk,
     return tuple(chunks)
 
 
+# <linux/memfd.h>
+_MFD_CLOEXEC = 0x0001
+
+
+def _memfd_create(name: str) -> int:
+    """A close-on-exec memfd. A Python built against a glibc older than 2.27 (conda's 2.17 sysroot, as some vendor
+    images ship) has no ``os.memfd_create``; the running glibc's ``memfd_create`` makes the same call."""
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name, os.MFD_CLOEXEC)
+    memfd_create = ctypes.CDLL(None, use_errno=True).memfd_create
+    memfd_create.argtypes, memfd_create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+    file_descriptor = memfd_create(name.encode(), _MFD_CLOEXEC)
+    if file_descriptor < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return file_descriptor
+
+
 def _create_shared_memory_file(*, region_label: str, nbytes: int, numa_policy: _NumaPolicy | None) -> int:
-    file_descriptor = os.memfd_create(f"magi_offload_{region_label}", os.MFD_CLOEXEC)
+    file_descriptor = _memfd_create(f"magi_offload_{region_label}")
     try:
         page_policy = (
             nullcontext()

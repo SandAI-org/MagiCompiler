@@ -774,6 +774,160 @@ def test_wait_tensor_is_what_synchronizes_the_load():
 
 
 @requires_cuda
+def test_h2d_load_paces_retired_loads_without_throttling_live_loads(monkeypatch):
+    """Live hoisted loads stay unthrottled; only storage-freed loads enter the retired queue and pace future allocations."""
+    from magi_compiler.passes.weight_offload.runtime import h2d_op
+
+    # 1 MiB per weight shard.
+    weights = [torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16) for _ in range(5)]
+    expected = [w.clone() for w in weights]
+    slots = [_park_weight_in_host_store(w) for w in weights]
+    synchronized_events = []
+    original_synchronize = torch.cuda.Event.synchronize
+
+    def observe_synchronize(event):
+        synchronized_events.append(event)
+        return original_synchronize(event)
+
+    monkeypatch.setattr(torch.cuda.Event, "synchronize", observe_synchronize)
+
+    # Warm up the H2D copy stream and clone kernel before timing-sensitive stream sleeps.
+    warmup_out = h2d_op.H2D_LOAD(weights[0], slots[0])
+    _WAIT_TENSOR_OP(warmup_out)
+    _ = warmup_out.clone()
+    del warmup_out
+    torch.cuda.synchronize()
+    synchronized_events.clear()
+
+    tracker = h2d_op._RetiredLoads()
+    monkeypatch.setattr(h2d_op, "_RETIRED_LOADS", tracker)
+
+    # Hold the compute and load streams behind a ~250 ms sleep so no device event finishes while the host queues work.
+    sleep_cycles = 500_000_000
+    torch.cuda._sleep(sleep_cycles)
+    live_outputs = [h2d_op.H2D_LOAD(weight, slot) for weight, slot in zip(weights, slots)]
+    assert len(tracker) == 0 and not synchronized_events, "live hoisted loads must never block the host"
+
+    # A view shares the underlying storage, so dropping the original tensor must not retire the load early.
+    # Avoid host syncs (like assert_close) here so the sleep keeps every device event pending.
+    first_view = live_outputs[0].view(-1)
+    _WAIT_TENSOR_OP(live_outputs[0])
+    first_copy = first_view.view_as(expected[0]).clone()
+    live_outputs[0] = None
+    assert len(tracker) == 0
+    del first_view
+    assert len(tracker) == 1 and not synchronized_events
+
+    # With only one retired load, the next allocation leaves it unsynchronized so the host does not drain the queue.
+    unblocked_output = h2d_op.H2D_LOAD(weights[0], slots[0])
+    assert len(tracker) == 1 and not synchronized_events
+
+    # Retiring a second load puts 2 entries in the queue; the next allocation synchronizes the oldest while keeping the newest.
+    _WAIT_TENSOR_OP(live_outputs[1])
+    second_copy = live_outputs[1].clone()
+    live_outputs[1] = None
+    assert len(tracker) == 2
+    paced_output = h2d_op.H2D_LOAD(weights[1], slots[1])
+    assert (
+        len(synchronized_events) == 2
+    ), "must synchronize compute_release_event and load_done_event of the oldest retired load"
+    assert len(tracker) == 1
+
+    _WAIT_TENSOR_OP(unblocked_output)
+    _WAIT_TENSOR_OP(paced_output)
+    torch.testing.assert_close(first_copy, expected[0])
+    torch.testing.assert_close(second_copy, expected[1])
+    torch.testing.assert_close(unblocked_output, expected[0])
+    torch.testing.assert_close(paced_output, expected[1])
+    del unblocked_output, paced_output
+    for out, want in zip(live_outputs[2:], expected[2:]):
+        _WAIT_TENSOR_OP(out)
+        torch.testing.assert_close(out, want)
+    live_outputs.clear()
+    torch.cuda.synchronize()
+
+
+@requires_cuda
+def test_h2d_load_coalesces_same_wave_retirements_and_keeps_latest_load_event(monkeypatch):
+    """Multi-tensor ops free several offloaded tensors together; they must coalesce into one wave without draining the GPU."""
+    from magi_compiler.passes.weight_offload.runtime import h2d_op
+
+    weights = [torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16) for _ in range(4)]
+    expected = [w.clone() for w in weights]
+    slots = [_park_weight_in_host_store(w) for w in weights]
+    synchronized_events = []
+    recorded_copy_events = []
+    original_synchronize = torch.cuda.Event.synchronize
+    original_record = torch.cuda.Event.record
+
+    def observe_synchronize(event):
+        synchronized_events.append(event)
+        return original_synchronize(event)
+
+    def observe_record(event, stream=None):
+        if stream is h2d_op.get_h2d_stream():
+            recorded_copy_events.append(event)
+        return original_record(event, stream)
+
+    monkeypatch.setattr(torch.cuda.Event, "synchronize", observe_synchronize)
+    monkeypatch.setattr(torch.cuda.Event, "record", observe_record)
+
+    warmup_out = h2d_op.H2D_LOAD(weights[0], slots[0])
+    _WAIT_TENSOR_OP(warmup_out)
+    _ = warmup_out.clone()
+    del warmup_out
+    torch.cuda.synchronize()
+    synchronized_events.clear()
+    recorded_copy_events.clear()
+
+    tracker = h2d_op._RetiredLoads()
+    monkeypatch.setattr(h2d_op, "_RETIRED_LOADS", tracker)
+
+    torch.cuda._sleep(500_000_000)
+    live_outputs = [h2d_op.H2D_LOAD(weight, slot) for weight, slot in zip(weights, slots)]
+    first_wave_latest_copy_event = recorded_copy_events[1]
+
+    # Retire two tensors from the same consumer op in reverse load order before the next allocation.
+    _WAIT_TENSOR_OP(live_outputs[0])
+    _WAIT_TENSOR_OP(live_outputs[1])
+    wave_one_copies = [live_outputs[0].clone(), live_outputs[1].clone()]
+    live_outputs[1] = None
+    live_outputs[0] = None
+    assert len(tracker) == 1 and not synchronized_events
+
+    # Subsequent hoisted allocations must leave the single coalesced wave unsynchronized.
+    unblocked_first = h2d_op.H2D_LOAD(weights[0], slots[0])
+    unblocked_second = h2d_op.H2D_LOAD(weights[1], slots[1])
+    assert len(tracker) == 1 and not synchronized_events
+
+    # Retiring a second multi-tensor wave paces the next allocation by synchronizing wave 1 only.
+    _WAIT_TENSOR_OP(live_outputs[2])
+    _WAIT_TENSOR_OP(live_outputs[3])
+    wave_two_copies = [live_outputs[2].clone(), live_outputs[3].clone()]
+    live_outputs[2] = None
+    live_outputs[3] = None
+    assert len(tracker) == 2 and not synchronized_events
+
+    paced_output = h2d_op.H2D_LOAD(weights[2], slots[2])
+    assert len(synchronized_events) == 2
+    assert first_wave_latest_copy_event in synchronized_events
+    assert len(tracker) == 1
+
+    for out, want in [
+        (wave_one_copies[0], expected[0]),
+        (wave_one_copies[1], expected[1]),
+        (wave_two_copies[0], expected[2]),
+        (wave_two_copies[1], expected[3]),
+    ]:
+        torch.testing.assert_close(out, want)
+    for out, want in [(unblocked_first, expected[0]), (unblocked_second, expected[1]), (paced_output, expected[2])]:
+        _WAIT_TENSOR_OP(out)
+        torch.testing.assert_close(out, want)
+    del unblocked_first, unblocked_second, paced_output
+    torch.cuda.synchronize()
+
+
+@requires_cuda
 def test_h2d_load_meta_kernel_preserves_layout():
     """Inductor traces the op with fake tensors; a wrong meta shape shows up as a
     lowering error far away from here."""
@@ -1661,6 +1815,70 @@ def test_graph_weight_offload_refuses_split_graphs_before_parking_anything():
     with pytest.raises(ValueError, match="requires disable_graph_split=True"):
         magi_compile(module, config_patch=patch, dynamic_arg_dims={"x": 0})
     assert get_offload_state(module) is None
+
+
+@requires_cuda
+@pytest.mark.usefixtures("no_process_group")
+def test_compiled_offload_reuses_retired_weight_buffers_when_host_runs_ahead():
+    """Retired-load pacing must bound cached H2D weight blocks when a whole-model graph runs ahead of the GPU."""
+    from magi_compiler import magi_compile
+    from magi_compiler.config import CompileMode, CudaGraphMode
+
+    class _DeepLinearStack(torch.nn.Module):
+        def __init__(self, layer_count: int, hidden_dim: int) -> None:
+            super().__init__()
+            self.layers = torch.nn.ModuleList(
+                [torch.nn.Linear(hidden_dim, hidden_dim, bias=False, dtype=torch.bfloat16) for _ in range(layer_count)]
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                x = layer(x) * (1.0 / (x.shape[-1] ** 0.5))
+            return x
+
+    def patch(cfg):
+        cfg.compile_mode = CompileMode.MAGI_COMPILE
+        cfg.cudagraph_mode = CudaGraphMode.NONE
+        cfg.disable_graph_split = True
+        cfg.disable_cache = True
+        cfg.fsdp_config.cost_mode = "analytical"
+        cfg.offload_config.graph_weight_offload = True
+        cfg.offload_config.offload_min_shard_mib = 0
+        cfg.offload_config.offload_h2d_bandwidth_gbps = 48.0
+        return cfg
+
+    # 16 weights x 8 MiB = 128 MiB total, well above CUDACachingAllocator's 20 MiB large-pool segment size.
+    layer_count = 16
+    hidden_dim = 2048
+    total_weight_bytes = layer_count * hidden_dim * hidden_dim * 2
+
+    torch.manual_seed(0)
+    reference = _DeepLinearStack(layer_count=layer_count, hidden_dim=hidden_dim).eval()
+    module = _DeepLinearStack(layer_count=layer_count, hidden_dim=hidden_dim).eval()
+    module.load_state_dict(reference.state_dict())
+    expected = reference.cuda()(torch.ones(16, hidden_dim, device="cuda", dtype=torch.bfloat16)).cpu()
+    del reference
+
+    compiled_module = magi_compile(module, config_patch=patch, dynamic_arg_dims={"x": 0}).cuda()
+    inputs = torch.ones(16, hidden_dim, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        _ = compiled_module(inputs)
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    baseline_reserved_bytes = torch.cuda.memory_reserved()
+
+    torch.cuda._sleep(500_000_000)
+    with torch.no_grad():
+        actual = compiled_module(inputs)
+    torch.cuda.synchronize()
+    reserved_growth_bytes = torch.cuda.max_memory_reserved() - baseline_reserved_bytes
+
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-2, atol=1e-2)
+    assert reserved_growth_bytes < total_weight_bytes // 2, (
+        f"retired-load pacing should reuse freed weight buffers instead of caching all {total_weight_bytes / 2**20:.1f} MiB "
+        f"(reserved grew by {reserved_growth_bytes / 2**20:.1f} MiB)"
+    )
 
 
 @requires_cuda
