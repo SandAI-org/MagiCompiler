@@ -1,0 +1,14 @@
+feat(musa): let a custom op declare the collective it issues inside its body
+
+The single-collective guard reads the scheduler's own predicates, so it sees
+nothing of a collective a custom op issues from inside its body -- athena's
+gaga4_window_dsa_attn_cp all-to-alls its heads across the CP group behind what
+Inductor lowers as an ordinary fallback kernel. Registering the op
+issues_collective puts it back in the guard's view: it drains the collectives
+still in the air before the op talks to its peers, and leaves nothing of its
+own behind, being done by the time it returns.
+
+Found while measuring FSDP bucketing on the S5000, where MCCL takes the
+coalesced all-gather and runs it 1.74x faster than the same shards one at a
+time, yet all 8 ranks of the 400B base then stop in that all-to-all. The note
+on coalesced_all_gather says so now: it was never the op that hung.

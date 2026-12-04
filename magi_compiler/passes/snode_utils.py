@@ -24,6 +24,8 @@ import torch
 from torch._inductor import ir
 from torch._inductor.scheduler import BaseSchedulerNode, FusedSchedulerNode, GroupedSchedulerNode
 from torch._inductor.utils import contains_collective, contains_wait, is_collective
+
+from magi_compiler.config import get_compile_config
 from torch._inductor.virtualized import V
 
 
@@ -143,12 +145,25 @@ def is_multi_output(snode: BaseSchedulerNode) -> bool:
     return isinstance(snode.node, ir.MultiOutput)
 
 
+def issues_opaque_collective(snode: BaseSchedulerNode) -> bool:
+    """A custom op registered ``issues_collective``: it exchanges bytes with peers inside its own body, which the
+    scheduler cannot see, so nothing but the registration says a collective must not still be in flight across it."""
+    names = get_compile_config().custom_collective_ops
+    return bool(names) and any(
+        isinstance(node, ir.ExternKernel) and node.op_overload is not None and node.op_overload.name() in names
+        for node in iter_ir_nodes(snode)
+    )
+
+
 def one_collective_in_flight(snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
     """Reorder pass that drains a collective's waits before the next collective starts, so no two are ever in
     flight while compute still hides the one that is.
 
     Pinning each wait to its own collective would buy the same safety and cancel every overlap the FSDP reorder
     placed; here a wait only ever moves earlier, so it never crosses a reader of the buffer it waits on.
+
+    A custom op that issues its collective inside its own body (``issues_collective``) drains the ones in flight the
+    same way, and leaves nothing of its own behind: it is done talking to its peers by the time it returns.
     """
     waits = [snode for snode in snodes if contains_wait(snode)]
     unpacks = [snode for snode in snodes if is_multi_output(snode)]
@@ -166,12 +181,14 @@ def one_collective_in_flight(snodes: list[BaseSchedulerNode]) -> list[BaseSchedu
     for snode in snodes:
         if snode in done:
             continue
-        if contains_collective(snode):
+        launches = contains_collective(snode)
+        if launches or issues_opaque_collective(snode):
             order += pending
             done.update(pending)
+            pending = []
         order.append(snode)
         done.add(snode)
-        if contains_collective(snode):
+        if launches:
             pending = to_drain(snode, done)
     return order
 

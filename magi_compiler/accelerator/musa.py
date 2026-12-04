@@ -24,7 +24,11 @@ class MusaPlatform(Platform):
     # Under the default "global" mode torch_musa fails every capture, even a bare ``x * 2``.
     graph_capture_error_mode = "relaxed"
     runtime_pointwise_autotune = False
-    # MCCL hangs on all_gather_into_tensor_coalesced; keep FSDP weight gathers unbucketed (plain all_gather works).
+    # MCCL takes the coalesced all-gather itself, and 1.74x faster than the same shards one at a time (16x
+    # 4096x4096 bf16 on 8 cards: 18.1 against 31.4 ms). What it cannot take is the bucket those gathers become
+    # against a collective the scheduler never sees: with bucketing on, all 8 ranks of the 400B base stop in the
+    # all-to-all inside athena's gaga4_window_dsa_attn_cp and MCCL finishes neither, which is this card having no
+    # concurrent_collectives. Unbucketed gathers are small enough to stay out of its way.
     coalesced_all_gather = False
     concurrent_collectives = False
 

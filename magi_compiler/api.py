@@ -201,6 +201,7 @@ def magi_register_custom_op(
     backward_fn: Callable | None = None,
     is_compute_sensitive: bool = False,
     is_subgraph_boundary: bool = False,
+    issues_collective: bool = False,
     materialize_inputs: Callable | None = None,
 ):
     """
@@ -233,6 +234,10 @@ def magi_register_custom_op(
             ops are prioritised for saving rather than recomputing.
         is_subgraph_boundary: Split the FX graph at this op during compilation.
             Each sub-graph between boundary ops is compiled independently.
+        issues_collective: marks this operator as talking to peer GPUs inside
+            its own body (an all-to-all, a gather). The scheduler sees only a
+            fallback kernel, so on a platform that cannot keep two collectives
+            in flight this is what makes it drain the ones still in the air.
         materialize_inputs: Optional hook with the **same signature as the op**.
             MagiCompiler generic-realizes every argument, then calls
             ``fn(*args, **kwargs)``. Use this to rebuild value-dependent metadata
@@ -318,5 +323,6 @@ def magi_register_custom_op(
         backward_fn=backward_fn,
         is_compute_sensitive=is_compute_sensitive,
         is_subgraph_boundary=is_subgraph_boundary,
+        issues_collective=issues_collective,
         materialize_inputs=materialize_inputs,
     )

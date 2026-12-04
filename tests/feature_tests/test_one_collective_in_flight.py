@@ -32,6 +32,7 @@ def stub_kinds(monkeypatch):
     monkeypatch.setattr(snode_utils, "contains_collective", lambda s: s.kind == "comm")
     monkeypatch.setattr(snode_utils, "contains_wait", lambda s: s.kind == "wait")
     monkeypatch.setattr(snode_utils, "is_multi_output", lambda s: s.kind == "unpack")
+    monkeypatch.setattr(snode_utils, "issues_opaque_collective", lambda s: s.kind == "opaque_comm")
 
 
 def test_a_wait_moves_ahead_of_the_next_collective_and_no_further(monkeypatch):
@@ -74,4 +75,20 @@ def test_a_wait_the_collectives_result_reaches_through_an_unpack_is_drained_too(
         "a2a_unpack",
         "a2a_wait",
         "gather",
+    ]
+
+
+def test_a_custom_op_that_collectives_inside_its_body_drains_the_ones_in_flight(monkeypatch):
+    stub_kinds(monkeypatch)
+    # The scheduler sees a plain fallback kernel, so only its ``issues_collective`` registration says the gather
+    # must not still be running when it talks to its peers.
+    order = [
+        FakeSnode("gather", "comm"),
+        FakeSnode("attn_a2a", "opaque_comm", ["gather"]),
+        FakeSnode("gather_wait", "wait", ["gather"]),
+    ]
+    assert [s.name for s in snode_utils.one_collective_in_flight(order)] == [
+        "gather",
+        "gather_wait",
+        "attn_a2a",
     ]

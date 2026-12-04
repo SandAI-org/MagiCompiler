@@ -462,6 +462,13 @@ class CompileConfig(BaseSettings):
             "Each sub-graph between two splitting ops is compiled independently by Inductor."
         ),
     )
+    custom_collective_ops: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Custom operator names whose body talks to peer GPUs (an all-to-all, a gather) without the scheduler "
+            "seeing a collective. Platforms that cannot keep two collectives in flight drain for them as well."
+        ),
+    )
     disable_graph_split: bool = Field(
         False,
         description=(
