@@ -28,9 +28,14 @@ class FakeSnode:
         return {self.name}
 
 
-def test_a_wait_moves_ahead_of_the_next_collective_and_no_further(monkeypatch):
+def stub_kinds(monkeypatch):
     monkeypatch.setattr(snode_utils, "contains_collective", lambda s: s.kind == "comm")
     monkeypatch.setattr(snode_utils, "contains_wait", lambda s: s.kind == "wait")
+    monkeypatch.setattr(snode_utils, "is_multi_output", lambda s: s.kind == "unpack")
+
+
+def test_a_wait_moves_ahead_of_the_next_collective_and_no_further(monkeypatch):
+    stub_kinds(monkeypatch)
     a2a, gather, mm = FakeSnode("a2a", "comm"), FakeSnode("gather", "comm"), FakeSnode("mm", "compute")
     # A wait on a collective launched by an earlier graph has nothing to drain and stays put.
     upstream_wait = FakeSnode("upstream_wait", "wait", ["graph_input"])
@@ -51,4 +56,22 @@ def test_a_wait_moves_ahead_of_the_next_collective_and_no_further(monkeypatch):
         "mm",
         "upstream_wait",
         "gather_wait",
+    ]
+
+
+def test_a_wait_the_collectives_result_reaches_through_an_unpack_is_drained_too(monkeypatch):
+    stub_kinds(monkeypatch)
+    # A custom collective hands its result to its wait through a MultiOutput, so the wait never names the collective.
+    order = [
+        FakeSnode("a2a", "comm"),
+        FakeSnode("gather", "comm"),
+        FakeSnode("a2a_unpack", "unpack", ["a2a"]),
+        FakeSnode("a2a_wait", "wait", ["a2a_unpack"]),
+    ]
+    # Matching the wait by the collective's own buffer would miss it and leave both collectives in flight.
+    assert [s.name for s in snode_utils.one_collective_in_flight(order)] == [
+        "a2a",
+        "a2a_unpack",
+        "a2a_wait",
+        "gather",
     ]
