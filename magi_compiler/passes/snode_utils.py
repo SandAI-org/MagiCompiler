@@ -138,19 +138,25 @@ def is_compute(snode: BaseSchedulerNode) -> bool:
     return not issues_comm(snode) and not is_h2d_load(snode) and not contains_wait(snode)
 
 
-def waits_follow_their_collectives(snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
-    """Reorder pass that schedules each wait right after its collective, so no two collectives are ever in flight."""
+def one_collective_in_flight(snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
+    """Reorder pass that drains a collective's waits before the next collective starts, so no two are ever in
+    flight while compute still hides the one that is.
+
+    Pinning each wait to its own collective would buy the same safety and cancel every overlap the FSDP reorder
+    placed; here a wait only ever moves earlier, so it never crosses a reader of the buffer it waits on.
+    """
     waits = [snode for snode in snodes if contains_wait(snode)]
-    order, placed = [], set()
+    order, done, pending = [], set(), []
     for snode in snodes:
-        if snode in placed:
+        if snode in done:
             continue
-        order.append(snode)
         if contains_collective(snode):
+            order += pending
+            done.update(pending)
             outputs = snode.get_buffer_names()
-            own = [w for w in waits if w not in placed and any(dep.name in outputs for dep in w.read_writes.reads)]
-            placed.update(own)
-            order += own
+            pending = [w for w in waits if w not in done and any(dep.name in outputs for dep in w.read_writes.reads)]
+        order.append(snode)
+        done.add(snode)
     return order
 
 

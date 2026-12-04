@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``waits_follow_their_collectives`` on a synthetic snode list, Inductor's predicates stubbed by kind."""
+"""``one_collective_in_flight`` on a synthetic snode list, Inductor's predicates stubbed by kind."""
 
 from types import SimpleNamespace
 
@@ -28,11 +28,11 @@ class FakeSnode:
         return {self.name}
 
 
-def test_each_wait_moves_right_after_its_collective(monkeypatch):
+def test_a_wait_moves_ahead_of_the_next_collective_and_no_further(monkeypatch):
     monkeypatch.setattr(snode_utils, "contains_collective", lambda s: s.kind == "comm")
     monkeypatch.setattr(snode_utils, "contains_wait", lambda s: s.kind == "wait")
     a2a, gather, mm = FakeSnode("a2a", "comm"), FakeSnode("gather", "comm"), FakeSnode("mm", "compute")
-    # A wait on a collective launched by an earlier graph has nothing to follow and stays put.
+    # A wait on a collective launched by an earlier graph has nothing to drain and stays put.
     upstream_wait = FakeSnode("upstream_wait", "wait", ["graph_input"])
     order = [
         a2a,
@@ -42,11 +42,13 @@ def test_each_wait_moves_right_after_its_collective(monkeypatch):
         FakeSnode("a2a_wait", "wait", ["a2a"]),
         FakeSnode("gather_wait", "wait", ["gather"]),
     ]
-    assert [s.name for s in snode_utils.waits_follow_their_collectives(order)] == [
+    # a2a's wait moves ahead of gather, so the two are never in flight together; gather's stays behind mm, which
+    # goes on hiding it.
+    assert [s.name for s in snode_utils.one_collective_in_flight(order)] == [
         "a2a",
         "a2a_wait",
         "gather",
-        "gather_wait",
         "mm",
         "upstream_wait",
+        "gather_wait",
     ]

@@ -36,7 +36,7 @@ from magi_compiler.config import CompileConfig, CompileMode, CudaGraphMode, indu
 from magi_compiler.magi_depyf.timeline import observe_lifecycle, observe_lifecycle_context
 from magi_compiler.offload.offload_warpper import OffloadWrapper, is_python_scalar_input, mark_python_scalar_inputs
 from magi_compiler.passes import CustomJointGraphPartitionFn, FullGraphPassManager, PostGradPassManager, pass_context
-from magi_compiler.passes.snode_utils import waits_follow_their_collectives
+from magi_compiler.passes.snode_utils import one_collective_in_flight
 from magi_compiler.passes.weight_offload import (
     OffloadCache,
     classify_deferred_host_weight_sharing,
@@ -700,8 +700,10 @@ class MagiBackend:
         passes = weight_transfer_pipeline.rewrite_graph_and_build_scheduler_passes(
             graph=graph, example_inputs=example_inputs, default_passes=self._default_overlap_passes
         )
-        if passes is None and not PLATFORM.concurrent_collectives:
-            passes = [waits_follow_their_collectives]
+        if not PLATFORM.concurrent_collectives:
+            # Last, so it also corrects the FSDP and offload passes above: without it their reorder leaves two
+            # collectives in flight and MCCL hangs, which the MUSA watchdog reports as a timed-out launch.
+            passes = [*(passes or []), one_collective_in_flight]
         if passes is not None:
             self.inductor_compile_config["reorder_for_compute_comm_overlap"] = True
             self.inductor_compile_config[_OVERLAP_PASSES_KEY] = passes
