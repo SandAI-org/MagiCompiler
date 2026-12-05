@@ -190,3 +190,11 @@ def test_the_first_gather_still_hoists_as_far_as_it_is_legal(monkeypatch):
     launches = [_FakeGather("ag0")]
 
     assert _build_tasks(monkeypatch, launches) == [0]
+
+
+def test_the_inflight_budget_is_unbounded_only_when_it_is_zero():
+    """0 MiB means no budget; any other value is the ceiling the placement works under."""
+    from magi_compiler.passes.fsdp_overlap import reorder as reorder_mod
+
+    assert reorder_mod.FsdpOverlapReorder(max_inflight_gather_mib=0).inflight_budget_bytes == float("inf")
+    assert reorder_mod.FsdpOverlapReorder(max_inflight_gather_mib=4096).inflight_budget_bytes == 4096 * (1 << 20)

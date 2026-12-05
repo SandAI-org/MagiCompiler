@@ -339,6 +339,15 @@ class FSDPConfig(BaseModel):
             "'analytical': Inductor roofline -- rank-deterministic, less accurate, deadlock-free fallback."
         ),
     )
+    max_inflight_gather_mib: int = Field(
+        0,
+        ge=0,
+        description=(
+            "Gathered MiB a hoisted launch may keep resident ahead of its consumer (0 = unbounded). "
+            "A hoist buys overlap with memory: the shard is live from the launch until the layer reads it. "
+            "Set it to the headroom the model leaves on the card."
+        ),
+    )
     comm_overlap_window_margin_ns: float = Field(
         5000.0,
         ge=0.0,

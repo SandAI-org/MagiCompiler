@@ -83,8 +83,12 @@ class FsdpOverlapReorder(OverlapPass):
         runtime_ns_fn=None,
         comm_overlap_window_scale: float = 1.0,
         link_sharing: LinkSharing = LinkSharing.OFF,
+        max_inflight_gather_mib: int = 0,
     ) -> None:
         super().__init__(runtime_ns_fn)
+        # A hoisted gather holds its shard from the launch to the consumer, so overlap is
+        # bought with resident bytes; unbounded, 400B hoists its way out of memory.
+        self.inflight_budget_bytes = float(max_inflight_gather_mib) * (1 << 20) or float("inf")
         self.comm_overlap_window_margin_ns = comm_overlap_window_margin_ns
         # required_overlap_ns = transfer_duration_ns * scale + margin: collectives are
         # measured in isolation but run concurrent with the compute that hides them.
@@ -168,9 +172,12 @@ class FsdpOverlapReorder(OverlapPass):
             placement_prefix_ns, blocked_windows_ns = free_time_axis(placement_prefix_ns, busy_spans)
             call_state.link_collective_count = len(busy_spans)
             call_state.link_collective_busy_ns = sum(end_ns - start_ns for start_ns, end_ns in busy_spans)
-        # No in-flight byte budget on gathers.
         schedule_result = schedule_transfers_alap(
-            tasks, placement_prefix_ns, graph.original_index_by_node, float("inf"), blocked_windows_ns=blocked_windows_ns
+            tasks,
+            placement_prefix_ns,
+            graph.original_index_by_node,
+            self.inflight_budget_bytes,
+            blocked_windows_ns=blocked_windows_ns,
         )
         launch_index_by_anchor = schedule_result.launch_index_by_anchor
         if call_state.world_size > 1 and call_state.placement_mode != "pinned":
