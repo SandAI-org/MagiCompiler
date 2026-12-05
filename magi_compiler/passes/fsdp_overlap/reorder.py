@@ -202,6 +202,14 @@ class FsdpOverlapReorder(OverlapPass):
         magi_logger.info(
             "FSDP overlap reorder: repositioned %d/%d weight all-gather launch(es)", moved_count, len(call_state.launches)
         )
+        # A gather that stays put hides nothing, and it gets there two ways: no consumer worth hiding it behind, or
+        # no legal room to hoist it into. Told apart here, because otherwise the only symptom is "repositioned 0".
+        no_room = sum(1 for t in tasks if t.earliest_launch_index >= graph.original_index_by_node[t.anchor])
+        magi_logger.info(
+            "FSDP overlap reorder: %d of them had a consumer worth hiding, %d of those had nowhere legal to go",
+            len(tasks),
+            no_room,
+        )
         if self.link_sharing.collectives_take_turns and call_state.link_collective_count:
             magi_logger.info(
                 "FSDP overlap reorder: gathers placed around %d other collective(s) on the %s link; "
