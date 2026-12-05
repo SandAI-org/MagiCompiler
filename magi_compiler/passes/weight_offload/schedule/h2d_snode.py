@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from torch._inductor.scheduler import BaseSchedulerNode
 
-from ...snode_utils import ir_node_bytes, is_multi_output
+from ...snode_utils import moved_group_bytes
 
 
 def host_slot_of_load(load: BaseSchedulerNode) -> int:
@@ -32,11 +32,5 @@ def host_slot_of_load(load: BaseSchedulerNode) -> int:
 
 
 def load_bytes(group: list[BaseSchedulerNode]) -> int:
-    """Bytes a load pulls across PCIe.
-
-    Measured on the ``MultiOutput`` unpack rather than on the load itself: a
-    custom op lowers to a ``FallbackKernel`` whose own layout describes no
-    tensor.
-    """
-    unpacks = [s for s in group if is_multi_output(s)]
-    return sum(ir_node_bytes(s.node) for s in (unpacks or group[:1]))
+    """Bytes a load pulls across PCIe."""
+    return moved_group_bytes(group)

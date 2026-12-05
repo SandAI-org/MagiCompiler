@@ -135,11 +135,28 @@ def test_reorder_copy_engine_recognition():
 # ---------------------------------------------------------------------------
 # depth-1 prefetch: the gather before this one is the floor
 # ---------------------------------------------------------------------------
+class _FakeTensor:
+    """An IR node of a known size, which is all ir_node_bytes reads."""
+
+    def __init__(self, numel, itemsize=2):
+        self.numel, self.itemsize = numel, itemsize
+
+    def get_size(self):
+        return (self.numel,)
+
+    def get_dtype(self):
+        return self
+
+    def get_name(self):
+        return "tensor"
+
+
 class _FakeGather:
     """Just enough surface for build_transfer_tasks to treat this as a weight gather."""
 
-    def __init__(self, name):
+    def __init__(self, name, numel=64):
         self.name = name
+        self.node = _FakeTensor(numel)
 
     def get_name(self):
         return self.name
@@ -156,9 +173,8 @@ class _FakeGraph:
         return 0
 
 
-def _build_tasks(monkeypatch, launches):
+def _prepare_reorder(monkeypatch, launches):
     from magi_compiler.passes.fsdp_overlap import reorder as reorder_mod
-    from magi_compiler.passes.transfer_overlap import CostView
     from magi_compiler.passes.transfer_overlap.rank_sync import PlacementConsensus
 
     monkeypatch.setattr(reorder_mod, "weight_gathers", lambda order: launches)
@@ -171,6 +187,12 @@ def _build_tasks(monkeypatch, launches):
     monkeypatch.setattr(reorder_mod.FsdpOverlapReorder, "_collect_moving_nodes", lambda self, launch, g, c: [launch])
     monkeypatch.setattr(reorder_mod.FsdpOverlapReorder, "_has_nontransparent_consumer", lambda self, m, g, c: True)
 
+
+def _build_tasks(monkeypatch, launches):
+    from magi_compiler.passes.fsdp_overlap import reorder as reorder_mod
+    from magi_compiler.passes.transfer_overlap import CostView
+
+    _prepare_reorder(monkeypatch, launches)
     pass_ = reorder_mod.FsdpOverlapReorder()
     graph = _FakeGraph(launches)
     state = reorder_mod.FsdpOverlapCallState()
@@ -198,3 +220,27 @@ def test_the_inflight_budget_is_unbounded_only_when_it_is_zero():
 
     assert reorder_mod.FsdpOverlapReorder(max_inflight_gather_mib=0).inflight_budget_bytes == float("inf")
     assert reorder_mod.FsdpOverlapReorder(max_inflight_gather_mib=4096).inflight_budget_bytes == 4096 * (1 << 20)
+
+
+def test_a_gather_task_carries_the_bytes_it_leaves_resident(monkeypatch):
+    """A task priced at zero bytes makes the in-flight budget vacuous, whatever it is set to."""
+    from magi_compiler.passes.fsdp_overlap import reorder as reorder_mod
+    from magi_compiler.passes.transfer_overlap import CostView
+
+    launches = [_FakeGather(f"ag{i}", numel=64) for i in range(3)]
+    _prepare_reorder(monkeypatch, launches)
+
+    tasks = reorder_mod.FsdpOverlapReorder().build_transfer_tasks(
+        _FakeGraph(launches), CostView(lambda snode: 1000.0), reorder_mod.FsdpOverlapCallState()
+    )
+
+    assert [task.transfer_bytes for task in tasks] == [128, 128, 128]
+
+
+def test_a_gather_without_unpacks_is_priced_on_its_head_alone():
+    """Shard preparation moves with the gather but is not what the gather leaves resident."""
+    from magi_compiler.passes.snode_utils import moved_group_bytes
+
+    gather, shard_prep = _FakeGather("ag0", numel=64), _FakeGather("prep", numel=4096)
+
+    assert moved_group_bytes([gather, shard_prep]) == 128

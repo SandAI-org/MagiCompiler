@@ -145,6 +145,17 @@ def is_multi_output(snode: BaseSchedulerNode) -> bool:
     return isinstance(snode.node, ir.MultiOutput)
 
 
+def moved_group_bytes(group: list[BaseSchedulerNode]) -> int:
+    """Bytes a moved group of nodes leaves on the card.
+
+    Measured on the ``MultiOutput`` unpacks rather than on the op itself: a
+    custom op lowers to a ``FallbackKernel`` whose own layout describes no
+    tensor.
+    """
+    unpacks = [s for s in group if is_multi_output(s)]
+    return sum(ir_node_bytes(s.node) for s in (unpacks or group[:1]))
+
+
 def issues_opaque_collective(snode: BaseSchedulerNode) -> bool:
     """A custom op registered ``issues_collective``: it exchanges bytes with peers inside its own body, which the
     scheduler cannot see, so nothing but the registration says a collective must not still be in flight across it."""

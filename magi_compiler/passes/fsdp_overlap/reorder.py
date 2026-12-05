@@ -37,6 +37,7 @@ from magi_compiler.passes.snode_utils import (
     is_ce_ag_coalesced_ir,
     is_ce_ag_ir,
     leaf_comm_node,
+    moved_group_bytes,
     weight_gathers,
 )
 from magi_compiler.passes.transfer_overlap import (
@@ -150,6 +151,7 @@ class FsdpOverlapReorder(OverlapPass):
                     deadline_index=original_index_by_node[launch] + 1,
                     required_overlap_ns=transfer_duration_ns * self.comm_overlap_window_scale
                     + self.comm_overlap_window_margin_ns,
+                    transfer_bytes=moved_group_bytes(moving_nodes),
                 )
             )
         return tasks
