@@ -206,9 +206,12 @@ class FsdpOverlapReorder(OverlapPass):
         # no legal room to hoist it into. Told apart here, because otherwise the only symptom is "repositioned 0".
         no_room = sum(1 for t in tasks if t.earliest_launch_index >= graph.original_index_by_node[t.anchor])
         magi_logger.info(
-            "FSDP overlap reorder: %d of them had a consumer worth hiding, %d of those had nowhere legal to go",
+            "FSDP overlap reorder: %d of them had a consumer worth hiding, %d of those had nowhere legal to go; "
+            "priced against %.0fms of compute and %.0fms of gather",
             len(tasks),
             no_room,
+            cost.compute_prefix_ns(graph.order)[-1] / 1e6,
+            sum(cost(task.anchor) for task in tasks) / 1e6,
         )
         if self.link_sharing.collectives_take_turns and call_state.link_collective_count:
             magi_logger.info(
