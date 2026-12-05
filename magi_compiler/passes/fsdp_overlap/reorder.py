@@ -117,12 +117,19 @@ class FsdpOverlapReorder(OverlapPass):
             return None
 
         tasks: list[TransferTask] = []
+        previous_launch_index = -1
         for launch in launches:
             moving_nodes = self._collect_moving_nodes(launch, graph, cost)
+            # Depth 1: the floor is the gather before this one, wherever that one ends up
+            # going. Hoisting every gather as far as its own inputs allow holds all of them
+            # resident at once -- 400B then runs the card out of memory -- and only one can
+            # be in flight anyway, so the compute between two gathers is all there is to
+            # hide behind.
+            launch_floor, previous_launch_index = previous_launch_index, original_index_by_node[launch]
             if not self._has_nontransparent_consumer(moving_nodes, graph, cost):
                 continue
             transfer_duration_ns = cost(launch)
-            earliest_launch_index = graph.earliest_legal_index(moving_nodes)
+            earliest_launch_index = max(graph.earliest_legal_index(moving_nodes), launch_floor)
             if consensus.placement_mode == "pinned":
                 # No skeleton to negotiate against: keep the AG between the same two
                 # NCCL-issuing snodes it already sat between.

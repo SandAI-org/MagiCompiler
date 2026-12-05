@@ -130,3 +130,63 @@ def test_reorder_copy_engine_recognition():
     assert "REORDER_CALLED gathers=3" in process_result.stdout, combined_log[-3000:]  # all three were recognized
     assert "REORDER_FINITE ok=True" in process_result.stdout, combined_log[-3000:]  # ... and match the NCCL answer
     assert "REORDER_PASS" in process_result.stdout, combined_log[-3000:]
+
+
+# ---------------------------------------------------------------------------
+# depth-1 prefetch: the gather before this one is the floor
+# ---------------------------------------------------------------------------
+class _FakeGather:
+    """Just enough surface for build_transfer_tasks to treat this as a weight gather."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def get_name(self):
+        return self.name
+
+
+class _FakeGraph:
+    """Every gather is legal from the top of the graph, which is what makes the floor visible."""
+
+    def __init__(self, launches):
+        self.order = launches
+        self.original_index_by_node = {launch: 10 * (i + 1) for i, launch in enumerate(launches)}
+
+    def earliest_legal_index(self, moving_nodes):
+        return 0
+
+
+def _build_tasks(monkeypatch, launches):
+    from magi_compiler.passes.fsdp_overlap import reorder as reorder_mod
+    from magi_compiler.passes.transfer_overlap import CostView
+    from magi_compiler.passes.transfer_overlap.rank_sync import PlacementConsensus
+
+    monkeypatch.setattr(reorder_mod, "weight_gathers", lambda order: launches)
+    monkeypatch.setattr(reorder_mod.rank_sync, "collective_skeleton", lambda order: ([], []))
+    monkeypatch.setattr(
+        reorder_mod.rank_sync,
+        "negotiate_placement_mode",
+        lambda **kwargs: PlacementConsensus(placement_mode="slot", sync_group=None, world_size=1),
+    )
+    monkeypatch.setattr(reorder_mod.FsdpOverlapReorder, "_collect_moving_nodes", lambda self, launch, g, c: [launch])
+    monkeypatch.setattr(reorder_mod.FsdpOverlapReorder, "_has_nontransparent_consumer", lambda self, m, g, c: True)
+
+    pass_ = reorder_mod.FsdpOverlapReorder()
+    graph = _FakeGraph(launches)
+    state = reorder_mod.FsdpOverlapCallState()
+    tasks = pass_.build_transfer_tasks(graph, CostView(lambda snode: 1000.0), state)
+    return [task.earliest_launch_index for task in tasks]
+
+
+def test_a_gather_is_not_hoisted_past_the_gather_before_it(monkeypatch):
+    """Without a floor every gather hoists to index 0 and all of them stay resident at once."""
+    launches = [_FakeGather(f"ag{i}") for i in range(3)]
+
+    assert _build_tasks(monkeypatch, launches) == [0, 10, 20]
+
+
+def test_the_first_gather_still_hoists_as_far_as_it_is_legal(monkeypatch):
+    """The floor is the gather before this one, so the first gather has none."""
+    launches = [_FakeGather("ag0")]
+
+    assert _build_tasks(monkeypatch, launches) == [0]
