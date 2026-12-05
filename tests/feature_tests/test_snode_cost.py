@@ -97,6 +97,26 @@ def _make_snode_order(*kinds):
     return [FakeSnode(f"{k}{i}", k) for i, k in enumerate(kinds)]
 
 
+def test_the_cost_breakdown_groups_by_op_and_leads_with_the_largest():
+    """The breakdown is how a reader decides which pass pays next, so the biggest op has to lead it."""
+    profile = SnodeCostProfile(SnodeCostTable(), FakeRuntimeEstimator())
+    cheap, dear = FakeSnode("c0", "compute"), FakeSnode("c1", "compute")
+    dear.node.op_overload = "athena.attn_cp"
+    profile.table.record_runtime_ns(snode=cheap, runtime_ns=1e6)
+    profile.table.record_runtime_ns(snode=dear, runtime_ns=9e6)
+
+    breakdown = profile._cost_breakdown([cheap, dear])
+
+    assert breakdown == "10ms priced; athena.attn_cp 9ms (90%), fake.op 1ms (10%)"
+
+
+def test_the_cost_breakdown_says_so_when_a_graph_priced_nothing():
+    """An unpriced graph is the symptom worth naming; a 0ms total must not reach the percentages."""
+    profile = SnodeCostProfile(SnodeCostTable(), FakeRuntimeEstimator())
+
+    assert profile._cost_breakdown([]) == "nothing priced"
+
+
 def test_prices_compute_and_gathers_never_a_load_or_a_wait():
     order = _make_snode_order("compute", "load", "wait", "gather", "compute")
     c0, load, wait, gather, c4 = order

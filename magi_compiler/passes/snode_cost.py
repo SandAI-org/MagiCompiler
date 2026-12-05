@@ -34,6 +34,15 @@ from .snode_utils import is_all_gather_launch, is_compute, is_h2d_load, issues_c
 from .transfer_overlap import rank_sync
 
 
+def _op_label(snode: BaseSchedulerNode) -> str:
+    """How the breakdown groups a node: the op it runs, or failing that the kind of buffer it writes."""
+    op_overload = getattr(snode.node, "op_overload", None)
+    if op_overload is not None:
+        name = getattr(op_overload, "name", None)
+        return name() if callable(name) else str(op_overload)
+    return type(snode.node).__name__
+
+
 def _should_record_cost(snode: BaseSchedulerNode) -> bool:
     """The snodes ``SnodeCostProfile`` records; the table warns on a miss for these alone."""
     return is_compute(snode) or issues_comm(snode)
@@ -146,7 +155,7 @@ class SnodeCostProfile:
         for s in priced_nodes:
             self.table.record_runtime_ns(snode=s, runtime_ns=self.estimator.estimate_without_reuse_count(s))
         self.table.is_profiling_valid = is_profiling_valid
-        self._log_profile_summary(priced_node_count=len(priced_nodes), changed_entry_count=changed_entry_count)
+        self._log_profile_summary(priced_nodes=priced_nodes, changed_entry_count=changed_entry_count)
         return snodes
 
     def _needs_cost_profile(self, snodes) -> bool:
@@ -170,12 +179,33 @@ class SnodeCostProfile:
             magi_logger.warning("snode cost profile: warm-up measurement failed (%s)", exc, rank="all")
             return False
 
-    def _log_profile_summary(self, priced_node_count: int, changed_entry_count: int) -> None:
+    def _cost_breakdown(self, priced_nodes: list[BaseSchedulerNode]) -> str:
+        """Where the priced time sits, by op.
+
+        A reorder can only hide what this says is there, so the largest entry is
+        where writing the next pass pays.  An op whose body talks to its peers
+        shows up here as compute, which is the whole of what the scheduler knows
+        about it.
+        """
+        ns_by_op: dict[str, float] = {}
+        for snode in priced_nodes:
+            label = _op_label(snode)
+            ns_by_op[label] = ns_by_op.get(label, 0.0) + self.table(snode)
+        total_ns = sum(ns_by_op.values())
+        if not total_ns:
+            return "nothing priced"
+        ranked = sorted(ns_by_op.items(), key=lambda entry: -entry[1])[:6]
+        return f"{total_ns / 1e6:.0f}ms priced; " + ", ".join(
+            f"{name} {ns / 1e6:.0f}ms ({ns / total_ns:.0%})" for name, ns in ranked
+        )
+
+    def _log_profile_summary(self, priced_nodes: list[BaseSchedulerNode], changed_entry_count: int) -> None:
         estimator = self.estimator
+        magi_logger.info("snode cost profile: %s", self._cost_breakdown(priced_nodes))
         magi_logger.info(
             "snode cost profile: priced %d snode(s) (cost table: %d distinct ops, measured=%s reused=%s; "
             "%d entr%s changed by the rank-synchronized re-measurement)",
-            priced_node_count,
+            len(priced_nodes),
             len(estimator.table),
             estimator.n_measured,
             estimator.n_cache_hits,
