@@ -375,14 +375,31 @@ Observed replay failures were about 100x low; this is not a strict timing bound.
 """
 
 
+def _dram_gbps() -> float | None:
+    """DRAM bandwidth for the floor below, or None where the backend cannot report it.
+
+    Inductor reads it through triton, which reaches for CUDA-only device APIs: a
+    backend without them must still keep its measurement, not lose it to the input
+    of a warning.
+    """
+    from torch._inductor.utils import get_gpu_dram_gbps
+
+    try:
+        return max(1.0, float(get_gpu_dram_gbps()))
+    except BaseException as exc:  # noqa: BLE001
+        magi_logger.debug("profiling: no DRAM bandwidth to price the replay floor against: %r", exc)
+        return None
+
+
 def _warn_below_memory_time_floor(snode: BaseSchedulerNode, ns: float) -> None:
     """Warn on suspicious replay timing without changing the estimate.
     Value-dependent work may need materialize_inputs to avoid benchmarking an early exit.
     """
-    from torch._inductor.utils import get_gpu_dram_gbps
+    dram_bandwidth_gbps = _dram_gbps()
+    if dram_bandwidth_gbps is None:
+        return
 
     nbytes = _argument_bytes(snode)
-    dram_bandwidth_gbps = max(1.0, float(get_gpu_dram_gbps()))
     floor_ns = nbytes / dram_bandwidth_gbps  # bytes / (GB/s) == ns
     if floor_ns <= 0.0 or ns >= floor_ns * _DRAM_FLOOR_SLACK:
         return
