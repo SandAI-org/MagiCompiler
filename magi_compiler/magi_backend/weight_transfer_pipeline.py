@@ -145,6 +145,7 @@ def build_transfer_overlap_passes(
                 comm_overlap_window_scale=fsdp_config.comm_overlap_window_scale,
                 link_sharing=link_sharing,
                 max_inflight_gather_mib=fsdp_config.max_inflight_gather_mib,
+                gather_prefetch_depth=fsdp_config.gather_prefetch_depth,
             )
         )
     else:

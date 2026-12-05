@@ -339,6 +339,15 @@ class FSDPConfig(BaseModel):
             "'analytical': Inductor roofline -- rank-deterministic, less accurate, deadlock-free fallback."
         ),
     )
+    gather_prefetch_depth: int = Field(
+        1,
+        ge=0,
+        description=(
+            "Gathers a launch may be hoisted ahead of its own position (0 = as far as its inputs allow). "
+            "A hoisted gather holds its shard from the launch until the layer reads it, so depth is bought "
+            "with resident memory; off graph weight offload, a 400B step has room for one."
+        ),
+    )
     max_inflight_gather_mib: int = Field(
         0,
         ge=0,

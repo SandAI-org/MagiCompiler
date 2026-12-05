@@ -85,11 +85,13 @@ class FsdpOverlapReorder(OverlapPass):
         comm_overlap_window_scale: float = 1.0,
         link_sharing: LinkSharing = LinkSharing.OFF,
         max_inflight_gather_mib: int = 0,
+        gather_prefetch_depth: int = 1,
     ) -> None:
         super().__init__(runtime_ns_fn)
         # A hoisted gather holds its shard from the launch to the consumer, so overlap is
         # bought with resident bytes; unbounded, 400B hoists its way out of memory.
         self.inflight_budget_bytes = float(max_inflight_gather_mib) * (1 << 20) or float("inf")
+        self.gather_prefetch_depth = gather_prefetch_depth
         self.comm_overlap_window_margin_ns = comm_overlap_window_margin_ns
         # required_overlap_ns = transfer_duration_ns * scale + margin: collectives are
         # measured in isolation but run concurrent with the compute that hides them.
@@ -122,15 +124,15 @@ class FsdpOverlapReorder(OverlapPass):
             return None
 
         tasks: list[TransferTask] = []
-        previous_launch_index = -1
-        for launch in launches:
+        # The floor is the gather `depth` places back. Every gather hoisted as far as its own
+        # inputs allow holds all of them resident at once, which a 400B step cannot afford off
+        # weight offload; at depth 1 the compute between two gathers is all there is to hide
+        # behind anyway, since only one gather is ever in flight. Depth 0 lifts the floor.
+        launch_indices = [original_index_by_node[launch] for launch in launches]
+        depth = self.gather_prefetch_depth
+        for position, launch in enumerate(launches):
             moving_nodes = self._collect_moving_nodes(launch, graph, cost)
-            # Depth 1: the floor is the gather before this one, wherever that one ends up
-            # going. Hoisting every gather as far as its own inputs allow holds all of them
-            # resident at once -- 400B then runs the card out of memory -- and only one can
-            # be in flight anyway, so the compute between two gathers is all there is to
-            # hide behind.
-            launch_floor, previous_launch_index = previous_launch_index, original_index_by_node[launch]
+            launch_floor = launch_indices[position - depth] if depth and position >= depth else -1
             if not self._has_nontransparent_consumer(moving_nodes, graph, cost):
                 continue
             transfer_duration_ns = cost(launch)

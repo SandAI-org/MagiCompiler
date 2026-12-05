@@ -188,12 +188,12 @@ def _prepare_reorder(monkeypatch, launches):
     monkeypatch.setattr(reorder_mod.FsdpOverlapReorder, "_has_nontransparent_consumer", lambda self, m, g, c: True)
 
 
-def _build_tasks(monkeypatch, launches):
+def _build_tasks(monkeypatch, launches, **kwargs):
     from magi_compiler.passes.fsdp_overlap import reorder as reorder_mod
     from magi_compiler.passes.transfer_overlap import CostView
 
     _prepare_reorder(monkeypatch, launches)
-    pass_ = reorder_mod.FsdpOverlapReorder()
+    pass_ = reorder_mod.FsdpOverlapReorder(**kwargs)
     graph = _FakeGraph(launches)
     state = reorder_mod.FsdpOverlapCallState()
     tasks = pass_.build_transfer_tasks(graph, CostView(lambda snode: 1000.0), state)
@@ -212,6 +212,20 @@ def test_the_first_gather_still_hoists_as_far_as_it_is_legal(monkeypatch):
     launches = [_FakeGather("ag0")]
 
     assert _build_tasks(monkeypatch, launches) == [0]
+
+
+def test_depth_zero_lets_every_gather_hoist_as_far_as_it_is_legal(monkeypatch):
+    """Graph weight offload leaves the card room for all of them, and then the floor only costs overlap."""
+    launches = [_FakeGather(f"ag{i}") for i in range(3)]
+
+    assert _build_tasks(monkeypatch, launches, gather_prefetch_depth=0) == [0, 0, 0]
+
+
+def test_depth_two_floors_a_gather_on_the_one_two_places_back(monkeypatch):
+    """Depth is how many gathers a launch may pass, so the first two have no floor to meet."""
+    launches = [_FakeGather(f"ag{i}") for i in range(4)]
+
+    assert _build_tasks(monkeypatch, launches, gather_prefetch_depth=2) == [0, 0, 10, 20]
 
 
 def test_the_inflight_budget_is_unbounded_only_when_it_is_zero():
