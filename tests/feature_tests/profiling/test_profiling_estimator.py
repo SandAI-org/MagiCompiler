@@ -45,6 +45,7 @@ from magi_compiler.profiling.runtime_estimator import (
     _measure_extern,
     _realize_arg,
     _static,
+    _warn_below_memory_time_floor,
 )
 from magi_compiler.utils.envs import TORCH_VERSION
 
@@ -303,6 +304,36 @@ def test_internal_collective_extern_not_measured_in_local_warmup(monkeypatch, sy
     finally:
         _MATERIALIZE_INPUT_HOOKS.pop("aten::mm", None)
         _INTERNAL_COLLECTIVE_OPS.discard("aten::mm")
+
+
+# ---------------------------------------------------------------------------
+# the DRAM floor warning must never cost the caller its measurement
+# ---------------------------------------------------------------------------
+def test_replay_floor_warning_skipped_where_dram_bandwidth_is_unreadable(monkeypatch):
+    """MUSA's triton has no CUDA device API, so the bandwidth query raises: the measurement
+    this warning only annotates must survive it."""
+
+    def _no_device(*args, **kwargs):
+        raise AttributeError("module 'torch._C' has no attribute '_cuda_getDevice'")
+
+    monkeypatch.setattr("torch._inductor.utils.get_gpu_dram_gbps", _no_device)
+    warned = []
+    monkeypatch.setattr(re_mod.magi_logger, "warning", lambda *a, **k: warned.append(a))
+
+    _warn_below_memory_time_floor(snode=_make_fake_extern_snode(), ns=0.0)
+
+    assert warned == []
+
+
+def test_replay_floor_warning_still_fires_where_dram_bandwidth_is_readable(monkeypatch):
+    """A replay far below what its own arguments take to read is still reported."""
+    monkeypatch.setattr("torch._inductor.utils.get_gpu_dram_gbps", lambda *a, **k: 1000.0)
+    warned = []
+    monkeypatch.setattr(re_mod.magi_logger, "warning", lambda *a, **k: warned.append(a))
+
+    _warn_below_memory_time_floor(snode=_make_fake_extern_snode(), ns=0.0)
+
+    assert len(warned) == 1
 
 
 # ---------------------------------------------------------------------------

@@ -83,8 +83,12 @@ class FsdpOverlapReorder(OverlapPass):
         runtime_ns_fn=None,
         comm_overlap_window_scale: float = 1.0,
         link_sharing: LinkSharing = LinkSharing.OFF,
+        max_inflight_gather_mib: int = 0,
     ) -> None:
         super().__init__(runtime_ns_fn)
+        # A hoisted gather holds its shard from the launch to the consumer, so overlap is
+        # bought with resident bytes; unbounded, 400B hoists its way out of memory.
+        self.inflight_budget_bytes = float(max_inflight_gather_mib) * (1 << 20) or float("inf")
         self.comm_overlap_window_margin_ns = comm_overlap_window_margin_ns
         # required_overlap_ns = transfer_duration_ns * scale + margin: collectives are
         # measured in isolation but run concurrent with the compute that hides them.
@@ -117,12 +121,19 @@ class FsdpOverlapReorder(OverlapPass):
             return None
 
         tasks: list[TransferTask] = []
+        previous_launch_index = -1
         for launch in launches:
             moving_nodes = self._collect_moving_nodes(launch, graph, cost)
+            # Depth 1: the floor is the gather before this one, wherever that one ends up
+            # going. Hoisting every gather as far as its own inputs allow holds all of them
+            # resident at once -- 400B then runs the card out of memory -- and only one can
+            # be in flight anyway, so the compute between two gathers is all there is to
+            # hide behind.
+            launch_floor, previous_launch_index = previous_launch_index, original_index_by_node[launch]
             if not self._has_nontransparent_consumer(moving_nodes, graph, cost):
                 continue
             transfer_duration_ns = cost(launch)
-            earliest_launch_index = graph.earliest_legal_index(moving_nodes)
+            earliest_launch_index = max(graph.earliest_legal_index(moving_nodes), launch_floor)
             if consensus.placement_mode == "pinned":
                 # No skeleton to negotiate against: keep the AG between the same two
                 # NCCL-issuing snodes it already sat between.
@@ -161,9 +172,12 @@ class FsdpOverlapReorder(OverlapPass):
             placement_prefix_ns, blocked_windows_ns = free_time_axis(placement_prefix_ns, busy_spans)
             call_state.link_collective_count = len(busy_spans)
             call_state.link_collective_busy_ns = sum(end_ns - start_ns for start_ns, end_ns in busy_spans)
-        # No in-flight byte budget on gathers.
         schedule_result = schedule_transfers_alap(
-            tasks, placement_prefix_ns, graph.original_index_by_node, float("inf"), blocked_windows_ns=blocked_windows_ns
+            tasks,
+            placement_prefix_ns,
+            graph.original_index_by_node,
+            self.inflight_budget_bytes,
+            blocked_windows_ns=blocked_windows_ns,
         )
         launch_index_by_anchor = schedule_result.launch_index_by_anchor
         if call_state.world_size > 1 and call_state.placement_mode != "pinned":
@@ -201,6 +215,17 @@ class FsdpOverlapReorder(OverlapPass):
             moved_count = sum(1 for t in tasks if graph.original_index_by_node[t.anchor] != launch_index_by_anchor[t.anchor])
         magi_logger.info(
             "FSDP overlap reorder: repositioned %d/%d weight all-gather launch(es)", moved_count, len(call_state.launches)
+        )
+        # A gather that stays put hides nothing, and it gets there two ways: no consumer worth hiding it behind, or
+        # no legal room to hoist it into. Told apart here, because otherwise the only symptom is "repositioned 0".
+        no_room = sum(1 for t in tasks if t.earliest_launch_index >= graph.original_index_by_node[t.anchor])
+        magi_logger.info(
+            "FSDP overlap reorder: %d of them had a consumer worth hiding, %d of those had nowhere legal to go; "
+            "priced against %.0fms of compute and %.0fms of gather",
+            len(tasks),
+            no_room,
+            cost.compute_prefix_ns(graph.order)[-1] / 1e6,
+            sum(cost(task.anchor) for task in tasks) / 1e6,
         )
         if self.link_sharing.collectives_take_turns and call_state.link_collective_count:
             magi_logger.info(

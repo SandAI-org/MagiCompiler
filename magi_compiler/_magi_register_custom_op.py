@@ -896,6 +896,7 @@ def _magi_register_custom_op_impl(
     backward_fn: Callable | None = None,
     is_compute_sensitive: bool = False,
     is_subgraph_boundary: bool = False,
+    issues_collective: bool = False,
     materialize_inputs: Callable | None = None,
 ):
     def decorator(fn: Callable) -> Callable:
@@ -906,6 +907,8 @@ def _magi_register_custom_op_impl(
             get_compile_config().recompute_config.custom_compute_sensitive_ops.append(op_name)
         if is_subgraph_boundary:
             get_compile_config().splitting_ops.append(op_name)
+        if issues_collective:
+            get_compile_config().custom_collective_ops.append(op_name)
 
         register_materialize_inputs(op_name, materialize_inputs)
 

@@ -33,6 +33,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
+from magi_compiler.accelerator import PLATFORM
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.dist_utils import get_cpu_gloo_group
 from magi_compiler.utils.torch_threads import intra_op_threads
@@ -121,7 +122,7 @@ def materialize_deferred_host_weights(
 def _release_host_memory() -> None:
     """Return freed CPU originals' heap pages and cached host blocks to the OS."""
     gc.collect()
-    if torch.cuda.is_available():
+    if PLATFORM.is_available():
         torch._C._host_emptyCache()
     ctypes.CDLL("libc.so.6").malloc_trim(0)
 

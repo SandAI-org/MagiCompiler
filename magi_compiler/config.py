@@ -242,6 +242,15 @@ class OffloadConfig(BaseModel):
         ),
     )
     offload_min_shard_mib: int = Field(1, ge=0, description="Minimum local-shard size in MiB for weight offload.")
+    offload_keep_on_device_mib: int = Field(
+        0,
+        ge=0,
+        description=(
+            "Per-GPU MiB of offloadable weights, taken in parameter order up to the first that does not fit, that "
+            "stay on the device with no host copy and never move. 0 offloads every eligible weight. Residents of "
+            "offload_max_device_weight_mib instead keep their pinned host copy."
+        ),
+    )
     offload_host_weight_sharing: Literal["off", "per_numa_node", "per_host_interleaved"] = Field(
         "off",
         description=(
@@ -328,6 +337,15 @@ class FSDPConfig(BaseModel):
             "'profile_sync' (default): real per-op profiling; entries shared across ranks "
             "are re-measured in rank-lockstep and max-reduced (works even when per-rank graphs diverge). "
             "'analytical': Inductor roofline -- rank-deterministic, less accurate, deadlock-free fallback."
+        ),
+    )
+    max_inflight_gather_mib: int = Field(
+        0,
+        ge=0,
+        description=(
+            "Gathered MiB a hoisted launch may keep resident ahead of its consumer (0 = unbounded). "
+            "A hoist buys overlap with memory: the shard is live from the launch until the layer reads it. "
+            "Set it to the headroom the model leaves on the card."
         ),
     )
     comm_overlap_window_margin_ns: float = Field(
@@ -451,6 +469,13 @@ class CompileConfig(BaseSettings):
         description=(
             "Custom operator names at which the FX graph is split into piecewise sub-graphs. "
             "Each sub-graph between two splitting ops is compiled independently by Inductor."
+        ),
+    )
+    custom_collective_ops: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Custom operator names whose body talks to peer GPUs (an all-to-all, a gather) without the scheduler "
+            "seeing a collective. Platforms that cannot keep two collectives in flight drain for them as well."
         ),
     )
     disable_graph_split: bool = Field(
