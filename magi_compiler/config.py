@@ -245,11 +245,13 @@ class OffloadConfig(BaseModel):
     offload_host_weight_sharing: Literal["off", "per_numa_node", "per_host_interleaved"] = Field(
         "off",
         description=(
-            "Share identical unsharded CPU weights across ranks on their first CUDA move. 'off': a private copy per "
-            "rank; 'per_numa_node': one copy per GPU NUMA node, placed on that node; 'per_host_interleaved': one copy "
-            "per host, interleaved over its NUMA nodes. NUMA placement is best effort. FSDP shards and to_empty weights "
-            "stay private. When enabled, every WORLD rank must move the same compiled models to CUDA in the same order, "
-            "and the ranks of a host must share a PID namespace."
+            "Share identical CPU weights across ranks on their first CUDA move, or for to_empty weights, which then "
+            "load into pageable staging, at handoff. 'off': a private copy per rank; 'per_numa_node': one copy per GPU "
+            "NUMA node, placed on that node; 'per_host_interleaved': one copy per host, interleaved over its NUMA nodes. "
+            "NUMA placement is best effort. A weight is shared only where every rank of the group holds the same bytes, "
+            "so FSDP shards usually stay private. When enabled, every WORLD rank must move the same compiled models to "
+            "CUDA, and hand off the same to_empty models, in the same order, and the ranks of a host must share a PID "
+            "namespace."
         ),
     )
     defer_host_materialization: bool = Field(
