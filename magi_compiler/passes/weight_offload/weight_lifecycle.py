@@ -512,7 +512,7 @@ def _fill_host_sources(module: nn.Module) -> None:
     for param in module.parameters():
         if host_sources.is_host_source(param):
             data = host_sources.materialize(param.detach())
-            host_sources.unregister_host_source(param)
+            host_sources.unregister_host_source(param.data_ptr())
             param.data = data
             filled += 1
     if filled:
@@ -725,6 +725,15 @@ def install_host_first_hooks(
     instance._apply = _apply_with_host_offload.__get__(instance, type(instance))
     state.hooks_installed = True
     magi_logger.info("host offload: %s will materialize its offloadable weights in host memory", type(instance).__name__)
+
+
+def deferred_weight_min_bytes(instance: object) -> int | None:
+    """The smallest weight ``instance``'s first CUDA move defers, or None if it defers none: a loader may register
+    those weights as host sources (``register_host_source``)."""
+    state = get_offload_state(instance)
+    if state is None or not state.defer_host_materialization or state.parking_decided:
+        return None
+    return state.min_weight_bytes
 
 
 def handoff_host_weights_if_pending(instance: object) -> int:

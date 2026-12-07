@@ -204,7 +204,7 @@ class HostWeightStore:
     def complete_pending_slot_in_host_buffer(self, slot: int, host_buffer: torch.Tensor) -> None:
         """Replace a deferred slot's placeholder with ``host_buffer``, already filled, and drop its CPU original."""
         entry = self._pending_entry(slot)
-        host_sources.unregister_host_source(entry.pending_source)
+        host_sources.unregister_host_source(entry.pending_source.data_ptr())
         self._weights_by_slot[slot] = dataclasses.replace(entry, host_buffer=host_buffer, pending_source=None)
 
     def complete_pending_slot_on_device(self, slot: int) -> None:
@@ -215,7 +215,7 @@ class HostWeightStore:
         # The stand-in is the Parameter itself for an unsharded weight; this write is not autograd's.
         with torch.no_grad():
             host_sources.copy_from(entry.device_standin, entry.pending_source)
-        host_sources.unregister_host_source(entry.pending_source)
+        host_sources.unregister_host_source(entry.pending_source.data_ptr())
         self._weights_by_slot[slot] = dataclasses.replace(entry, host_buffer=None, pending_source=None)
         self._device_only_slots.add(slot)
 

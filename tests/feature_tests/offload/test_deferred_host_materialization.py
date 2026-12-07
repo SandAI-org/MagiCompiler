@@ -218,6 +218,18 @@ def test_deferred_host_sourced_weights_are_filled_from_their_source(max_device_w
         assert not is_host_source(source.real)
 
 
+def test_a_module_reports_the_weights_it_defers_until_its_first_cuda_move():
+    from magi_compiler.passes.weight_offload import deferred_weight_min_bytes
+
+    module = _ModelWithUnreadWeight()
+    assert deferred_weight_min_bytes(module) is None
+    install_host_first_hooks(instance=module, min_weight_bytes=1024)
+    assert deferred_weight_min_bytes(module) is None
+    deferring = _ModelWithUnreadWeight()
+    install_host_first_hooks(instance=deferring, min_weight_bytes=1024, defer_host_materialization=True)
+    assert deferred_weight_min_bytes(deferring) == 1024
+
+
 @requires_cuda
 def test_host_sourced_weights_are_filled_before_parking():
     """Without deferral parking copies weights directly, so the first CUDA move fills them first."""
@@ -248,4 +260,4 @@ def test_a_host_source_fingerprints_and_compares_like_its_bytes():
         assert not host_sources.equal(changed, weight)
         assert torch.equal(host_sources.materialize(weight), real)
     finally:
-        unregister_host_source(weight)
+        unregister_host_source(weight.data_ptr())

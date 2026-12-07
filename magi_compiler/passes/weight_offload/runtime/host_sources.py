@@ -62,11 +62,10 @@ def register_host_source(tensor: torch.Tensor, fill: Fill) -> None:
     bisect.insort(_starts, start)
 
 
-def unregister_host_source(tensor: torch.Tensor) -> None:
-    """Forget the source registered at ``tensor``'s data pointer, if any; its memory may then be reused."""
-    start = tensor.data_ptr()
-    if _sources.pop(start, None) is not None:
-        _starts.remove(start)
+def unregister_host_source(data_ptr: int) -> None:
+    """Forget the source registered at ``data_ptr``, if any. Its owner must call this before the memory is reused."""
+    if _sources.pop(data_ptr, None) is not None:
+        _starts.remove(data_ptr)
 
 
 def _find(tensor: torch.Tensor) -> tuple[Fill, int] | None:

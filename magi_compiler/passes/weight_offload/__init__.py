@@ -39,11 +39,12 @@ from .runtime.host_sources import register_host_source, unregister_host_source
 from .runtime.host_weights import get_global_host_weight_store
 from .schedule.collective_routing import RouteCollectivesToLinkStream
 from .schedule.h2d_reorder import H2dLoadReorder
-from .weight_lifecycle import handoff_host_weights_if_pending, install_host_first_hooks
+from .weight_lifecycle import deferred_weight_min_bytes, handoff_host_weights_if_pending, install_host_first_hooks
 
 __all__ = [
     "bind_host_slots_to_graph",
     "classify_deferred_host_weight_sharing",
+    "deferred_weight_min_bytes",
     "insert_h2d_loads",
     "OffloadCache",
     "H2dLoadReorder",
