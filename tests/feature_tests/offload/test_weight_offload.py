@@ -1475,7 +1475,7 @@ def test_an_enclosing_to_empty_parks_a_nested_instance_without_refusal():
     root.to_empty(device=torch.device("cuda"))
 
     weight = root.inner.big.weight
-    assert weight.device.type == "cpu" and weight.is_pinned(), "the nested weight must be parked in host memory"
+    assert weight.device.type == "cpu", "the nested weight must be staged in host memory"
 
 
 class _TiedWeightModule(torch.nn.Module):
@@ -1948,7 +1948,6 @@ def test_host_first_materializes_hands_off_and_binds_the_compiled_subtree(dist_1
     root.to_empty(device=torch.device("cuda"))
 
     assert _registered_parameter(root.inner.big)._local_tensor.device.type == "cpu"
-    assert _registered_parameter(root.inner.big)._local_tensor.is_pinned()
     assert root.eager.weight.device.type == "cuda", "the eager sibling must keep its device storage"
 
     weight = _registered_parameter(root.inner.big)
@@ -1966,6 +1965,7 @@ def test_host_first_materializes_hands_off_and_binds_the_compiled_subtree(dist_1
     slot = get_global_host_weight_store().slot_for_tensor(local)
     assert slot is not None, "the source finds a pre-parked shard by its device tensor's identity"
     torch.testing.assert_close(get_global_host_weight_store().host_buffer(slot), expected)
+    assert get_global_host_weight_store().host_buffer(slot).is_pinned(), "handoff parks the staging in pinned memory"
     # Bind while still offloaded, before the restoration check changes the source.
     param = _registered_parameter(root.inner.big)
     gm, _ = _lowered_weight_graph(dist_1rank, rows=256, cols=64)
@@ -2366,7 +2366,6 @@ def test_plain_host_first_materializes_hands_off_and_binds_the_compiled_subtree(
     _install_host_first_hooks(root.inner)
     root.to_empty(device=torch.device("cuda"))
     assert root.inner.big.weight.device.type == "cpu"
-    assert root.inner.big.weight.is_pinned()
     assert root.eager.weight.device.type == "cuda", "the eager path must keep its device storage"
 
     expected = torch.arange(root.inner.big.weight.numel(), dtype=torch.bfloat16).reshape(root.inner.big.weight.shape)
@@ -2383,6 +2382,7 @@ def test_plain_host_first_materializes_hands_off_and_binds_the_compiled_subtree(
     slot = get_global_host_weight_store().slot_for_tensor(weight)
     assert slot is not None, "PlainParamSource finds the pre-parked Parameter by identity"
     torch.testing.assert_close(get_global_host_weight_store().host_buffer(slot), expected)
+    assert get_global_host_weight_store().host_buffer(slot).is_pinned(), "handoff parks the staging in pinned memory"
 
     # Bind before restoring device storage, while the parameter is still offloaded.
     gm, examples = _linear_graph(weight)
