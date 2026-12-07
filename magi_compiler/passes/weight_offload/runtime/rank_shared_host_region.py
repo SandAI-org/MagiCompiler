@@ -85,12 +85,6 @@ _EMPTY_CHUNK = _Chunk(slice_by_weight_name={}, nbytes=0)
 
 
 @dataclass(frozen=True)
-class _SharingGroupPlan:
-    ranks: tuple[int, ...]
-    chunks: tuple[_Chunk, ...]
-
-
-@dataclass(frozen=True)
 class _NumaPolicy:
     page_policy: NumaPagePolicy
     numa_nodes: tuple[int, ...]
@@ -191,10 +185,6 @@ class SharedHostParkingPlan:
             name: len(chunk.ranks) for chunk in self.chunks if self.rank in chunk.ranks for name in chunk.slice_by_weight_name
         }
 
-    @property
-    def shared_weight_names(self) -> frozenset[str]:
-        return frozenset(self.group_size_by_weight_name)
-
     def open_chunk(self, round_index: int) -> SharedHostChunk:
         """Every rank, every round: one that holds none of its group's chunk ``round_index`` (or whose group has fewer
         chunks) takes part with an empty one."""
@@ -226,15 +216,14 @@ def plan_shared_host_parking(
     _raise_for_errors(errors=[error for _, error in gathered], phase="plan input collection", local_error=collection_error)
     plan_input_by_rank = [plan_input for plan_input, _ in gathered]
 
-    group_plan_by_sharing_group = _plan_sharing_groups(plan_input_by_rank)
-    round_count = max(len(group_plan.chunks) for group_plan in group_plan_by_sharing_group.values())
+    chunks_by_sharing_group = _plan_sharing_groups(plan_input_by_rank)
+    round_count = max(len(chunks) for chunks in chunks_by_sharing_group.values())
     if round_count == 0:
         return None
-    local_group_plan = group_plan_by_sharing_group[local_plan_input.sharing_group]
     host_rank_count = sum(plan_input.hostname == local_plan_input.hostname for plan_input in plan_input_by_rank)
     return SharedHostParkingPlan(
         rank=dist.get_rank(),
-        chunks=local_group_plan.chunks,
+        chunks=chunks_by_sharing_group[local_plan_input.sharing_group],
         round_count=round_count,
         region_label=region_label,
         numa_policy=numa_policy,
@@ -298,38 +287,41 @@ def _describe_weight(tensor: torch.Tensor) -> _WeightDescriptor:
     )
 
 
-def _plan_sharing_groups(plan_input_by_rank: list[_RankPlanInput]) -> dict[str, _SharingGroupPlan]:
-    """Every group's plan, so each rank knows how many WORLD rounds parking takes."""
+def _plan_sharing_groups(plan_input_by_rank: list[_RankPlanInput]) -> dict[str, tuple[_Chunk, ...]]:
+    """Every group's chunks, so each rank knows how many WORLD rounds parking takes."""
     ranks_by_sharing_group: dict[str, list[int]] = {}
     for rank, plan_input in enumerate(plan_input_by_rank):
         ranks_by_sharing_group.setdefault(plan_input.sharing_group, []).append(rank)
     return {
-        sharing_group: _SharingGroupPlan(
-            ranks=tuple(ranks), chunks=_plan_group_chunks({rank: plan_input_by_rank[rank] for rank in ranks})
-        )
+        sharing_group: _plan_group_chunks({rank: plan_input_by_rank[rank] for rank in ranks})
         for sharing_group, ranks in ranks_by_sharing_group.items()
     }
 
 
-def _plan_group_chunks(plan_input_by_rank: Mapping[int, _RankPlanInput]) -> tuple[_Chunk, ...]:
+def _plan_group_chunks(plan_input_by_group_rank: Mapping[int, _RankPlanInput]) -> tuple[_Chunk, ...]:
     """Chunk the weights that two or more ranks of the group hold identically, one set of holders after another in the
     order its lowest rank holds them; larger weights stand alone."""
-    holders_by_weight: dict[tuple[str, _WeightDescriptor], list[int]] = {}
-    for rank, plan_input in plan_input_by_rank.items():
-        for weight in plan_input.descriptor_by_weight_name.items():
-            holders_by_weight.setdefault(weight, []).append(rank)
-    weights_by_holders: dict[tuple[int, ...], list[tuple[str, _WeightDescriptor]]] = {}
-    for weight, holders in holders_by_weight.items():
+    holders_by_weight_key: dict[tuple[str, _WeightDescriptor], list[int]] = {}
+    for rank, plan_input in plan_input_by_group_rank.items():
+        for weight_key in plan_input.descriptor_by_weight_name.items():
+            holders_by_weight_key.setdefault(weight_key, []).append(rank)
+    weight_keys_by_holders: dict[tuple[int, ...], list[tuple[str, _WeightDescriptor]]] = {}
+    for weight_key, holders in holders_by_weight_key.items():
         if len(holders) > 1:
-            weights_by_holders.setdefault(tuple(holders), []).append(weight)
-    return tuple(chunk for holders, weights in weights_by_holders.items() for chunk in _chunk_weights(weights, ranks=holders))
+            weight_keys_by_holders.setdefault(tuple(holders), []).append(weight_key)
+    return tuple(
+        chunk
+        for holders, weight_keys in weight_keys_by_holders.items()
+        for chunk in _pack_chunks(weight_keys, ranks=holders)
+    )
 
 
-def _chunk_weights(weights: list[tuple[str, _WeightDescriptor]], *, ranks: tuple[int, ...]) -> list[_Chunk]:
+def _pack_chunks(weight_keys: list[tuple[str, _WeightDescriptor]], *, ranks: tuple[int, ...]) -> list[_Chunk]:
+    """Pack the weights ``ranks`` share into chunks of up to SHARED_MEMORY_CHUNK_BYTES; larger ones stand alone."""
     chunks = []
     slice_by_weight_name: dict[str, _WeightSlice] = {}
     chunk_bytes = 0
-    for name, descriptor in weights:
+    for name, descriptor in weight_keys:
         # Aligned like the private pool's regions, which also keeps every dtype view legal.
         aligned_bytes = (descriptor.nbytes + ALIGN_BYTES - 1) // ALIGN_BYTES * ALIGN_BYTES
         if slice_by_weight_name and chunk_bytes + aligned_bytes > SHARED_MEMORY_CHUNK_BYTES:

@@ -556,7 +556,7 @@ def test_a_python_without_os_memfd_create_still_creates_a_memfd(monkeypatch):
 
 def test_each_group_shares_only_what_all_its_ranks_hold_identically():
     weights = {"dense": 40, "norm": 40, "expert": 40}
-    group_plan_by_sharing_group = _plan_sharing_groups(
+    chunks_by_sharing_group = _plan_sharing_groups(
         [
             _plan_input("host_a", weights, expert_fingerprint=b"0"),
             _plan_input("host_a", weights, expert_fingerprint=b"1"),
@@ -565,8 +565,7 @@ def test_each_group_shares_only_what_all_its_ranks_hold_identically():
         ]
     )
 
-    assert group_plan_by_sharing_group["host_a"].ranks == (0, 1)
-    (chunk,) = group_plan_by_sharing_group["host_a"].chunks
+    (chunk,) = chunks_by_sharing_group["host_a"]
     assert chunk.ranks == (0, 1)
     # Every weight starts on the private pool's alignment.
     assert {name: weight_slice.byte_offset for name, weight_slice in chunk.slice_by_weight_name.items()} == {
@@ -575,17 +574,17 @@ def test_each_group_shares_only_what_all_its_ranks_hold_identically():
     }
     assert chunk.nbytes == 1024
     # A rank alone in its group shares nothing.
-    assert group_plan_by_sharing_group["host_b"].chunks == () and group_plan_by_sharing_group["host_c"].chunks == ()
+    assert chunks_by_sharing_group["host_b"] == () and chunks_by_sharing_group["host_c"] == ()
 
 
 def test_the_replicas_of_a_shard_share_it_apart_from_the_rest_of_the_group():
     """EP 4 x EDP 2 on one host: ranks r and r + 4 hold the same experts, every rank the same dense weights."""
     weights = {"dense": 40, "expert": 40}
-    (group_plan,) = _plan_sharing_groups(
+    (chunks,) = _plan_sharing_groups(
         [_plan_input("host", weights, expert_fingerprint=str(rank % 4).encode()) for rank in range(8)]
     ).values()
 
-    assert [(chunk.ranks, list(chunk.slice_by_weight_name)) for chunk in group_plan.chunks] == [
+    assert [(chunk.ranks, list(chunk.slice_by_weight_name)) for chunk in chunks] == [
         (tuple(range(8)), ["dense"]),
         ((0, 4), ["expert"]),
         ((1, 5), ["expert"]),
@@ -598,12 +597,12 @@ def test_chunks_split_at_the_chunk_size_and_larger_weights_stand_alone(monkeypat
     monkeypatch.setattr(region_module, "SHARED_MEMORY_CHUNK_BYTES", 1024)
     plan_input = _plan_input("host", {"small_a": 512, "small_b": 512, "large": 1536, "small_c": 512})
 
-    (group_plan,) = _plan_sharing_groups([plan_input, plan_input]).values()
+    (chunks,) = _plan_sharing_groups([plan_input, plan_input]).values()
 
-    assert [chunk.nbytes for chunk in group_plan.chunks] == [1024, 1536, 512]
+    assert [chunk.nbytes for chunk in chunks] == [1024, 1536, 512]
     assert [
         {name: weight_slice.byte_offset for name, weight_slice in chunk.slice_by_weight_name.items()}
-        for chunk in group_plan.chunks
+        for chunk in chunks
     ] == [{"small_a": 0, "small_b": 512}, {"large": 0}, {"small_c": 0}]
 
 
