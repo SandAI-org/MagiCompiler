@@ -15,13 +15,14 @@
 """Rank-shared pinned CPU weights backed by anonymous memfd regions.
 
 Parking is a WORLD collective: every rank enters for the same models in the same order,
-including ranks without eligible weights. One gather plans the sharing groups (per NUMA node
-or per host) and splits each group's weights into chunks, each among the ranks of the group that
-hold its weights identically: all of them for a replicated weight, a shard's replicas for the
-shard (an expert parallel rank's experts under expert data parallelism). Round k parks chunk k of
-every group at once: writers allocate and fill, one exchange publishes them, readers map and
-byte-compare, and a second exchange confirms every handoff before writers close their memfd.
-An allocation-time ENOSPC keeps that chunk's weights private."""
+including ranks without eligible weights. One gather finds, on each host, the ranks that hold each
+weight identically (its holders): all of them for a replicated weight, a shard's replicas for the
+shard (an expert parallel rank's experts under expert data parallelism). The sharing scope places
+the copies of a weight among its holders, by their GPUs' NUMA nodes, and each copy's weights pack
+into chunks. Round k parks, on every host, chunks no rank takes part in twice: writers allocate and
+fill, one exchange publishes them, readers map and byte-compare, and a second exchange confirms
+every handoff before writers close their memfd. An allocation-time ENOSPC keeps that chunk's
+weights private."""
 
 from __future__ import annotations
 
@@ -42,11 +43,11 @@ from magi_compiler.config import HostWeightSharing
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.dist_utils import get_cpu_gloo_group
 from magi_compiler.utils.hash import as_flat_bytes, compute_tensor_fingerprint
-from magi_compiler.utils.numa import NumaPagePolicy, cuda_device_numa_node, numa_page_policy, online_numa_nodes
+from magi_compiler.utils.numa import NumaPagePolicy, cuda_device_numa_node, numa_page_policy
 
 from .host_memory_pool import ALIGN_BYTES, _register_host_memory, _unregister_host_memory
 
-# Arbitrary; a host's transient pageable-plus-shared peak grows by one chunk per sharing group.
+# Arbitrary; a round grows a host's transient pageable-plus-shared peak by its chunks there, at most one per two ranks.
 SHARED_MEMORY_CHUNK_BYTES = 256 << 20
 
 
@@ -63,7 +64,8 @@ class _WeightDescriptor:
 @dataclass(frozen=True)
 class _RankPlanInput:
     hostname: str
-    sharing_group: str
+    # The NUMA node of the rank's GPU; None where the platform does not say.
+    numa_node: int | None
     descriptor_by_weight_name: dict[str, _WeightDescriptor]
 
 
@@ -74,20 +76,22 @@ class _WeightSlice:
 
 
 @dataclass(frozen=True)
-class _Chunk:
-    slice_by_weight_name: Mapping[str, _WeightSlice]
-    nbytes: int
-    # The ranks that hold every weight of the chunk identically: the first writes it, the others read it.
-    ranks: tuple[int, ...] = ()
-
-
-_EMPTY_CHUNK = _Chunk(slice_by_weight_name={}, nbytes=0)
-
-
-@dataclass(frozen=True)
 class _NumaPolicy:
     page_policy: NumaPagePolicy
     numa_nodes: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _Chunk:
+    slice_by_weight_name: Mapping[str, _WeightSlice]
+    nbytes: int
+    # The ranks that share the chunk's copy: the first writes it, the others read it.
+    ranks: tuple[int, ...] = ()
+    # Where the writer puts the copy's pages; None: the default policy.
+    numa_policy: _NumaPolicy | None = None
+
+
+_EMPTY_CHUNK = _Chunk(slice_by_weight_name={}, nbytes=0)
 
 
 class SharedHostChunk:
@@ -111,9 +115,9 @@ class SharedHostChunk:
             return self
         try:
             self._writer_fd = _create_shared_memory_file(
-                region_label=self._plan.region_label, nbytes=self._chunk.nbytes, numa_policy=self._plan.numa_policy
+                region_label=self._plan.region_label, nbytes=self._chunk.nbytes, numa_policy=self._chunk.numa_policy
             )
-            # Readers open the memfd through procfs, so the ranks of a group must share a PID namespace.
+            # Readers open the memfd through procfs, so the ranks of a host must share a PID namespace.
             self._region_path = f"/proc/{os.getpid()}/fd/{self._writer_fd}"
             self._mapped_region = _map_and_pin_shared_memory_file(path=self._region_path, nbytes=self._chunk.nbytes)
         except Exception as error:
@@ -170,26 +174,22 @@ class SharedHostChunk:
 @dataclass(frozen=True)
 class SharedHostParkingPlan:
     rank: int
-    # Every chunk of this rank's sharing group, including those it holds no weight of.
-    chunks: tuple[_Chunk, ...]
+    # This rank's chunk of each round, _EMPTY_CHUNK in a round it takes no part in.
+    chunk_by_round: tuple[_Chunk, ...]
     round_count: int
     region_label: str
-    numa_policy: _NumaPolicy | None
     parking_threads: int
     gloo_group: dist.ProcessGroup
 
     @property
     def group_size_by_weight_name(self) -> dict[str, int]:
         """How many ranks share each weight this rank parks in a shared chunk."""
-        return {
-            name: len(chunk.ranks) for chunk in self.chunks if self.rank in chunk.ranks for name in chunk.slice_by_weight_name
-        }
+        return {name: len(chunk.ranks) for chunk in self.chunk_by_round for name in chunk.slice_by_weight_name}
 
     def open_chunk(self, round_index: int) -> SharedHostChunk:
-        """Every rank, every round: one that holds none of its group's chunk ``round_index`` (or whose group has fewer
-        chunks) takes part with an empty one."""
-        chunk = self.chunks[round_index] if round_index < len(self.chunks) else _EMPTY_CHUNK
-        return SharedHostChunk(plan=self, chunk=chunk if self.rank in chunk.ranks else _EMPTY_CHUNK)
+        """Every rank, every round: one with no chunk in round ``round_index`` takes part with an empty one."""
+        chunk = self.chunk_by_round[round_index] if round_index < len(self.chunk_by_round) else _EMPTY_CHUNK
+        return SharedHostChunk(plan=self, chunk=chunk)
 
 
 def plan_shared_host_parking(
@@ -197,7 +197,7 @@ def plan_shared_host_parking(
 ) -> SharedHostParkingPlan | None:
     """Collective over WORLD: call for the same models in the same order and with the same sharing_scope.
 
-    Ranks without eligible CPU weights pass an empty mapping. Returns None everywhere when no group can share."""
+    Ranks without eligible CPU weights pass an empty mapping. Returns None everywhere when no host can share."""
     if not dist.is_initialized() or dist.get_world_size() == 1:
         return None
     gloo_group = get_cpu_gloo_group()
@@ -205,30 +205,38 @@ def plan_shared_host_parking(
         magi_logger.warning("host offload: no gloo group, %s keeps a private host copy on every rank", region_label)
         return None
 
-    local_plan_input, numa_policy, collection_error = None, None, None
+    local_plan_input, collection_error = None, None
     try:
-        local_plan_input, numa_policy = _collect_plan_input(
-            tensor_by_weight_name=tensor_by_weight_name, sharing_scope=sharing_scope
-        )
+        local_plan_input = _collect_plan_input(tensor_by_weight_name=tensor_by_weight_name)
     except Exception as error:
         collection_error = error
     gathered = _all_gather((local_plan_input, _error_message(collection_error)), gloo_group=gloo_group)
     _raise_for_errors(errors=[error for _, error in gathered], phase="plan input collection", local_error=collection_error)
     plan_input_by_rank = [plan_input for plan_input, _ in gathered]
 
-    chunks_by_sharing_group = _plan_sharing_groups(plan_input_by_rank)
-    round_count = max(len(chunks) for chunks in chunks_by_sharing_group.values())
+    rounds_by_host = _plan_host_rounds(plan_input_by_rank, sharing_scope=sharing_scope)
+    round_count = max(len(rounds) for rounds in rounds_by_host.values())
     if round_count == 0:
         return None
-    host_rank_count = sum(plan_input.hostname == local_plan_input.hostname for plan_input in plan_input_by_rank)
+    rank = dist.get_rank()
+    host_ranks = [
+        peer for peer, plan_input in enumerate(plan_input_by_rank) if plan_input.hostname == local_plan_input.hostname
+    ]
+    host_rounds = rounds_by_host[local_plan_input.hostname]
+    if rank == host_ranks[0]:
+        _log_host_plan(
+            region_label=region_label,
+            sharing_scope=sharing_scope,
+            host_rounds=host_rounds,
+            plan_input_by_host_rank={peer: plan_input_by_rank[peer] for peer in host_ranks},
+        )
     return SharedHostParkingPlan(
-        rank=dist.get_rank(),
-        chunks=chunks_by_sharing_group[local_plan_input.sharing_group],
+        rank=rank,
+        chunk_by_round=tuple(next((chunk for chunk in chunks if rank in chunk.ranks), _EMPTY_CHUNK) for chunks in host_rounds),
         round_count=round_count,
         region_label=region_label,
-        numa_policy=numa_policy,
         # Every rank of a host copies or compares at once; split its CPUs instead of oversubscribing them.
-        parking_threads=min(torch.get_num_threads(), max(1, len(os.sched_getaffinity(0)) // host_rank_count)),
+        parking_threads=min(torch.get_num_threads(), max(1, len(os.sched_getaffinity(0)) // len(host_ranks))),
         gloo_group=gloo_group,
     )
 
@@ -254,28 +262,16 @@ def _exchange_errors(*, local_error: Exception | None, phase: str, gloo_group: d
     _raise_for_errors(errors=errors, phase=phase, local_error=local_error)
 
 
-def _collect_plan_input(
-    *, tensor_by_weight_name: Mapping[str, torch.Tensor], sharing_scope: HostWeightSharing
-) -> tuple[_RankPlanInput, _NumaPolicy | None]:
-    hostname = socket.gethostname()
-    sharing_group, numa_policy = _sharing_group_and_numa_policy(hostname=hostname, sharing_scope=sharing_scope)
-    descriptor_by_weight_name = {name: _describe_weight(tensor) for name, tensor in tensor_by_weight_name.items()}
-    return (
-        _RankPlanInput(hostname=hostname, sharing_group=sharing_group, descriptor_by_weight_name=descriptor_by_weight_name),
-        numa_policy,
+def _collect_plan_input(*, tensor_by_weight_name: Mapping[str, torch.Tensor]) -> _RankPlanInput:
+    return _RankPlanInput(
+        hostname=socket.gethostname(),
+        numa_node=_gpu_numa_node(),
+        descriptor_by_weight_name={name: _describe_weight(tensor) for name, tensor in tensor_by_weight_name.items()},
     )
 
 
-def _sharing_group_and_numa_policy(*, hostname: str, sharing_scope: HostWeightSharing) -> tuple[str, _NumaPolicy | None]:
-    """This rank's sharing group, and where its writer should put the region's pages (None: default policy)."""
-    if sharing_scope is HostWeightSharing.PER_HOST_INTERLEAVED:
-        numa_nodes = tuple(online_numa_nodes())
-        return hostname, _NumaPolicy(page_policy="interleave", numa_nodes=numa_nodes) if len(numa_nodes) > 1 else None
-    gpu_numa_node = cuda_device_numa_node(torch.cuda.current_device())
-    if gpu_numa_node is None:
-        # Unknown GPU affinity: group by host and retain the default page policy.
-        return hostname, None
-    return f"{hostname}/numa{gpu_numa_node}", _NumaPolicy(page_policy="preferred", numa_nodes=(gpu_numa_node,))
+def _gpu_numa_node() -> int | None:
+    return cuda_device_numa_node(torch.cuda.current_device())
 
 
 def _describe_weight(tensor: torch.Tensor) -> _WeightDescriptor:
@@ -287,51 +283,149 @@ def _describe_weight(tensor: torch.Tensor) -> _WeightDescriptor:
     )
 
 
-def _plan_sharing_groups(plan_input_by_rank: list[_RankPlanInput]) -> dict[str, tuple[_Chunk, ...]]:
-    """Every group's chunks, so each rank knows how many WORLD rounds parking takes."""
-    ranks_by_sharing_group: dict[str, list[int]] = {}
+def _plan_host_rounds(
+    plan_input_by_rank: list[_RankPlanInput], *, sharing_scope: HostWeightSharing
+) -> dict[str, tuple[tuple[_Chunk, ...], ...]]:
+    """Every host's rounds, so each rank knows how many WORLD rounds parking takes."""
+    ranks_by_host: dict[str, list[int]] = {}
     for rank, plan_input in enumerate(plan_input_by_rank):
-        ranks_by_sharing_group.setdefault(plan_input.sharing_group, []).append(rank)
+        ranks_by_host.setdefault(plan_input.hostname, []).append(rank)
     return {
-        sharing_group: _plan_group_chunks({rank: plan_input_by_rank[rank] for rank in ranks})
-        for sharing_group, ranks in ranks_by_sharing_group.items()
+        hostname: _schedule_rounds(
+            _plan_host_chunks({rank: plan_input_by_rank[rank] for rank in ranks}, sharing_scope=sharing_scope)
+        )
+        for hostname, ranks in ranks_by_host.items()
     }
 
 
-def _plan_group_chunks(plan_input_by_group_rank: Mapping[int, _RankPlanInput]) -> tuple[_Chunk, ...]:
-    """Chunk the weights that two or more ranks of the group hold identically, one set of holders after another in the
-    order its lowest rank holds them; larger weights stand alone."""
+def _plan_host_chunks(
+    plan_input_by_host_rank: Mapping[int, _RankPlanInput], *, sharing_scope: HostWeightSharing
+) -> tuple[_Chunk, ...]:
+    """Chunk the copies of the weights two or more ranks of the host hold identically, one copy's ranks and placement
+    after another in the order its lowest rank holds them; larger weights stand alone."""
     holders_by_weight_key: dict[tuple[str, _WeightDescriptor], list[int]] = {}
-    for rank, plan_input in plan_input_by_group_rank.items():
+    for rank, plan_input in plan_input_by_host_rank.items():
         for weight_key in plan_input.descriptor_by_weight_name.items():
             holders_by_weight_key.setdefault(weight_key, []).append(rank)
-    weight_keys_by_holders: dict[tuple[int, ...], list[tuple[str, _WeightDescriptor]]] = {}
+    numa_node_by_rank = {rank: plan_input.numa_node for rank, plan_input in plan_input_by_host_rank.items()}
+    weight_keys_by_copy: dict[tuple[tuple[int, ...], _NumaPolicy | None], list[tuple[str, _WeightDescriptor]]] = {}
     for weight_key, holders in holders_by_weight_key.items():
-        if len(holders) > 1:
-            weight_keys_by_holders.setdefault(tuple(holders), []).append(weight_key)
+        for copy in _place_copies(holders, numa_node_by_rank=numa_node_by_rank, sharing_scope=sharing_scope):
+            weight_keys_by_copy.setdefault(copy, []).append(weight_key)
     return tuple(
         chunk
-        for holders, weight_keys in weight_keys_by_holders.items()
-        for chunk in _pack_chunks(weight_keys, ranks=holders)
+        for (ranks, numa_policy), weight_keys in weight_keys_by_copy.items()
+        for chunk in _pack_chunks(weight_keys, ranks=ranks, numa_policy=numa_policy)
     )
 
 
-def _pack_chunks(weight_keys: list[tuple[str, _WeightDescriptor]], *, ranks: tuple[int, ...]) -> list[_Chunk]:
+def _place_copies(
+    holders: list[int], *, numa_node_by_rank: Mapping[int, int | None], sharing_scope: HostWeightSharing
+) -> list[tuple[tuple[int, ...], _NumaPolicy | None]]:
+    """The copies of one weight: each copy's ranks, ascending, and where its pages go."""
+    if len(holders) < 2:
+        return []
+    if sharing_scope is HostWeightSharing.PER_HOST_FIRST:
+        return [(tuple(holders), _policy_over([numa_node_by_rank[rank] for rank in holders]))]
+    holders_by_node: dict[int | None, list[int]] = {}
+    for rank in holders:
+        holders_by_node.setdefault(numa_node_by_rank[rank], []).append(rank)
+    sharing_nodes = [node for node, node_holders in holders_by_node.items() if len(node_holders) > 1]
+    if not sharing_nodes:
+        return [(tuple(holders), _policy_over(list(holders_by_node)))]
+    lone_holders = [node_holders[0] for node_holders in holders_by_node.values() if len(node_holders) == 1]
+    copies = []
+    for node in sharing_nodes:
+        ranks = holders_by_node[node] + (lone_holders if node == sharing_nodes[0] else [])
+        copies.append((tuple(sorted(ranks)), _policy_over([node])))
+    return copies
+
+
+def _policy_over(numa_nodes: list[int | None]) -> _NumaPolicy | None:
+    """Preferred on one node, interleaved over several; None (the default policy) if any node is unknown."""
+    if None in numa_nodes:
+        return None
+    distinct_nodes = tuple(sorted(set(numa_nodes)))
+    return _NumaPolicy(page_policy="preferred" if len(distinct_nodes) == 1 else "interleave", numa_nodes=distinct_nodes)
+
+
+def _schedule_rounds(chunks: tuple[_Chunk, ...]) -> tuple[tuple[_Chunk, ...], ...]:
+    """Each chunk into the first round none of its ranks takes part in yet, so a rank writes or reads one chunk a
+    round while the copies of disjoint ranks (each node's own, a shard's) park at once."""
+    rounds: list[list[_Chunk]] = []
+    busy_ranks_by_round: list[set[int]] = []
+    for chunk in chunks:
+        round_index = next(
+            (index for index, busy_ranks in enumerate(busy_ranks_by_round) if busy_ranks.isdisjoint(chunk.ranks)), len(rounds)
+        )
+        if round_index == len(rounds):
+            rounds.append([])
+            busy_ranks_by_round.append(set())
+        rounds[round_index].append(chunk)
+        busy_ranks_by_round[round_index].update(chunk.ranks)
+    return tuple(tuple(chunks_of_round) for chunks_of_round in rounds)
+
+
+def _pack_chunks(
+    weight_keys: list[tuple[str, _WeightDescriptor]], *, ranks: tuple[int, ...], numa_policy: _NumaPolicy | None
+) -> list[_Chunk]:
     """Pack the weights ``ranks`` share into chunks of up to SHARED_MEMORY_CHUNK_BYTES; larger ones stand alone."""
     chunks = []
     slice_by_weight_name: dict[str, _WeightSlice] = {}
     chunk_bytes = 0
+
+    def close_chunk() -> None:
+        chunks.append(
+            _Chunk(slice_by_weight_name=slice_by_weight_name, nbytes=chunk_bytes, ranks=ranks, numa_policy=numa_policy)
+        )
+
     for name, descriptor in weight_keys:
         # Aligned like the private pool's regions, which also keeps every dtype view legal.
         aligned_bytes = (descriptor.nbytes + ALIGN_BYTES - 1) // ALIGN_BYTES * ALIGN_BYTES
         if slice_by_weight_name and chunk_bytes + aligned_bytes > SHARED_MEMORY_CHUNK_BYTES:
-            chunks.append(_Chunk(slice_by_weight_name=slice_by_weight_name, nbytes=chunk_bytes, ranks=ranks))
+            close_chunk()
             slice_by_weight_name, chunk_bytes = {}, 0
         slice_by_weight_name[name] = _WeightSlice(byte_offset=chunk_bytes, descriptor=descriptor)
         chunk_bytes += aligned_bytes
     if slice_by_weight_name:
-        chunks.append(_Chunk(slice_by_weight_name=slice_by_weight_name, nbytes=chunk_bytes, ranks=ranks))
+        close_chunk()
     return chunks
+
+
+def _log_host_plan(
+    *,
+    region_label: str,
+    sharing_scope: HostWeightSharing,
+    host_rounds: tuple[tuple[_Chunk, ...], ...],
+    plan_input_by_host_rank: Mapping[int, _RankPlanInput],
+) -> None:
+    """The host's shared copies by placement, and what its ranks keep private."""
+    copy_bytes_by_page_policy = {"preferred": 0, "interleave": 0, "default": 0}
+    shared_names_by_rank: dict[int, set[str]] = {rank: set() for rank in plan_input_by_host_rank}
+    for chunk in (chunk for chunks in host_rounds for chunk in chunks):
+        page_policy = chunk.numa_policy.page_policy if chunk.numa_policy is not None else "default"
+        copy_bytes_by_page_policy[page_policy] += chunk.nbytes
+        for rank in chunk.ranks:
+            shared_names_by_rank[rank].update(chunk.slice_by_weight_name)
+    private_bytes = sum(
+        descriptor.nbytes
+        for rank, plan_input in plan_input_by_host_rank.items()
+        for name, descriptor in plan_input.descriptor_by_weight_name.items()
+        if name not in shared_names_by_rank[rank]
+    )
+    magi_logger.info(
+        "host offload: %s %s on %s: shared copies %.2f GiB node-local, %.2f GiB interleaved, %.2f GiB unplaced; "
+        "%.2f GiB private over %d ranks; %d rounds",
+        region_label,
+        sharing_scope.value,
+        next(iter(plan_input_by_host_rank.values())).hostname,
+        copy_bytes_by_page_policy["preferred"] / 2**30,
+        copy_bytes_by_page_policy["interleave"] / 2**30,
+        copy_bytes_by_page_policy["default"] / 2**30,
+        private_bytes / 2**30,
+        len(plan_input_by_host_rank),
+        len(host_rounds),
+    )
 
 
 # <linux/memfd.h>

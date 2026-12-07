@@ -19,6 +19,7 @@ import json
 import os
 import re
 import socket
+from collections import Counter
 from contextlib import ExitStack
 from datetime import timedelta
 
@@ -31,11 +32,12 @@ import torch.nn as nn
 from magi_compiler.config import HostWeightSharing
 from magi_compiler.passes.weight_offload.runtime import rank_shared_host_region as region_module
 from magi_compiler.passes.weight_offload.runtime.rank_shared_host_region import (
-    _plan_sharing_groups,
+    _NumaPolicy,
+    _plan_host_chunks,
+    _plan_host_rounds,
     _RankPlanInput,
     _WeightDescriptor,
 )
-from magi_compiler.utils.numa import online_numa_nodes
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -81,7 +83,7 @@ def _failure_worker(rank: int, port: str, result_dir: str, failure_stage: str) -
     model = nn.Linear(256, 256, bias=False)
     try:
         with patch.object(module, attribute, fail_on_one_rank):
-            install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED)
+            install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_FIRST)
             with pytest.raises(RuntimeError) as error:
                 model.cuda()
         with open(os.path.join(result_dir, f"{rank}.txt"), "w") as result_file:
@@ -213,46 +215,54 @@ def _run_ranks(tmp_path, *, world_size: int, scenario: str, sharing_scope: str) 
 
 @requires_cuda
 @pytest.mark.parametrize("scenario", ["default", "numa_policy_denied"])
-def test_per_numa_node_shares_one_local_copy_per_node(tmp_path, scenario):
+def test_per_numa_first_shares_one_local_copy_per_node(tmp_path, scenario):
     world_size = 4 if torch.cuda.device_count() >= 4 else 2
-    results = _run_ranks(tmp_path, world_size=world_size, scenario=scenario, sharing_scope=HostWeightSharing.PER_NUMA_NODE)
+    results = _run_ranks(tmp_path, world_size=world_size, scenario=scenario, sharing_scope=HostWeightSharing.PER_NUMA_FIRST)
 
-    rank0_numa_node = results[0]["gpu_numa_node"]
+    numa_nodes = [result["gpu_numa_node"] for result in results]
+    rank_count_by_node = Counter(numa_nodes)
+    sharing_nodes = [node for node in dict.fromkeys(numa_nodes) if rank_count_by_node[node] > 1]
+    # The node whose copy each rank maps; "host" for the one copy of ranks each alone on its node.
+    copy_by_rank = [
+        node if rank_count_by_node[node] > 1 else sharing_nodes[0] if sharing_nodes else "host" for node in numa_nodes
+    ]
     for rank, result in enumerate(results[1:], start=1):
-        shares_rank0_copy = result["gpu_numa_node"] == rank0_numa_node
+        shares_rank0_copy = copy_by_rank[rank] == copy_by_rank[0]
         assert result["sees_rank0_writes"] == {"dense.weight": shares_rank0_copy, "expert.weight": False}, f"rank {rank}"
     for rank, result in enumerate(results):
-        writer_rank = next(i for i, peer in enumerate(results) if peer["gpu_numa_node"] == result["gpu_numa_node"])
-        writer_policies = result["policy_results_by_rank"][writer_rank]
-        group_size = sum(peer["gpu_numa_node"] == result["gpu_numa_node"] for peer in results)
-        if scenario == "numa_policy_denied" and result["gpu_numa_node"] is not None and group_size > 1:
+        writer_policies = result["policy_results_by_rank"][copy_by_rank.index(copy_by_rank[rank])]
+        page_nodes = sorted(set(numa_nodes)) if copy_by_rank[rank] == "host" else [copy_by_rank[rank]]
+        if None in page_nodes:
+            continue
+        if scenario == "numa_policy_denied":
             assert writer_policies == [False]
-        if writer_policies == [True]:
-            assert result["dense_page_numa_nodes"] == [result["gpu_numa_node"]], f"rank {rank}: {result}"
+        elif writer_policies == [True]:
+            assert result["dense_page_numa_nodes"] == page_nodes, f"rank {rank}: {result}"
 
 
 @requires_cuda
 @pytest.mark.parametrize("scenario", ["default", "numa_policy_denied"])
-def test_per_host_interleaved_shares_one_copy_spread_over_every_node(tmp_path, scenario):
+def test_per_host_first_shares_one_copy_spread_over_the_ranks_nodes(tmp_path, scenario):
     world_size = 4 if torch.cuda.device_count() >= 4 else 2
-    results = _run_ranks(
-        tmp_path, world_size=world_size, scenario=scenario, sharing_scope=HostWeightSharing.PER_HOST_INTERLEAVED
-    )
+    results = _run_ranks(tmp_path, world_size=world_size, scenario=scenario, sharing_scope=HostWeightSharing.PER_HOST_FIRST)
 
     for rank, result in enumerate(results[1:], start=1):
         assert result["sees_rank0_writes"] == {"dense.weight": True, "expert.weight": False}, f"rank {rank}"
-    if scenario == "numa_policy_denied" and len(online_numa_nodes()) > 1:
+    numa_nodes = {result["gpu_numa_node"] for result in results}
+    if None in numa_nodes:
+        return
+    if scenario == "numa_policy_denied":
         assert results[0]["policy_results_by_rank"][0] == [False]
-    if len(online_numa_nodes()) > 1 and results[0]["policy_results_by_rank"][0] == [True]:
+    elif results[0]["policy_results_by_rank"][0] == [True]:
         for rank, result in enumerate(results):
-            assert result["dense_page_numa_nodes"] == online_numa_nodes(), f"rank {rank}: {result}"
+            assert result["dense_page_numa_nodes"] == sorted(numa_nodes), f"rank {rank}: {result}"
 
 
 @requires_cuda
 def test_a_fingerprint_collision_never_hands_a_rank_another_ranks_weight(tmp_path):
     """The reader compares bytes, so a weight whose sampled fingerprint matches but whose bytes differ stays private."""
     results = _run_ranks(
-        tmp_path, world_size=2, scenario="fingerprint_collision", sharing_scope=HostWeightSharing.PER_HOST_INTERLEAVED
+        tmp_path, world_size=2, scenario="fingerprint_collision", sharing_scope=HostWeightSharing.PER_HOST_FIRST
     )
 
     assert results[1]["sees_rank0_writes"] == {"dense.weight": True, "expert.weight": False}
@@ -260,9 +270,7 @@ def test_a_fingerprint_collision_never_hands_a_rank_another_ranks_weight(tmp_pat
 
 @requires_cuda
 def test_allocation_enospc_keeps_every_weight_private(tmp_path):
-    results = _run_ranks(
-        tmp_path, world_size=2, scenario="allocation_no_room", sharing_scope=HostWeightSharing.PER_HOST_INTERLEAVED
-    )
+    results = _run_ranks(tmp_path, world_size=2, scenario="allocation_no_room", sharing_scope=HostWeightSharing.PER_HOST_FIRST)
 
     assert results[1]["sees_rank0_writes"] == {"dense.weight": False, "expert.weight": False}
 
@@ -290,10 +298,7 @@ def _defer_and_materialize_worker(rank: int, world_size: int, port: str, result_
         model = _ReplicatedModelWithExpert(rank)
         expected_weight_by_name = {name: param.detach().clone() for name, param in model.named_parameters()}
         install_host_first_hooks(
-            model,
-            min_weight_bytes=0,
-            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
-            defer_host_materialization=True,
+            model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_FIRST, defer_host_materialization=True
         )
         model.cuda()
         store = get_global_host_weight_store()
@@ -304,7 +309,7 @@ def _defer_and_materialize_worker(rank: int, world_size: int, port: str, result_
 
         materialize_deferred_host_weights(
             example_inputs=list(model.parameters()),
-            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+            host_weight_sharing=HostWeightSharing.PER_HOST_FIRST,
             region_label="deferred",
         )
 
@@ -357,7 +362,7 @@ def _reader_skips_chunks_worker(rank: int, port: str, result_dir: str) -> None:
             install_host_first_hooks(
                 model,
                 min_weight_bytes=0,
-                host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+                host_weight_sharing=HostWeightSharing.PER_HOST_FIRST,
                 defer_host_materialization=True,
             )
             model.cuda()
@@ -368,7 +373,7 @@ def _reader_skips_chunks_worker(rank: int, port: str, result_dir: str) -> None:
                     store.make_weight_resident(slot)
             materialize_deferred_host_weights(
                 example_inputs=list(model.parameters()),
-                host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+                host_weight_sharing=HostWeightSharing.PER_HOST_FIRST,
                 region_label="skips",
             )
         matches = [
@@ -410,7 +415,7 @@ def _same_named_weights_worker(rank: int, port: str, result_dir: str) -> None:
             install_host_first_hooks(
                 module,
                 min_weight_bytes=0,
-                host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+                host_weight_sharing=HostWeightSharing.PER_HOST_FIRST,
                 defer_host_materialization=True,
             )
             module.cuda()
@@ -421,7 +426,7 @@ def _same_named_weights_worker(rank: int, port: str, result_dir: str) -> None:
             store.make_weight_resident(slots[1])
         materialize_deferred_host_weights(
             example_inputs=[module.weight for module in modules],
-            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+            host_weight_sharing=HostWeightSharing.PER_HOST_FIRST,
             region_label="same_names",
         )
         result = {"device_only": [], "matches_own_weights": [], "in_shared_region": []}
@@ -466,10 +471,7 @@ def _release_after_sharing_worker(rank: int, port: str, result_dir: str) -> None
     try:
         model = _ReplicatedModelWithExpert(rank)
         install_host_first_hooks(
-            model,
-            min_weight_bytes=0,
-            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
-            defer_host_materialization=True,
+            model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_FIRST, defer_host_materialization=True
         )
         model.cuda()
         store = get_global_host_weight_store()
@@ -488,7 +490,7 @@ def _release_after_sharing_worker(rank: int, port: str, result_dir: str) -> None
         with patch.object(store, "reserve_host_buffer", side_effect=record_alive_originals):
             materialize_deferred_host_weights(
                 example_inputs=list(model.parameters()),
-                host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+                host_weight_sharing=HostWeightSharing.PER_HOST_FIRST,
                 region_label="release",
             )
         with open(os.path.join(result_dir, f"{rank}.json"), "w") as result_file:
@@ -507,10 +509,16 @@ def test_a_shared_weights_cpu_original_is_freed_before_the_private_copies(tmp_pa
         assert json.loads((tmp_path / f"{rank}.json").read_text()) == [["expert.weight"]], f"rank {rank}"
 
 
-def _plan_input(sharing_group: str, nbytes_by_weight_name: dict[str, int], expert_fingerprint: bytes = b"") -> _RankPlanInput:
+def _plan_input(
+    nbytes_by_weight_name: dict[str, int],
+    *,
+    hostname: str = "host",
+    numa_node: int | None = None,
+    expert_fingerprint: bytes = b"",
+) -> _RankPlanInput:
     return _RankPlanInput(
-        hostname=sharing_group,
-        sharing_group=sharing_group,
+        hostname=hostname,
+        numa_node=numa_node,
         descriptor_by_weight_name={
             name: _WeightDescriptor(
                 shape=(nbytes,),
@@ -554,18 +562,40 @@ def test_a_python_without_os_memfd_create_still_creates_a_memfd(monkeypatch):
         os.close(file_descriptor)
 
 
-def test_each_group_shares_only_what_all_its_ranks_hold_identically():
+def _preferred(node: int) -> _NumaPolicy:
+    return _NumaPolicy(page_policy="preferred", numa_nodes=(node,))
+
+
+def _interleave(*nodes: int) -> _NumaPolicy:
+    return _NumaPolicy(page_policy="interleave", numa_nodes=nodes)
+
+
+def _copies(chunks) -> list[tuple[tuple[int, ...], _NumaPolicy | None, list[str]]]:
+    return [(chunk.ranks, chunk.numa_policy, list(chunk.slice_by_weight_name)) for chunk in chunks]
+
+
+def _host_copies(numa_nodes: list[int | None], weights_by_rank: list[dict[str, int]], sharing_scope: HostWeightSharing):
+    plan_input_by_rank = {
+        rank: _plan_input(weights, numa_node=numa_node)
+        for rank, (numa_node, weights) in enumerate(zip(numa_nodes, weights_by_rank))
+    }
+    return _copies(_plan_host_chunks(plan_input_by_rank, sharing_scope=sharing_scope))
+
+
+@pytest.mark.parametrize("sharing_scope", [HostWeightSharing.PER_NUMA_FIRST, HostWeightSharing.PER_HOST_FIRST])
+def test_ranks_share_only_with_ranks_of_their_host_that_hold_the_same_bytes(sharing_scope):
     weights = {"dense": 40, "norm": 40, "expert": 40}
-    chunks_by_sharing_group = _plan_sharing_groups(
+    rounds_by_host = _plan_host_rounds(
         [
-            _plan_input("host_a", weights, expert_fingerprint=b"0"),
-            _plan_input("host_a", weights, expert_fingerprint=b"1"),
-            _plan_input("host_b", weights),
-            _plan_input("host_c", weights),
-        ]
+            _plan_input(weights, hostname="host_a", expert_fingerprint=b"0"),
+            _plan_input(weights, hostname="host_a", expert_fingerprint=b"1"),
+            _plan_input(weights, hostname="host_b"),
+            _plan_input(weights, hostname="host_c"),
+        ],
+        sharing_scope=sharing_scope,
     )
 
-    (chunk,) = chunks_by_sharing_group["host_a"]
+    ((chunk,),) = rounds_by_host["host_a"]
     assert chunk.ranks == (0, 1)
     # Every weight starts on the private pool's alignment.
     assert {name: weight_slice.byte_offset for name, weight_slice in chunk.slice_by_weight_name.items()} == {
@@ -573,41 +603,121 @@ def test_each_group_shares_only_what_all_its_ranks_hold_identically():
         "norm": 512,
     }
     assert chunk.nbytes == 1024
-    # A rank alone in its group shares nothing.
-    assert chunks_by_sharing_group["host_b"] == () and chunks_by_sharing_group["host_c"] == ()
+    # A rank alone on its host shares nothing, however many hosts hold the same bytes.
+    assert rounds_by_host["host_b"] == () and rounds_by_host["host_c"] == ()
 
 
-def test_the_replicas_of_a_shard_share_it_apart_from_the_rest_of_the_group():
-    """EP 4 x EDP 2 on one host: ranks r and r + 4 hold the same experts, every rank the same dense weights."""
-    weights = {"dense": 40, "expert": 40}
-    (chunks,) = _plan_sharing_groups(
-        [_plan_input("host", weights, expert_fingerprint=str(rank % 4).encode()) for rank in range(8)]
-    ).values()
+@pytest.mark.parametrize(
+    "sharing_scope, expected_copies",
+    [
+        (
+            HostWeightSharing.PER_NUMA_FIRST,
+            [((0, 1, 2, 3), _preferred(0), ["dense"]), ((4, 5, 6, 7), _preferred(1), ["dense"])],
+        ),
+        (HostWeightSharing.PER_HOST_FIRST, [(tuple(range(8)), _interleave(0, 1), ["dense"])]),
+    ],
+)
+def test_the_replicas_of_a_shard_across_nodes_share_one_copy_either_way(sharing_scope, expected_copies):
+    """EP 4 x EDP 2, EP innermost, on a host with GPUs 0-3 on node 0: ranks r and r + 4 hold the same experts."""
+    weights_by_rank = [{"dense": 40, f"expert{rank % 4}": 40} for rank in range(8)]
 
-    assert [(chunk.ranks, list(chunk.slice_by_weight_name)) for chunk in chunks] == [
-        (tuple(range(8)), ["dense"]),
-        ((0, 4), ["expert"]),
-        ((1, 5), ["expert"]),
-        ((2, 6), ["expert"]),
-        ((3, 7), ["expert"]),
+    copies = _host_copies([rank // 4 for rank in range(8)], weights_by_rank, sharing_scope)
+
+    assert copies == expected_copies + [((expert, expert + 4), _interleave(0, 1), [f"expert{expert}"]) for expert in range(4)]
+
+
+@pytest.mark.parametrize("sharing_scope", [HostWeightSharing.PER_NUMA_FIRST, HostWeightSharing.PER_HOST_FIRST])
+def test_holders_on_one_node_keep_one_copy_on_it(sharing_scope):
+    """EP 4 x EDP 2, EDP innermost: ranks 2k and 2k + 1 hold the same experts, on one node."""
+    weights_by_rank = [{f"expert{rank // 2}": 40} for rank in range(8)]
+
+    copies = _host_copies([rank // 4 for rank in range(8)], weights_by_rank, sharing_scope)
+
+    assert copies == [((2 * expert, 2 * expert + 1), _preferred(expert // 2), [f"expert{expert}"]) for expert in range(4)]
+
+
+@pytest.mark.parametrize(
+    "numa_nodes, expected_per_numa_first, expected_per_host_first",
+    [
+        # A holder alone on its node maps the copy of the other.
+        ([0, 0, 1], [((0, 1, 2), _preferred(0))], [((0, 1, 2), _interleave(0, 1))]),
+        ([0, 1, 1], [((0, 1, 2), _preferred(1))], [((0, 1, 2), _interleave(0, 1))]),
+        # ... the copy of the lowest node with one.
+        ([0, 0, 1, 1, 2], [((0, 1, 4), _preferred(0)), ((2, 3), _preferred(1))], [((0, 1, 2, 3, 4), _interleave(0, 1, 2))]),
+        # Holders alone on their nodes share one copy over those nodes only.
+        ([0, 2], [((0, 1), _interleave(0, 2))], [((0, 1), _interleave(0, 2))]),
+        # An unknown node leaves the copy to the default policy.
+        ([None, None, None], [((0, 1, 2), None)], [((0, 1, 2), None)]),
+        ([0, 0, None], [((0, 1, 2), _preferred(0))], [((0, 1, 2), None)]),
+    ],
+)
+def test_where_the_copies_of_a_weight_go(numa_nodes, expected_per_numa_first, expected_per_host_first):
+    weights_by_rank = [{"dense": 40}] * len(numa_nodes)
+
+    for sharing_scope, expected in (
+        (HostWeightSharing.PER_NUMA_FIRST, expected_per_numa_first),
+        (HostWeightSharing.PER_HOST_FIRST, expected_per_host_first),
+    ):
+        copies = _host_copies(numa_nodes, weights_by_rank, sharing_scope)
+        assert copies == [(ranks, policy, ["dense"]) for ranks, policy in expected], sharing_scope
+
+
+def test_a_weight_one_rank_holds_stays_private():
+    copies = _host_copies([0, 1], [{"dense": 40, "shard0": 40}, {"dense": 40, "shard1": 40}], HostWeightSharing.PER_NUMA_FIRST)
+
+    assert copies == [((0, 1), _interleave(0, 1), ["dense"])]
+
+
+def test_a_round_parks_the_copies_of_disjoint_ranks_together():
+    """Each node's dense copy and each shard's copy park at once; a rank takes part in one chunk a round."""
+    weights_by_rank = [{"dense": 40, f"expert{rank % 4}": 40} for rank in range(8)]
+    plan_input_by_rank = [_plan_input(weights, numa_node=rank // 4) for rank, weights in enumerate(weights_by_rank)]
+
+    (rounds,) = _plan_host_rounds(plan_input_by_rank, sharing_scope=HostWeightSharing.PER_NUMA_FIRST).values()
+
+    assert [[chunk.ranks for chunk in chunks] for chunks in rounds] == [
+        [(0, 1, 2, 3), (4, 5, 6, 7)],
+        [(0, 4), (1, 5), (2, 6), (3, 7)],
     ]
+
+
+def test_each_host_plans_its_own_rounds(monkeypatch):
+    monkeypatch.setattr(region_module, "SHARED_MEMORY_CHUNK_BYTES", 512)
+    plan_input_by_rank = [
+        _plan_input({"a": 512, "b": 512}, hostname="host_a"),
+        _plan_input({"a": 512, "b": 512}, hostname="host_a"),
+        _plan_input({"a": 512}, hostname="host_b"),
+        _plan_input({"a": 512}, hostname="host_b"),
+    ]
+
+    rounds_by_host = _plan_host_rounds(plan_input_by_rank, sharing_scope=HostWeightSharing.PER_HOST_FIRST)
+
+    ranks_by_round_by_host = {
+        hostname: [[chunk.ranks for chunk in chunks] for chunks in rounds] for hostname, rounds in rounds_by_host.items()
+    }
+    assert ranks_by_round_by_host == {"host_a": [[(0, 1)], [(0, 1)]], "host_b": [[(2, 3)]]}
+
+
+def test_retired_sharing_names_say_what_replaced_them():
+    for retired, current in (("per_numa_node", "per_numa_first"), ("per_host_interleaved", "per_host_first")):
+        with pytest.raises(ValueError, match=f"is now '{current}'"):
+            HostWeightSharing(retired)
 
 
 def test_chunks_split_at_the_chunk_size_and_larger_weights_stand_alone(monkeypatch):
     monkeypatch.setattr(region_module, "SHARED_MEMORY_CHUNK_BYTES", 1024)
-    plan_input = _plan_input("host", {"small_a": 512, "small_b": 512, "large": 1536, "small_c": 512})
+    plan_input = _plan_input({"small_a": 512, "small_b": 512, "large": 1536, "small_c": 512})
 
-    (chunks,) = _plan_sharing_groups([plan_input, plan_input]).values()
+    chunks = _plan_host_chunks({0: plan_input, 1: plan_input}, sharing_scope=HostWeightSharing.PER_HOST_FIRST)
 
     assert [chunk.nbytes for chunk in chunks] == [1024, 1536, 512]
     assert [
-        {name: weight_slice.byte_offset for name, weight_slice in chunk.slice_by_weight_name.items()}
-        for chunk in chunks
+        {name: weight_slice.byte_offset for name, weight_slice in chunk.slice_by_weight_name.items()} for chunk in chunks
     ] == [{"small_a": 0, "small_b": 512}, {"large": 0}, {"small_c": 0}]
 
 
 _WEIGHT_BYTES = 4 << 20
-_GROUP_COUNT = 2
+_NUMA_NODE_COUNT = 2
 
 
 def _chunk_peak_worker(rank: int, port: str, result_dir: str, weight_counts: tuple[int, ...], shared_state) -> None:
@@ -640,11 +750,11 @@ def _chunk_peak_worker(rank: int, port: str, result_dir: str, weight_counts: tup
         param.data = torch.empty(0)
         return 0
 
-    sharing_group = f"host/numa{rank * _GROUP_COUNT // len(weight_counts)}"
+    numa_node = rank * _NUMA_NODE_COUNT // len(weight_counts)
     try:
         with (
             patch.object(region_module, "SHARED_MEMORY_CHUNK_BYTES", _WEIGHT_BYTES),
-            patch.object(region_module, "_sharing_group_and_numa_policy", return_value=(sharing_group, None)),
+            patch.object(region_module, "_gpu_numa_node", return_value=numa_node),
             patch.object(region_module, "_create_shared_memory_file", side_effect=create_and_count),
             patch.object(
                 region_module,
@@ -656,7 +766,7 @@ def _chunk_peak_worker(rank: int, port: str, result_dir: str, weight_counts: tup
             parking_plan = region_module.plan_shared_host_parking(
                 tensor_by_weight_name={names[0]: param.detach() for names, param in parameters},
                 region_label="peak_test",
-                sharing_scope=HostWeightSharing.PER_NUMA_NODE,
+                sharing_scope=HostWeightSharing.PER_NUMA_FIRST,
             )
             assert allocation_sizes == [], "planning must not allocate shared pages"
             _, shared_bytes = weight_lifecycle._park_parameters(cpu_parameters=parameters, parking_plan=parking_plan)
@@ -669,8 +779,8 @@ def _chunk_peak_worker(rank: int, port: str, result_dir: str, weight_counts: tup
 
 
 @pytest.mark.parametrize("weight_counts", [(6, 6, 6, 6), (6, 6, 3, 3)])
-def test_groups_park_concurrently_within_one_chunk_each(tmp_path, weight_counts: tuple[int, ...]) -> None:
-    """Each group allocates its next chunk only after its readers released the last one's originals."""
+def test_node_copies_park_concurrently_within_one_chunk_each(tmp_path, weight_counts: tuple[int, ...]) -> None:
+    """Each node's copy allocates its next chunk only after its readers released the last one's originals."""
     context = mp.get_context("spawn")
     shared_state = (
         context.RawArray("q", [count * _WEIGHT_BYTES for count in weight_counts]),
@@ -682,7 +792,7 @@ def test_groups_park_concurrently_within_one_chunk_each(tmp_path, weight_counts:
 
     remaining_bytes, _, peak_extra_bytes, _ = shared_state
     assert list(remaining_bytes) == [0] * 4
-    assert peak_extra_bytes.value <= _GROUP_COUNT * _WEIGHT_BYTES
+    assert peak_extra_bytes.value <= _NUMA_NODE_COUNT * _WEIGHT_BYTES
     allocation_sizes = [size for rank in range(4) for size in json.loads((tmp_path / f"{rank}.json").read_text())]
     assert allocation_sizes == [_WEIGHT_BYTES] * (weight_counts[0] + weight_counts[2])
 
@@ -711,7 +821,7 @@ def _replica_parking_worker(rank: int, port: str, result_dir: str) -> None:
 
     try:
         with (
-            patch.object(region_module, "_sharing_group_and_numa_policy", return_value=("host", None)),
+            patch.object(region_module, "_gpu_numa_node", return_value=None),
             patch.object(region_module, "_create_shared_memory_file", side_effect=create_and_count),
             patch.object(
                 region_module,
@@ -723,7 +833,7 @@ def _replica_parking_worker(rank: int, port: str, result_dir: str) -> None:
             parking_plan = region_module.plan_shared_host_parking(
                 tensor_by_weight_name={names[0]: param.detach() for names, param in parameters},
                 region_label="replica_test",
-                sharing_scope=HostWeightSharing.PER_HOST_INTERLEAVED,
+                sharing_scope=HostWeightSharing.PER_HOST_FIRST,
             )
             _, shared_bytes = weight_lifecycle._park_parameters(cpu_parameters=parameters, parking_plan=parking_plan)
         result = {
@@ -768,7 +878,7 @@ def _asymmetric_parking_worker(rank: int, port: str, result_dir: str, scenario: 
                 model.cuda()
             else:
                 model = nn.Identity()
-        install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED)
+        install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_FIRST)
         model.cuda()
         store = get_global_host_weight_store()
         parked_weights = [store.slot_for_tensor(param) is not None for param in model.parameters()]
@@ -839,7 +949,7 @@ def _compiled_inference_worker(rank: int, port: str, result_dir: str, sharing_sc
 
 
 @requires_cuda
-@pytest.mark.parametrize("sharing_scope", [HostWeightSharing.PER_NUMA_NODE, HostWeightSharing.PER_HOST_INTERLEAVED])
+@pytest.mark.parametrize("sharing_scope", [HostWeightSharing.PER_NUMA_FIRST, HostWeightSharing.PER_HOST_FIRST])
 def test_public_compile_config_shared_inference_matches_private(tmp_path, sharing_scope: str) -> None:
     """Both sharing modes must preserve compiled H2D execution and match the private-copy output on every rank."""
     mp.spawn(_compiled_inference_worker, args=(_free_port(), str(tmp_path), sharing_scope), nprocs=2, join=True)
@@ -860,15 +970,12 @@ def _classify_deferred_sharing_worker(rank: int, port: str, result_dir: str) -> 
     try:
         model = _ReplicatedModelWithExpert(rank)
         install_host_first_hooks(
-            model,
-            min_weight_bytes=0,
-            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
-            defer_host_materialization=True,
+            model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_FIRST, defer_host_materialization=True
         )
         model.cuda()
         classify_deferred_host_weight_sharing(
             example_inputs=list(model.parameters()),
-            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+            host_weight_sharing=HostWeightSharing.PER_HOST_FIRST,
             region_label="classify",
         )
         group_size_by_name = {

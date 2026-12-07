@@ -203,16 +203,27 @@ class OffloadPolicy(Enum):
 @unique
 class HostWeightSharing(Enum):
     """
-    Which ranks keep one rank-shared host copy of the CPU weights they hold identically.
+    How many rank-shared host copies the ranks of a host keep of a CPU weight they hold identically (its holders).
+    No copy is shared across hosts; a weight one rank of a host holds stays private.
 
     OFF: every rank keeps a private copy.
-    PER_NUMA_NODE: one copy per GPU NUMA node, placed on that node.
-    PER_HOST_INTERLEAVED: one copy per host, interleaved over its NUMA nodes.
+    PER_NUMA_FIRST: one copy on each GPU NUMA node where two or more holders sit, for those; a holder alone on its
+        node maps the copy of the lowest such node, and where every holder is alone on its node, they share one
+        copy interleaved over their nodes.
+    PER_HOST_FIRST: one copy, on the holders' node if they sit on one, else interleaved over their nodes: the least
+        host memory, for a host short of it.
     """
 
     OFF = "off"
-    PER_NUMA_NODE = "per_numa_node"
-    PER_HOST_INTERLEAVED = "per_host_interleaved"
+    PER_NUMA_FIRST = "per_numa_first"
+    PER_HOST_FIRST = "per_host_first"
+
+    @classmethod
+    def _missing_(cls, value: object) -> None:
+        renamed = {"per_numa_node": cls.PER_NUMA_FIRST, "per_host_interleaved": cls.PER_HOST_FIRST}
+        if value in renamed:
+            raise ValueError(f"offload_host_weight_sharing {value!r} is now {renamed[value].value!r}")
+        return None
 
 
 class OffloadConfig(BaseModel):
@@ -261,10 +272,11 @@ class OffloadConfig(BaseModel):
         HostWeightSharing.OFF,
         description=(
             "Share identical CPU weights across ranks on their first CUDA move, or for to_empty weights, which then "
-            "load into pageable staging, at handoff. 'off': a private copy per rank; 'per_numa_node': one copy per GPU "
-            "NUMA node, placed on that node; 'per_host_interleaved': one copy per host, interleaved over its NUMA nodes. "
-            "NUMA placement is best effort. A weight is shared only where every rank of the group holds the same bytes, "
-            "so FSDP shards usually stay private. When enabled, every WORLD rank must move the same compiled models to "
+            "load into pageable staging, at handoff, among the ranks of a host that hold the same bytes. 'off': a private "
+            "copy per rank; 'per_numa_first': one copy on each GPU NUMA node with two or more of those ranks, a rank "
+            "alone on its node mapping another node's; 'per_host_first': one copy per host, interleaved over the nodes "
+            "of those ranks. NUMA placement is best effort. FSDP shards, held by one rank, stay private. When enabled, "
+            "every WORLD rank must move the same compiled models to "
             "CUDA, and hand off the same to_empty models, in the same order, and the ranks of a host must share a PID "
             "namespace."
         ),
