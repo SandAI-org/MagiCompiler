@@ -200,6 +200,21 @@ class OffloadPolicy(Enum):
     HEURISTIC = "HEURISTIC"
 
 
+@unique
+class HostWeightSharing(Enum):
+    """
+    Which ranks keep one rank-shared host copy of the CPU weights they hold identically.
+
+    OFF: every rank keeps a private copy.
+    PER_NUMA_NODE: one copy per GPU NUMA node, placed on that node.
+    PER_HOST_INTERLEAVED: one copy per host, interleaved over its NUMA nodes.
+    """
+
+    OFF = "off"
+    PER_NUMA_NODE = "per_numa_node"
+    PER_HOST_INTERLEAVED = "per_host_interleaved"
+
+
 class OffloadConfig(BaseModel):
     model_cpu_offload: bool = Field(False, description="Whether to offload the model to CPU.")
     gpu_resident_weight_ratio: float = Field(
@@ -242,8 +257,8 @@ class OffloadConfig(BaseModel):
         ),
     )
     offload_min_shard_mib: int = Field(1, ge=0, description="Minimum local-shard size in MiB for weight offload.")
-    offload_host_weight_sharing: Literal["off", "per_numa_node", "per_host_interleaved"] = Field(
-        "off",
+    offload_host_weight_sharing: HostWeightSharing = Field(
+        HostWeightSharing.OFF,
         description=(
             "Share identical unsharded CPU weights across ranks on their first CUDA move. 'off': a private copy per "
             "rank; 'per_numa_node': one copy per GPU NUMA node, placed on that node; 'per_host_interleaved': one copy "

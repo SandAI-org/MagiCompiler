@@ -33,13 +33,14 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 
+from magi_compiler.config import HostWeightSharing
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.dist_utils import get_cpu_gloo_group
 from magi_compiler.utils.torch_threads import intra_op_threads
 
 from ..transfer_overlap import rank_sync
 from .runtime.host_weights import HostWeightStore, get_global_host_weight_store
-from .runtime.rank_shared_host_region import HostWeightSharing, SharedHostChunk, plan_shared_host_parking
+from .runtime.rank_shared_host_region import SharedHostChunk, plan_shared_host_parking
 
 
 @dataclass(frozen=True)
@@ -53,9 +54,9 @@ def classify_deferred_host_weight_sharing(
 ) -> None:
     """Record host-sharing group size for deferred slots before placement chooses residents.
 
-    Unless ``host_weight_sharing`` is "off", this is a collective over WORLD on every compile.
+    Unless ``host_weight_sharing`` is ``HostWeightSharing.OFF``, this is a collective over WORLD on every compile.
     """
-    if host_weight_sharing == "off":
+    if host_weight_sharing is HostWeightSharing.OFF:
         return
     store = get_global_host_weight_store()
     graph_input_slots = _host_slots_of_graph_inputs(example_inputs=example_inputs, store=store)
@@ -82,7 +83,7 @@ def materialize_deferred_host_weights(
 ) -> None:
     """Complete every deferred slot of the models whose weights this compiled graph reads.
 
-    Unless ``host_weight_sharing`` is "off", this is a collective over WORLD on every compile.
+    Unless ``host_weight_sharing`` is ``HostWeightSharing.OFF``, this is a collective over WORLD on every compile.
     """
     store = get_global_host_weight_store()
     graph_input_slots = _host_slots_of_graph_inputs(example_inputs=example_inputs, store=store)
@@ -91,7 +92,7 @@ def materialize_deferred_host_weights(
         return
     resident_slots = [slot for slot in pending_slots if store.is_resident(slot)]
     offloaded_slots = [slot for slot in pending_slots if not store.is_resident(slot)]
-    if host_weight_sharing == "off":
+    if host_weight_sharing is HostWeightSharing.OFF:
         host_copy_bytes = _complete_with_private_host_copies(store=store, offloaded_slots=offloaded_slots)
     else:
         host_copy_bytes = _complete_with_shared_host_copies(
@@ -139,7 +140,7 @@ def _host_slots_of_graph_inputs(*, example_inputs: Sequence[Any], store: HostWei
 
 
 def _any_rank_has_pending_slots(*, has_pending_slots: bool, host_weight_sharing: HostWeightSharing) -> bool:
-    if host_weight_sharing == "off":
+    if host_weight_sharing is HostWeightSharing.OFF:
         return has_pending_slots
     # Every rank must take the same branch into the shared region's collectives.
     return rank_sync.any_rank_has_flag(has_pending_slots)

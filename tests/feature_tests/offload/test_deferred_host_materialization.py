@@ -23,6 +23,7 @@ import weakref
 import pytest
 import torch
 
+from magi_compiler.config import HostWeightSharing
 from magi_compiler.passes.weight_offload import get_global_host_weight_store, install_host_first_hooks
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -146,7 +147,7 @@ def test_first_compile_places_each_deferred_weight_once(max_device_weight_mib, i
 
 @requires_cuda
 @pytest.mark.usefixtures("no_process_group")
-@pytest.mark.parametrize("host_weight_sharing", ["off", "per_host_interleaved"])
+@pytest.mark.parametrize("host_weight_sharing", [HostWeightSharing.OFF, HostWeightSharing.PER_HOST_INTERLEAVED])
 def test_each_cpu_original_is_freed_before_the_next_host_copy(monkeypatch, host_weight_sharing):
     """Sharing that ends up sharing nothing must still free each CPU original right after its copy,
     or the host holds every original and every copy at once."""

@@ -28,6 +28,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 
+from magi_compiler.config import HostWeightSharing
 from magi_compiler.passes.weight_offload.runtime import rank_shared_host_region as region_module
 from magi_compiler.passes.weight_offload.runtime.rank_shared_host_region import (
     _plan_sharing_groups,
@@ -80,7 +81,7 @@ def _failure_worker(rank: int, port: str, result_dir: str, failure_stage: str) -
     model = nn.Linear(256, 256, bias=False)
     try:
         with patch.object(module, attribute, fail_on_one_rank):
-            install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing="per_host_interleaved")
+            install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED)
             with pytest.raises(RuntimeError) as error:
                 model.cuda()
         with open(os.path.join(result_dir, f"{rank}.txt"), "w") as result_file:
@@ -214,7 +215,7 @@ def _run_ranks(tmp_path, *, world_size: int, scenario: str, sharing_scope: str) 
 @pytest.mark.parametrize("scenario", ["default", "numa_policy_denied"])
 def test_per_numa_node_shares_one_local_copy_per_node(tmp_path, scenario):
     world_size = 4 if torch.cuda.device_count() >= 4 else 2
-    results = _run_ranks(tmp_path, world_size=world_size, scenario=scenario, sharing_scope="per_numa_node")
+    results = _run_ranks(tmp_path, world_size=world_size, scenario=scenario, sharing_scope=HostWeightSharing.PER_NUMA_NODE)
 
     rank0_numa_node = results[0]["gpu_numa_node"]
     for rank, result in enumerate(results[1:], start=1):
@@ -234,7 +235,9 @@ def test_per_numa_node_shares_one_local_copy_per_node(tmp_path, scenario):
 @pytest.mark.parametrize("scenario", ["default", "numa_policy_denied"])
 def test_per_host_interleaved_shares_one_copy_spread_over_every_node(tmp_path, scenario):
     world_size = 4 if torch.cuda.device_count() >= 4 else 2
-    results = _run_ranks(tmp_path, world_size=world_size, scenario=scenario, sharing_scope="per_host_interleaved")
+    results = _run_ranks(
+        tmp_path, world_size=world_size, scenario=scenario, sharing_scope=HostWeightSharing.PER_HOST_INTERLEAVED
+    )
 
     for rank, result in enumerate(results[1:], start=1):
         assert result["sees_rank0_writes"] == {"dense.weight": True, "expert.weight": False}, f"rank {rank}"
@@ -248,14 +251,18 @@ def test_per_host_interleaved_shares_one_copy_spread_over_every_node(tmp_path, s
 @requires_cuda
 def test_a_fingerprint_collision_never_hands_a_rank_another_ranks_weight(tmp_path):
     """The reader compares bytes, so a weight whose sampled fingerprint matches but whose bytes differ stays private."""
-    results = _run_ranks(tmp_path, world_size=2, scenario="fingerprint_collision", sharing_scope="per_host_interleaved")
+    results = _run_ranks(
+        tmp_path, world_size=2, scenario="fingerprint_collision", sharing_scope=HostWeightSharing.PER_HOST_INTERLEAVED
+    )
 
     assert results[1]["sees_rank0_writes"] == {"dense.weight": True, "expert.weight": False}
 
 
 @requires_cuda
 def test_allocation_enospc_keeps_every_weight_private(tmp_path):
-    results = _run_ranks(tmp_path, world_size=2, scenario="allocation_no_room", sharing_scope="per_host_interleaved")
+    results = _run_ranks(
+        tmp_path, world_size=2, scenario="allocation_no_room", sharing_scope=HostWeightSharing.PER_HOST_INTERLEAVED
+    )
 
     assert results[1]["sees_rank0_writes"] == {"dense.weight": False, "expert.weight": False}
 
@@ -283,7 +290,10 @@ def _defer_and_materialize_worker(rank: int, world_size: int, port: str, result_
         model = _ReplicatedModelWithExpert(rank)
         expected_weight_by_name = {name: param.detach().clone() for name, param in model.named_parameters()}
         install_host_first_hooks(
-            model, min_weight_bytes=0, host_weight_sharing="per_host_interleaved", defer_host_materialization=True
+            model,
+            min_weight_bytes=0,
+            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+            defer_host_materialization=True,
         )
         model.cuda()
         store = get_global_host_weight_store()
@@ -293,7 +303,9 @@ def _defer_and_materialize_worker(rank: int, world_size: int, port: str, result_
             store.make_weight_resident(slot_by_name["dense.weight"])
 
         materialize_deferred_host_weights(
-            example_inputs=list(model.parameters()), host_weight_sharing="per_host_interleaved", region_label="deferred"
+            example_inputs=list(model.parameters()),
+            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+            region_label="deferred",
         )
 
         parameter_by_name = dict(model.named_parameters())
@@ -343,7 +355,10 @@ def _reader_skips_chunks_worker(rank: int, port: str, result_dir: str) -> None:
     try:
         with patch.object(region_module, "SHARED_MEMORY_CHUNK_BYTES", 1):
             install_host_first_hooks(
-                model, min_weight_bytes=0, host_weight_sharing="per_host_interleaved", defer_host_materialization=True
+                model,
+                min_weight_bytes=0,
+                host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+                defer_host_materialization=True,
             )
             model.cuda()
             store = get_global_host_weight_store()
@@ -352,7 +367,9 @@ def _reader_skips_chunks_worker(rank: int, port: str, result_dir: str) -> None:
                 for slot in slots[:3]:
                     store.make_weight_resident(slot)
             materialize_deferred_host_weights(
-                example_inputs=list(model.parameters()), host_weight_sharing="per_host_interleaved", region_label="skips"
+                example_inputs=list(model.parameters()),
+                host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+                region_label="skips",
             )
         matches = [
             torch.equal(layer.weight.detach().cpu() if store.is_device_only(slot) else store.host_buffer(slot), expected)
@@ -391,7 +408,10 @@ def _same_named_weights_worker(rank: int, port: str, result_dir: str) -> None:
     try:
         for module in modules:
             install_host_first_hooks(
-                module, min_weight_bytes=0, host_weight_sharing="per_host_interleaved", defer_host_materialization=True
+                module,
+                min_weight_bytes=0,
+                host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+                defer_host_materialization=True,
             )
             module.cuda()
         store = get_global_host_weight_store()
@@ -401,7 +421,7 @@ def _same_named_weights_worker(rank: int, port: str, result_dir: str) -> None:
             store.make_weight_resident(slots[1])
         materialize_deferred_host_weights(
             example_inputs=[module.weight for module in modules],
-            host_weight_sharing="per_host_interleaved",
+            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
             region_label="same_names",
         )
         result = {"device_only": [], "matches_own_weights": [], "in_shared_region": []}
@@ -446,7 +466,10 @@ def _release_after_sharing_worker(rank: int, port: str, result_dir: str) -> None
     try:
         model = _ReplicatedModelWithExpert(rank)
         install_host_first_hooks(
-            model, min_weight_bytes=0, host_weight_sharing="per_host_interleaved", defer_host_materialization=True
+            model,
+            min_weight_bytes=0,
+            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+            defer_host_materialization=True,
         )
         model.cuda()
         store = get_global_host_weight_store()
@@ -464,7 +487,9 @@ def _release_after_sharing_worker(rank: int, port: str, result_dir: str) -> None
 
         with patch.object(store, "reserve_host_buffer", side_effect=record_alive_originals):
             materialize_deferred_host_weights(
-                example_inputs=list(model.parameters()), host_weight_sharing="per_host_interleaved", region_label="release"
+                example_inputs=list(model.parameters()),
+                host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+                region_label="release",
             )
         with open(os.path.join(result_dir, f"{rank}.json"), "w") as result_file:
             json.dump(alive_originals_at_each_allocation, result_file)
@@ -615,7 +640,7 @@ def _chunk_peak_worker(rank: int, port: str, result_dir: str, weight_counts: tup
             parking_plan = region_module.plan_shared_host_parking(
                 tensor_by_weight_name={names[0]: param.detach() for names, param in parameters},
                 region_label="peak_test",
-                sharing_scope="per_numa_node",
+                sharing_scope=HostWeightSharing.PER_NUMA_NODE,
             )
             assert allocation_sizes == [], "planning must not allocate shared pages"
             _, shared_bytes = weight_lifecycle._park_parameters(cpu_parameters=parameters, parking_plan=parking_plan)
@@ -666,7 +691,7 @@ def _asymmetric_parking_worker(rank: int, port: str, result_dir: str, scenario: 
                 model.cuda()
             else:
                 model = nn.Identity()
-        install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing="per_host_interleaved")
+        install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED)
         model.cuda()
         store = get_global_host_weight_store()
         parked_weights = [store.slot_for_tensor(param) is not None for param in model.parameters()]
@@ -699,7 +724,7 @@ def _compiled_inference_worker(rank: int, port: str, result_dir: str, sharing_sc
     outputs = []
     try:
         with torch.no_grad():
-            for mode in ("off", sharing_scope):
+            for mode in (HostWeightSharing.OFF, sharing_scope):
                 torch.manual_seed(0)
                 model = nn.Sequential(nn.Linear(64, 64, bias=False), nn.GELU(), nn.Linear(64, 64, bias=False))
                 inputs = torch.randn(8, 64)
@@ -737,7 +762,7 @@ def _compiled_inference_worker(rank: int, port: str, result_dir: str, sharing_sc
 
 
 @requires_cuda
-@pytest.mark.parametrize("sharing_scope", ["per_numa_node", "per_host_interleaved"])
+@pytest.mark.parametrize("sharing_scope", [HostWeightSharing.PER_NUMA_NODE, HostWeightSharing.PER_HOST_INTERLEAVED])
 def test_public_compile_config_shared_inference_matches_private(tmp_path, sharing_scope: str) -> None:
     """Both sharing modes must preserve compiled H2D execution and match the private-copy output on every rank."""
     mp.spawn(_compiled_inference_worker, args=(_free_port(), str(tmp_path), sharing_scope), nprocs=2, join=True)
@@ -758,11 +783,16 @@ def _classify_deferred_sharing_worker(rank: int, port: str, result_dir: str) -> 
     try:
         model = _ReplicatedModelWithExpert(rank)
         install_host_first_hooks(
-            model, min_weight_bytes=0, host_weight_sharing="per_host_interleaved", defer_host_materialization=True
+            model,
+            min_weight_bytes=0,
+            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+            defer_host_materialization=True,
         )
         model.cuda()
         classify_deferred_host_weight_sharing(
-            example_inputs=list(model.parameters()), host_weight_sharing="per_host_interleaved", region_label="classify"
+            example_inputs=list(model.parameters()),
+            host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED,
+            region_label="classify",
         )
         group_size_by_name = {
             name: store.host_sharing_group_size(store.slot_for_tensor(param)) for name, param in model.named_parameters()
