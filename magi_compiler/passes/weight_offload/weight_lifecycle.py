@@ -17,6 +17,8 @@
 Park eligible weights in pinned memory on meta to_empty or the first CPU-to-CUDA move.
 On that first move, weights a group of ranks holds identically can be parked once per
 NUMA node or per host in a rank-shared region (``runtime/rank_shared_host_region.py``).
+With sharing on, to_empty stages a meta-built model's weights in pageable memory instead,
+and its handoff parks the loaded bytes the same way.
 With ``defer_host_materialization`` that move only defers the weights; ``deferred_materialization.py``
 copies them once the first compile has chosen which stay resident.
 
@@ -77,6 +79,8 @@ class OffloadState:
     min_weight_bytes: int = 0
     host_weight_sharing: HostWeightSharing = "off"
     defer_host_materialization: bool = False
+    # Meta-built with sharing on: to_empty left the weights in pageable staging for handoff to park.
+    parks_at_handoff: bool = False
     parking_decided: bool = False
     handoff_status: Literal["not_started", "pending", "complete"] = "not_started"
     parked_parameter_names: tuple[str, ...] = ()
@@ -361,20 +365,22 @@ def _collect_cpu_parameters_to_park(module: nn.Module, min_weight_bytes: int) ->
 
 def _park_in_private_host_buffer(names: list[str], param: nn.Parameter) -> int:
     """Copy one weight into this rank's own pinned pool and hand it over; returns its slot."""
+    local_weight = _local_weight_tensor(param)
     host_buffer = get_global_host_weight_store().reserve_host_buffer(
-        shape=param.shape, dtype=param.dtype, parameter_name=_normalize_parameter_name(names[0])
+        shape=local_weight.shape, dtype=local_weight.dtype, parameter_name=_normalize_parameter_name(names[0])
     )
-    host_buffer.copy_(param.detach())
+    host_buffer.copy_(local_weight.detach())
     return _install_weight_standin(names=names, param=param, host_buffer=host_buffer)
 
 
 def _park_in_shared_chunk(names: list[str], param: nn.Parameter, chunk: SharedHostChunk) -> int:
     if not chunk.is_shared:
         return _park_in_private_host_buffer(names=names, param=param)
+    local_weight = _local_weight_tensor(param).detach()
     host_buffer = chunk.host_buffer(names[0])
     if chunk.is_writer:
-        host_buffer.copy_(param.detach())
-    elif not chunk.holds_identical_copy(names[0], param.detach()):
+        host_buffer.copy_(local_weight)
+    elif not chunk.holds_identical_copy(names[0], local_weight):
         magi_logger.warning(
             "host offload: %s matched the shared copy's fingerprint but not its bytes; this rank keeps a private copy",
             _normalize_parameter_name(names[0]),
@@ -431,6 +437,23 @@ def _park_parameters(
     return [slots_by_name[names[0]] for names, _ in cpu_parameters], shared_bytes
 
 
+def _plan_and_park_parameters(
+    module: nn.Module, *, cpu_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
+) -> tuple[list[int], int]:
+    """Park each weight, in a rank-shared region where peers hold the same bytes; returns the slots and shared bytes.
+    Collective unless sharing is off: every rank plans, even one without weights to park."""
+    parking_plan = (
+        None
+        if host_weight_sharing == "off"
+        else plan_shared_host_parking(
+            tensor_by_weight_name={names[0]: _local_weight_tensor(param).detach() for names, param in cpu_parameters},
+            region_label=type(module).__name__,
+            sharing_scope=host_weight_sharing,
+        )
+    )
+    return _park_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
+
+
 @torch.inference_mode(False)
 def _park_cpu_parameters(module: nn.Module, *, min_weight_bytes: int, host_weight_sharing: HostWeightSharing) -> int:
     """Hand off each weight before copying the next to avoid retaining all pageable originals."""
@@ -439,17 +462,9 @@ def _park_cpu_parameters(module: nn.Module, *, min_weight_bytes: int, host_weigh
         if _can_park_on_first_cuda_move(module)
         else []
     )
-    # Collective: every rank plans, even one without CPU weights to park.
-    parking_plan = (
-        None
-        if host_weight_sharing == "off"
-        else plan_shared_host_parking(
-            tensor_by_weight_name={names[0]: param.detach() for names, param in cpu_parameters},
-            region_label=type(module).__name__,
-            sharing_scope=host_weight_sharing,
-        )
+    host_slots, shared_bytes = _plan_and_park_parameters(
+        module=module, cpu_parameters=cpu_parameters, host_weight_sharing=host_weight_sharing
     )
-    host_slots, shared_bytes = _park_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
     if not host_slots:
         return 0
     record_handoff_slots(module=module, slots=host_slots)
@@ -596,21 +611,31 @@ def _select_meta_weight_names(module: nn.Module, *, recurse: bool, min_weight_by
     return selected_names_by_param_id
 
 
+def _host_buffer_for_meta_weight(local_weight: torch.Tensor, *, name: str, stage_for_parking: bool) -> torch.Tensor:
+    """Where ``to_empty`` points one meta weight for its loader to fill: pageable staging that the handoff
+    parks and then frees, or the pinned slot this rank keeps for good."""
+    if stage_for_parking:
+        return torch.empty(local_weight.shape, dtype=local_weight.dtype, device="cpu")
+    return get_global_host_weight_store().reserve_host_buffer(
+        shape=local_weight.shape, dtype=local_weight.dtype, parameter_name=name
+    )
+
+
 def _allocate_parameter_storage(
     tensor: torch.Tensor,
     *,
     materialize_tensor,
     selected_names_by_param_id: dict[int, str],
     host_buffers_by_param_id: dict[int, torch.Tensor],
+    stage_for_parking: bool,
 ) -> torch.Tensor:
     name = selected_names_by_param_id.get(id(tensor))
     if name is None:
         return materialize_tensor(tensor)
     host_buffer = host_buffers_by_param_id.get(id(tensor))
     if host_buffer is None:
-        local_weight = _local_weight_tensor(tensor)
-        host_buffer = get_global_host_weight_store().reserve_host_buffer(
-            shape=local_weight.shape, dtype=local_weight.dtype, parameter_name=name
+        host_buffer = _host_buffer_for_meta_weight(
+            _local_weight_tensor(tensor), name=name, stage_for_parking=stage_for_parking
         )
         host_buffers_by_param_id[id(tensor)] = host_buffer
     return _rebuild_dtensor(param=tensor, local=host_buffer) if isinstance(tensor, DTensor) else host_buffer
@@ -627,6 +652,9 @@ def _materialize_host_weights(module: nn.Module, fn, recurse: bool, *, min_weigh
     if not selected_names_by_param_id:
         return _call_class_apply(module=module, fn=fn, recurse=recurse)
 
+    # A pinned reservation stays this rank's own. Ranks can only compare bytes once the loader has
+    # written them, so sharing takes the load in pageable staging and parks it at handoff instead.
+    state.parks_at_handoff = state.host_weight_sharing != "off"
     # _apply visits every tied registration; reuse one host buffer for all of them.
     host_buffers_by_param_id: dict[int, torch.Tensor] = {}
     allocate_parameter_storage = partial(
@@ -634,17 +662,19 @@ def _materialize_host_weights(module: nn.Module, fn, recurse: bool, *, min_weigh
         materialize_tensor=fn,
         selected_names_by_param_id=selected_names_by_param_id,
         host_buffers_by_param_id=host_buffers_by_param_id,
+        stage_for_parking=state.parks_at_handoff,
     )
     result = _call_class_apply(module=module, fn=allocate_parameter_storage, recurse=recurse)
     state.handoff_status = "pending"
     state.parked_parameter_names = tuple(selected_names_by_param_id.values())
     parked_bytes = sum(buffer.numel() * buffer.element_size() for buffer in host_buffers_by_param_id.values())
     magi_logger.info(
-        "host offload: %s materialized %d weight(s), %.1f MiB, in pinned host memory for %s",
+        "host offload: %s materialized %d weight(s), %.1f MiB, for %s, in %s",
         type(module).__name__,
         len(host_buffers_by_param_id),
         parked_bytes / 2**20,
         target,
+        "pageable staging the handoff will park" if state.parks_at_handoff else "pinned host memory",
     )
     return result
 
@@ -701,7 +731,8 @@ def install_host_first_hooks(
 ) -> None:
     """Install host-first allocation and residency-aware moves once per module.
     Finish dtype conversion before parking. Sharing makes the first CUDA move a WORLD collective;
-    with ``defer_host_materialization`` that collective moves to the end of the module's compiles."""
+    with ``defer_host_materialization`` that collective moves to the end of the module's compiles,
+    and for a meta-built module to its handoff."""
     state = get_or_create_offload_state(instance)
     if state.hooks_installed:
         return
@@ -711,6 +742,30 @@ def install_host_first_hooks(
     instance._apply = _apply_with_host_offload.__get__(instance, type(instance))
     state.hooks_installed = True
     magi_logger.info("host offload: %s will materialize its offloadable weights in host memory", type(instance).__name__)
+
+
+@torch.inference_mode(False)
+def _park_staged_parameters(
+    module: nn.Module, *, parked_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
+) -> int:
+    """Park a meta-built module's loaded staging buffers and hand the weights over.
+    Each staging buffer is freed as soon as its weight is parked, so parking adds little on top of the staging."""
+    host_slots, shared_bytes = _plan_and_park_parameters(
+        module=module, cpu_parameters=parked_parameters, host_weight_sharing=host_weight_sharing
+    )
+    record_handoff_slots(module=module, slots=host_slots)
+    if not host_slots:
+        return 0
+    _guard_checkpoint_loads(module=module, host_slots=host_slots)
+    store = get_global_host_weight_store()
+    magi_logger.info(
+        "host offload: %s parked %d staged weight(s), %.1f MiB, at handoff; %.1f MiB in a rank-shared region",
+        type(module).__name__,
+        len(host_slots),
+        sum(store.slot_bytes(slot) for slot in host_slots) / 2**20,
+        shared_bytes / 2**20,
+    )
+    return len(host_slots)
 
 
 def handoff_host_weights_if_pending(instance: object) -> int:
@@ -732,6 +787,10 @@ def handoff_host_weights(module: nn.Module) -> int:
     # Consume the record once; a repeated handoff would otherwise report every name missing.
     state.parked_parameter_names = ()
     _warn_missing_parked_weights(module=module, parked_parameters=parked_parameters, expected_names=expected_names)
+    if state.parks_at_handoff:
+        return _park_staged_parameters(
+            module=module, parked_parameters=parked_parameters, host_weight_sharing=state.host_weight_sharing
+        )
     if not parked_parameters:
         record_handoff_slots(module=module, slots=())
         return 0
