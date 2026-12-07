@@ -56,16 +56,12 @@ import torch
 import torch.nn as nn
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from magi_compiler.config import HostWeightSharing
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.torch_threads import intra_op_threads
 
 from .runtime.host_weights import get_global_host_weight_store, zero_placeholder_host_buffers
-from .runtime.rank_shared_host_region import (
-    HostWeightSharing,
-    SharedHostChunk,
-    SharedHostParkingPlan,
-    plan_shared_host_parking,
-)
+from .runtime.rank_shared_host_region import SharedHostChunk, SharedHostParkingPlan, plan_shared_host_parking
 
 _TO_EMPTY_QUALNAME = "Module.to_empty.<locals>.<lambda>"
 """Only ``to_empty`` materializes; dtype casts and other ``_apply`` uses keep torch behavior."""
@@ -75,7 +71,7 @@ _TO_EMPTY_QUALNAME = "Module.to_empty.<locals>.<lambda>"
 class OffloadState:
     hooks_installed: bool = False
     min_weight_bytes: int = 0
-    host_weight_sharing: HostWeightSharing = "off"
+    host_weight_sharing: HostWeightSharing = HostWeightSharing.OFF
     defer_host_materialization: bool = False
     parking_decided: bool = False
     handoff_status: Literal["not_started", "pending", "complete"] = "not_started"
@@ -442,7 +438,7 @@ def _park_cpu_parameters(module: nn.Module, *, min_weight_bytes: int, host_weigh
     # Collective: every rank plans, even one without CPU weights to park.
     parking_plan = (
         None
-        if host_weight_sharing == "off"
+        if host_weight_sharing is HostWeightSharing.OFF
         else plan_shared_host_parking(
             tensor_by_weight_name={names[0]: param.detach() for names, param in cpu_parameters},
             region_label=type(module).__name__,
@@ -696,7 +692,7 @@ def install_host_first_hooks(
     instance: nn.Module,
     *,
     min_weight_bytes: int,
-    host_weight_sharing: HostWeightSharing = "off",
+    host_weight_sharing: HostWeightSharing = HostWeightSharing.OFF,
     defer_host_materialization: bool = False,
 ) -> None:
     """Install host-first allocation and residency-aware moves once per module.
