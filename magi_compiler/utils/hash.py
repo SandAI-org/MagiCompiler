@@ -18,7 +18,7 @@ import os
 import re
 from collections.abc import Sequence
 from functools import reduce
-from typing import Any, List, Union
+from typing import Any, Callable, List, Optional, Union
 
 import torch
 import torch.fx as fx
@@ -110,24 +110,29 @@ def as_flat_bytes(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.reshape(-1).view(torch.uint8)
 
 
-def compute_tensor_fingerprint(tensor: torch.Tensor) -> bytes:
+def compute_tensor_fingerprint(tensor: torch.Tensor, read: Optional[Callable[[int, int], memoryview]] = None) -> bytes:
     """Hash shape, dtype and up to 4 KiB of CPU tensor bytes in contiguous blocks.
 
     Block sampling touches O(1) OS pages on large file-backed mmap tensors instead of faulting
     thousands of scattered pages. A match still requires byte-for-byte verification before sharing.
+    ``read(start, count)``, if given, returns those bytes of the tensor in place of its memory.
     """
     sha256_hash = hashlib.sha256(f"{tuple(tensor.shape)},{tensor.dtype}".encode())
-    tensor_bytes = as_flat_bytes(tensor)
-    nbytes = tensor_bytes.numel()
-    raw_view = memoryview(tensor_bytes.numpy())
+    nbytes = tensor.numel() * tensor.element_size()
+    if read is None:
+        raw_view = memoryview(as_flat_bytes(tensor).numpy())
+
+        def read(start: int, count: int) -> memoryview:
+            return raw_view[start : start + count]
+
     if nbytes <= TENSOR_FINGERPRINT_SAMPLE_BYTES:
-        sha256_hash.update(raw_view)
+        sha256_hash.update(read(0, nbytes))
         return sha256_hash.digest()
     block_bytes = TENSOR_FINGERPRINT_SAMPLE_BYTES // TENSOR_FINGERPRINT_SAMPLE_BLOCKS
     max_offset = nbytes - block_bytes
     for block_index in range(TENSOR_FINGERPRINT_SAMPLE_BLOCKS):
         offset = (max_offset * block_index) // (TENSOR_FINGERPRINT_SAMPLE_BLOCKS - 1)
-        sha256_hash.update(raw_view[offset : offset + block_bytes])
+        sha256_hash.update(read(offset, block_bytes))
     return sha256_hash.digest()
 
 

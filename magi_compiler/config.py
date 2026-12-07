@@ -273,7 +273,8 @@ class OffloadConfig(BaseModel):
         False,
         description=(
             "With graph_weight_offload on a host-built model: the first CUDA move only records each offloadable "
-            "weight's CPU original (e.g. a checkpoint mmap) and binds its slot to a shared zero placeholder, so "
+            "weight's CPU original (e.g. a checkpoint mmap, or a weight registered with register_host_source whose "
+            "bytes are filled only when copied) and binds its slot to a shared zero placeholder, so "
             "nothing is read or pinned yet. When the first compile of the model has chosen the resident weights, "
             "and before the compiled graph runs, every weight is copied once: resident ones into device memory "
             "with no host copy, the rest into pinned host memory (shared per offload_host_weight_sharing). Later "

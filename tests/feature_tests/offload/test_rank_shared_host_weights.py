@@ -153,7 +153,9 @@ def _park_and_probe_sharing_worker(
 
     scenario_patches = [patch.object(numa, "_replace_thread_memory_policy", side_effect=record_policy_result)]
     if scenario == "fingerprint_collision":
-        scenario_patches.append(patch.object(region_module, "compute_tensor_fingerprint", lambda tensor: b"collision"))
+        scenario_patches.append(
+            patch.object(region_module, "compute_tensor_fingerprint", lambda tensor, read=None: b"collision")
+        )
     elif scenario == "allocation_no_room":
         enospc = OSError(errno.ENOSPC, "injected allocation failure")
         scenario_patches.append(patch.object(region_module.os, "posix_fallocate", side_effect=enospc))

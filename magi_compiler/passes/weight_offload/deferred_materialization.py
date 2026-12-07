@@ -39,6 +39,7 @@ from magi_compiler.utils.dist_utils import get_cpu_gloo_group
 from magi_compiler.utils.torch_threads import intra_op_threads
 
 from ..transfer_overlap import rank_sync
+from .runtime import host_sources
 from .runtime.host_weights import HostWeightStore, get_global_host_weight_store
 from .runtime.rank_shared_host_region import SharedHostChunk, plan_shared_host_parking
 
@@ -151,7 +152,7 @@ def _copy_into_private_host_buffer(*, store: HostWeightStore, slot: int) -> torc
     host_buffer = store.reserve_host_buffer(
         shape=cpu_original.shape, dtype=cpu_original.dtype, parameter_name=store.parameter_name(slot)
     )
-    host_buffer.copy_(cpu_original)
+    host_sources.copy_from(host_buffer, cpu_original)
     return host_buffer
 
 
@@ -243,7 +244,7 @@ def _complete_shared_chunk(
     if chunk.is_writer and chunk.is_shared:
         try:
             for key in chunk.weight_names:
-                chunk.host_buffer(key).copy_(store.pending_source(offered_slot_by_key[key]))
+                host_sources.copy_from(chunk.host_buffer(key), store.pending_source(offered_slot_by_key[key]))
             adopted_bytes = _adopt_shared_copies(store=store, chunk=chunk, offloaded_slot_by_key=offloaded_slot_by_key)
         except Exception as error:
             writer_error = error

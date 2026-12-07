@@ -61,6 +61,7 @@ from magi_compiler.config import HostWeightSharing
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.torch_threads import intra_op_threads
 
+from .runtime import host_sources
 from .runtime.host_weights import get_global_host_weight_store, zero_placeholder_host_buffers
 from .runtime.rank_shared_host_region import SharedHostChunk, SharedHostParkingPlan, plan_shared_host_parking
 
@@ -504,6 +505,22 @@ def _call_class_apply(module: nn.Module, fn, recurse: bool):
     return type(module)._apply(module, fn, recurse=recurse)
 
 
+def _fill_host_sources(module: nn.Module) -> None:
+    """Fill every weight still reading through a host source into ordinary memory: parking reads weights directly,
+    and only a deferred weight's completion reads through its source."""
+    filled = 0
+    for param in module.parameters():
+        if host_sources.is_host_source(param):
+            data = host_sources.materialize(param.detach())
+            host_sources.unregister_host_source(param)
+            param.data = data
+            filled += 1
+    if filled:
+        magi_logger.info(
+            "host offload: filled %d host-sourced weights of %s that are not deferred", filled, type(module).__name__
+        )
+
+
 def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
     state: OffloadState = self._magi_offload_state
     # Meta-built (e.g. SimpleFSDP): to_empty(cuda) puts eligible weights in the pool, handoff pending.
@@ -525,7 +542,9 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
         state.parking_decided = True
         if state.defer_host_materialization:
             _defer_cpu_parameters(module=self, min_weight_bytes=state.min_weight_bytes)
+            _fill_host_sources(module=self)
         else:
+            _fill_host_sources(module=self)
             _park_cpu_parameters(
                 module=self, min_weight_bytes=state.min_weight_bytes, host_weight_sharing=state.host_weight_sharing
             )

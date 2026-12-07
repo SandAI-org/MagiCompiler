@@ -24,7 +24,15 @@ import pytest
 import torch
 
 from magi_compiler.config import HostWeightSharing
-from magi_compiler.passes.weight_offload import get_global_host_weight_store, install_host_first_hooks
+from magi_compiler.passes.weight_offload import (
+    get_global_host_weight_store,
+    install_host_first_hooks,
+    register_host_source,
+    unregister_host_source,
+)
+from magi_compiler.passes.weight_offload.runtime import host_sources
+from magi_compiler.passes.weight_offload.runtime.host_sources import is_host_source
+from magi_compiler.utils.hash import TENSOR_FINGERPRINT_SAMPLE_BYTES, as_flat_bytes, compute_tensor_fingerprint
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
@@ -170,3 +178,74 @@ def test_each_cpu_original_is_freed_before_the_next_host_copy(monkeypatch, host_
     )
 
     assert alive_originals_at_each_allocation == [[0, 1, 2], [1, 2], [2]]
+
+
+class _HostSource:
+    """Has a weight read its real bytes through a host source: the weight's own memory holds 0xFF."""
+
+    def __init__(self, param: torch.nn.Parameter):
+        self.real = param.detach().clone()
+        self.filled_bytes = 0
+        param.detach().view(-1).view(torch.uint8).fill_(0xFF)
+        register_host_source(param.detach(), self.fill)
+
+    def fill(self, dst: torch.Tensor, byte_offset: int) -> None:
+        dst.copy_(as_flat_bytes(self.real)[byte_offset : byte_offset + dst.numel()])
+        self.filled_bytes += dst.numel()
+
+
+@requires_cuda
+@pytest.mark.usefixtures("no_process_group")
+@pytest.mark.parametrize("max_device_weight_mib", [pytest.param(0, id="offloaded"), pytest.param(64, id="resident")])
+def test_deferred_host_sourced_weights_are_filled_from_their_source(max_device_weight_mib):
+    """A deferred weight's one copy, into the host or the device, comes from its source, never from its memory."""
+    torch.manual_seed(0)
+    reference = _ModelWithUnreadWeight().eval()
+    module = _compile_with_deferral(_ModelWithUnreadWeight().eval(), max_device_weight_mib=max_device_weight_mib)
+    module.load_state_dict(reference.state_dict())
+    sources = [_HostSource(module.big.weight), _HostSource(module.unread.weight)]
+    module.cuda()
+    reference.cuda()
+    inputs = torch.randn(8, _COLS, device="cuda")
+
+    with torch.no_grad():
+        torch.testing.assert_close(module(inputs), reference(inputs))
+
+    store = get_global_host_weight_store()
+    torch.testing.assert_close(store.host_buffer(store.slot_for_tensor(module.unread.weight)), reference.unread.weight.cpu())
+    for source in sources:
+        assert source.filled_bytes == source.real.numel() * source.real.element_size()
+        assert not is_host_source(source.real)
+
+
+@requires_cuda
+def test_host_sourced_weights_are_filled_before_parking():
+    """Without deferral parking copies weights directly, so the first CUDA move fills them first."""
+    torch.manual_seed(0)
+    reference = _ModelWithUnreadWeight()
+    module = _ModelWithUnreadWeight()
+    module.load_state_dict(reference.state_dict())
+    install_host_first_hooks(instance=module, min_weight_bytes=0)
+    _HostSource(module.big.weight)
+
+    module.cuda()
+
+    store = get_global_host_weight_store()
+    torch.testing.assert_close(store.host_buffer(store.slot_for_tensor(module.big.weight)), reference.big.weight)
+
+
+def test_a_host_source_fingerprints_and_compares_like_its_bytes():
+    """Sharing matches weights by sampled fingerprint, then byte by byte; a source reads only what each needs."""
+    real = torch.randn(1 << 16)
+    weight = torch.nn.Parameter(real.clone())
+    source = _HostSource(weight)
+    try:
+        assert compute_tensor_fingerprint(weight, read=host_sources.byte_reader(weight)) == compute_tensor_fingerprint(real)
+        assert source.filled_bytes == TENSOR_FINGERPRINT_SAMPLE_BYTES
+        assert host_sources.equal(real, weight)
+        changed = real.clone()
+        changed[-1] += 1
+        assert not host_sources.equal(changed, weight)
+        assert torch.equal(host_sources.materialize(weight), real)
+    finally:
+        unregister_host_source(weight)

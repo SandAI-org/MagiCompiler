@@ -35,6 +35,7 @@ from .deferred_materialization import classify_deferred_host_weight_sharing, mat
 from .graph.bind import bind_host_slots_to_graph, insert_h2d_loads
 from .graph.weight_source import FsdpShardSource, PlainParamSource
 from .node_meta import is_host_offloaded
+from .runtime.host_sources import register_host_source, unregister_host_source
 from .runtime.host_weights import get_global_host_weight_store
 from .schedule.collective_routing import RouteCollectivesToLinkStream
 from .schedule.h2d_reorder import H2dLoadReorder
@@ -54,4 +55,6 @@ __all__ = [
     "install_host_first_hooks",
     "is_host_offloaded",
     "materialize_deferred_host_weights",
+    "register_host_source",
+    "unregister_host_source",
 ]
