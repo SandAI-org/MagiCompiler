@@ -14,8 +14,7 @@
 
 """``defer_host_materialization``: each weight is copied once, after the first compile picks the residents.
 
-Single-process cases; a weight resident on some ranks of a sharing group is covered in
-``test_rank_shared_host_weights.py``.
+Single-process cases; deferral with host weight sharing is covered in ``test_rank_shared_host_weights.py``.
 """
 
 import weakref
@@ -23,7 +22,6 @@ import weakref
 import pytest
 import torch
 
-from magi_compiler.config import HostWeightSharing
 from magi_compiler.passes.weight_offload import get_global_host_weight_store, install_host_first_hooks
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -147,10 +145,8 @@ def test_first_compile_places_each_deferred_weight_once(max_device_weight_mib, i
 
 @requires_cuda
 @pytest.mark.usefixtures("no_process_group")
-@pytest.mark.parametrize("host_weight_sharing", [HostWeightSharing.OFF, HostWeightSharing.PER_HOST_INTERLEAVED])
-def test_each_cpu_original_is_freed_before_the_next_host_copy(monkeypatch, host_weight_sharing):
-    """Sharing that ends up sharing nothing must still free each CPU original right after its copy,
-    or the host holds every original and every copy at once."""
+def test_each_cpu_original_is_freed_before_the_next_host_copy(monkeypatch):
+    """Each CPU original must be freed right after its copy, or the host holds every original and every copy at once."""
     from magi_compiler.passes.weight_offload import materialize_deferred_host_weights
 
     module = _install_deferring_hooks(torch.nn.Sequential(*(torch.nn.Linear(_COLS, _ROWS, bias=False) for _ in range(3))))
@@ -165,8 +161,6 @@ def test_each_cpu_original_is_freed_before_the_next_host_copy(monkeypatch, host_
         return reserve_host_buffer(**kwargs)
 
     monkeypatch.setattr(store, "reserve_host_buffer", record_alive_originals)
-    materialize_deferred_host_weights(
-        example_inputs=list(module.parameters()), host_weight_sharing=host_weight_sharing, region_label="release_order"
-    )
+    materialize_deferred_host_weights(example_inputs=list(module.parameters()), region_label="release_order")
 
     assert alive_originals_at_each_allocation == [[0, 1, 2], [1, 2], [2]]
