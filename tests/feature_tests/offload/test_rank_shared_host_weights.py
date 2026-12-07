@@ -29,11 +29,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from magi_compiler.passes.weight_offload.runtime import rank_shared_host_region as region_module
-from magi_compiler.passes.weight_offload.runtime.rank_shared_host_region import (
-    _plan_sharing_groups,
-    _RankPlanInput,
-    _WeightDescriptor,
-)
+from magi_compiler.passes.weight_offload.runtime.rank_shared_host_region import _plan_rounds, _RankPlanInput, _WeightDescriptor
 from magi_compiler.utils.numa import online_numa_nodes
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -529,9 +525,13 @@ def test_a_python_without_os_memfd_create_still_creates_a_memfd(monkeypatch):
         os.close(file_descriptor)
 
 
-def test_each_group_shares_only_what_all_its_ranks_hold_identically():
+def _offsets(chunk) -> dict[str, int]:
+    return {name: weight_slice.byte_offset for name, weight_slice in chunk.slice_by_weight_name.items()}
+
+
+def test_ranks_share_only_within_their_group_what_they_hold_identically():
     weights = {"dense": 40, "norm": 40, "expert": 40}
-    group_plan_by_sharing_group = _plan_sharing_groups(
+    (chunk_by_rank,) = _plan_rounds(
         [
             _plan_input("host_a", weights, expert_fingerprint=b"0"),
             _plan_input("host_a", weights, expert_fingerprint=b"1"),
@@ -540,29 +540,38 @@ def test_each_group_shares_only_what_all_its_ranks_hold_identically():
         ]
     )
 
-    assert group_plan_by_sharing_group["host_a"].ranks == (0, 1)
-    (chunk,) = group_plan_by_sharing_group["host_a"].chunks
-    # Every weight starts on the private pool's alignment.
-    assert {name: weight_slice.byte_offset for name, weight_slice in chunk.slice_by_weight_name.items()} == {
-        "dense": 0,
-        "norm": 512,
-    }
-    assert chunk.nbytes == 1024
     # A rank alone in its group shares nothing.
-    assert group_plan_by_sharing_group["host_b"].chunks == () and group_plan_by_sharing_group["host_c"].chunks == ()
+    assert chunk_by_rank.keys() == {0, 1}
+    chunk = chunk_by_rank[0]
+    assert chunk.ranks == (0, 1)
+    # Every weight starts on the private pool's alignment.
+    assert _offsets(chunk) == {"dense": 0, "norm": 512}
+    assert chunk.nbytes == 1024
+
+
+def test_each_shard_is_shared_by_the_ranks_holding_it_and_disjoint_ranks_share_a_round():
+    weights = {"dense": 40, "expert": 40}
+    chunk_by_rank_by_round = _plan_rounds(
+        [_plan_input("host", weights, expert_fingerprint=bytes([rank % 2])) for rank in range(4)]
+    )
+
+    assert [
+        {rank: (chunk.ranks, _offsets(chunk)) for rank, chunk in chunk_by_rank.items()}
+        for chunk_by_rank in chunk_by_rank_by_round
+    ] == [
+        {rank: ((0, 1, 2, 3), {"dense": 0}) for rank in range(4)},
+        {0: ((0, 2), {"expert": 0}), 2: ((0, 2), {"expert": 0}), 1: ((1, 3), {"expert": 0}), 3: ((1, 3), {"expert": 0})},
+    ]
 
 
 def test_chunks_split_at_the_chunk_size_and_larger_weights_stand_alone(monkeypatch):
     monkeypatch.setattr(region_module, "SHARED_MEMORY_CHUNK_BYTES", 1024)
     plan_input = _plan_input("host", {"small_a": 512, "small_b": 512, "large": 1536, "small_c": 512})
 
-    (group_plan,) = _plan_sharing_groups([plan_input, plan_input]).values()
+    chunks = [chunk_by_rank[0] for chunk_by_rank in _plan_rounds([plan_input, plan_input])]
 
-    assert [chunk.nbytes for chunk in group_plan.chunks] == [1024, 1536, 512]
-    assert [
-        {name: weight_slice.byte_offset for name, weight_slice in chunk.slice_by_weight_name.items()}
-        for chunk in group_plan.chunks
-    ] == [{"small_a": 0, "small_b": 512}, {"large": 0}, {"small_c": 0}]
+    assert [chunk.nbytes for chunk in chunks] == [1024, 1536, 512]
+    assert [_offsets(chunk) for chunk in chunks] == [{"small_a": 0, "small_b": 512}, {"large": 0}, {"small_c": 0}]
 
 
 _WEIGHT_BYTES = 4 << 20

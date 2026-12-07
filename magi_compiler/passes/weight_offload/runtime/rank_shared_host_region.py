@@ -15,11 +15,12 @@
 """Rank-shared pinned CPU weights backed by anonymous memfd regions.
 
 Parking is a WORLD collective: every rank enters for the same models in the same order,
-including ranks without eligible weights. One gather plans the sharing groups (per NUMA node
-or per host) and splits each group's identical weights into chunks. Round k parks chunk k of
-every group at once: writers allocate and fill, one exchange publishes them, readers map and
-byte-compare, and a second exchange confirms every handoff before writers close their memfd.
-An allocation-time ENOSPC keeps that chunk's weights private."""
+including ranks without eligible weights. One gather finds, within each sharing group (per NUMA
+node or per host), the ranks that hold each weight identically, and splits the weights of each
+such set of ranks into chunks. A round parks chunks over disjoint ranks at once: writers allocate
+and fill, one exchange publishes them, readers map and byte-compare, and a second exchange
+confirms every handoff before writers close their memfd. An allocation-time ENOSPC keeps that
+chunk's weights private."""
 
 from __future__ import annotations
 
@@ -46,7 +47,7 @@ from .host_memory_pool import ALIGN_BYTES, _register_host_memory, _unregister_ho
 SharingScope = Literal["per_numa_node", "per_host_interleaved"]
 HostWeightSharing = Literal["off", SharingScope]
 
-# Arbitrary; a host's transient pageable-plus-shared peak grows by one chunk per sharing group.
+# Arbitrary; a host's transient pageable-plus-shared peak grows by one chunk per writer of a round.
 SHARED_MEMORY_CHUNK_BYTES = 256 << 20
 
 
@@ -75,18 +76,13 @@ class _WeightSlice:
 
 @dataclass(frozen=True)
 class _Chunk:
+    # The first rank writes the chunk; the others read it.
+    ranks: tuple[int, ...]
     slice_by_weight_name: Mapping[str, _WeightSlice]
     nbytes: int
 
 
-_EMPTY_CHUNK = _Chunk(slice_by_weight_name={}, nbytes=0)
-
-
-@dataclass(frozen=True)
-class _SharingGroupPlan:
-    # The first rank writes every chunk; the others read it.
-    ranks: tuple[int, ...]
-    chunks: tuple[_Chunk, ...]
+_EMPTY_CHUNK = _Chunk(ranks=(), slice_by_weight_name={}, nbytes=0)
 
 
 @dataclass(frozen=True)
@@ -99,9 +95,9 @@ class SharedHostChunk:
     """One parking round; leaving the context closes the writer's memfd, so enter it around ``finish``."""
 
     def __init__(self, *, plan: SharedHostParkingPlan, chunk: _Chunk) -> None:
-        self.is_writer = dist.get_rank() == plan.writer_rank
+        self.is_writer = chunk.ranks[:1] == (dist.get_rank(),)
         self.is_shared = chunk.nbytes > 0
-        self.group_size = plan.group_size if self.is_shared else 1
+        self.group_size = len(chunk.ranks) if self.is_shared else 1
         self.weight_names = tuple(chunk.slice_by_weight_name)
         self._plan = plan
         self._chunk = chunk
@@ -159,7 +155,8 @@ class SharedHostChunk:
             (self.is_shared, self._region_path, _error_message(local_error)), gloo_group=self._plan.gloo_group
         )
         _raise_for_errors(errors=[status[2] for status in statuses], phase="writer", local_error=local_error)
-        self.is_shared, self._region_path, _ = statuses[self._plan.writer_rank]
+        if self._chunk.ranks:
+            self.is_shared, self._region_path, _ = statuses[self._chunk.ranks[0]]
 
     def map_writer_region(self) -> None:
         if not self.is_writer and self.is_shared:
@@ -172,22 +169,25 @@ class SharedHostChunk:
 
 @dataclass(frozen=True)
 class SharedHostParkingPlan:
-    writer_rank: int
-    group_size: int
-    chunks: tuple[_Chunk, ...]
-    round_count: int
+    # This rank's chunk in each WORLD round; an empty one in the rounds it sits out.
+    chunk_by_round: tuple[_Chunk, ...]
     region_label: str
     numa_policy: _NumaPolicy | None
     parking_threads: int
     gloo_group: dist.ProcessGroup
 
     @property
-    def shared_weight_names(self) -> frozenset[str]:
-        return frozenset(name for chunk in self.chunks for name in chunk.slice_by_weight_name)
+    def round_count(self) -> int:
+        return len(self.chunk_by_round)
+
+    @property
+    def sharing_group_size_by_weight_name(self) -> dict[str, int]:
+        """How many ranks share each weight this rank parks in a shared chunk."""
+        return {name: len(chunk.ranks) for chunk in self.chunk_by_round for name in chunk.slice_by_weight_name}
 
     def open_chunk(self, round_index: int) -> SharedHostChunk:
-        """Every rank, every round: groups with fewer chunks than ``round_count`` take part with an empty one."""
-        return SharedHostChunk(plan=self, chunk=self.chunks[round_index] if round_index < len(self.chunks) else _EMPTY_CHUNK)
+        """Every rank, every round, including the rounds it sits out."""
+        return SharedHostChunk(plan=self, chunk=self.chunk_by_round[round_index])
 
 
 def plan_shared_host_parking(
@@ -214,17 +214,13 @@ def plan_shared_host_parking(
     _raise_for_errors(errors=[error for _, error in gathered], phase="plan input collection", local_error=collection_error)
     plan_input_by_rank = [plan_input for plan_input, _ in gathered]
 
-    group_plan_by_sharing_group = _plan_sharing_groups(plan_input_by_rank)
-    round_count = max(len(group_plan.chunks) for group_plan in group_plan_by_sharing_group.values())
-    if round_count == 0:
+    chunk_by_rank_by_round = _plan_rounds(plan_input_by_rank)
+    if not chunk_by_rank_by_round:
         return None
-    local_group_plan = group_plan_by_sharing_group[local_plan_input.sharing_group]
+    rank = dist.get_rank()
     host_rank_count = sum(plan_input.hostname == local_plan_input.hostname for plan_input in plan_input_by_rank)
     return SharedHostParkingPlan(
-        writer_rank=local_group_plan.ranks[0],
-        group_size=len(local_group_plan.ranks),
-        chunks=local_group_plan.chunks,
-        round_count=round_count,
+        chunk_by_round=tuple(chunk_by_rank.get(rank, _EMPTY_CHUNK) for chunk_by_rank in chunk_by_rank_by_round),
         region_label=region_label,
         numa_policy=numa_policy,
         # Every rank of a host copies or compares at once; split its CPUs instead of oversubscribing them.
@@ -287,40 +283,67 @@ def _describe_weight(tensor: torch.Tensor) -> _WeightDescriptor:
     )
 
 
-def _plan_sharing_groups(plan_input_by_rank: list[_RankPlanInput]) -> dict[str, _SharingGroupPlan]:
-    """Every group's plan, so each rank knows how many WORLD rounds parking takes."""
+def _plan_rounds(plan_input_by_rank: list[_RankPlanInput]) -> list[dict[int, _Chunk]]:
+    """Each WORLD round's chunks by rank, the same on every rank; empty when no two ranks hold a weight alike."""
     ranks_by_sharing_group: dict[str, list[int]] = {}
     for rank, plan_input in enumerate(plan_input_by_rank):
         ranks_by_sharing_group.setdefault(plan_input.sharing_group, []).append(rank)
-    return {
-        sharing_group: _SharingGroupPlan(
-            ranks=tuple(ranks), chunks=_plan_group_chunks([plan_input_by_rank[rank] for rank in ranks])
-        )
-        for sharing_group, ranks in ranks_by_sharing_group.items()
-    }
+    chunks = [
+        chunk
+        for ranks in ranks_by_sharing_group.values()
+        for holders, descriptor_by_weight_name in _weights_by_holders(plan_input_by_rank, ranks=ranks).items()
+        for chunk in _pack_chunks(holders, descriptor_by_weight_name)
+    ]
+    return _schedule_rounds(chunks)
 
 
-def _plan_group_chunks(group_plan_inputs: list[_RankPlanInput]) -> tuple[_Chunk, ...]:
-    """Chunk, in the writer's order, the weights every rank of the group holds identically; larger weights stand alone."""
-    writer_plan_input, *reader_plan_inputs = group_plan_inputs
-    if not reader_plan_inputs:
-        return ()
+def _weights_by_holders(
+    plan_input_by_rank: list[_RankPlanInput], *, ranks: list[int]
+) -> dict[tuple[int, ...], dict[str, _WeightDescriptor]]:
+    """Within one sharing group, the weights each set of ranks holds identically, in that set's writer's order.
+
+    A weight the group's ranks hold in different shards is shared by the ranks of each shard, not given up."""
+    holders_by_weight: dict[tuple[str, _WeightDescriptor], list[int]] = {}
+    for rank in ranks:
+        for name, descriptor in plan_input_by_rank[rank].descriptor_by_weight_name.items():
+            holders_by_weight.setdefault((name, descriptor), []).append(rank)
+    descriptors_by_holders: dict[tuple[int, ...], dict[str, _WeightDescriptor]] = {}
+    for (name, descriptor), holders in holders_by_weight.items():
+        if len(holders) > 1:
+            descriptors_by_holders.setdefault(tuple(holders), {})[name] = descriptor
+    return descriptors_by_holders
+
+
+def _pack_chunks(ranks: tuple[int, ...], descriptor_by_weight_name: dict[str, _WeightDescriptor]) -> list[_Chunk]:
+    """Pack the weights in order into chunks of ``ranks``; a weight larger than a chunk stands alone."""
     chunks = []
     slice_by_weight_name: dict[str, _WeightSlice] = {}
     chunk_bytes = 0
-    for name, descriptor in writer_plan_input.descriptor_by_weight_name.items():
-        if any(plan_input.descriptor_by_weight_name.get(name) != descriptor for plan_input in reader_plan_inputs):
-            continue
+    for name, descriptor in descriptor_by_weight_name.items():
         # Aligned like the private pool's regions, which also keeps every dtype view legal.
         aligned_bytes = (descriptor.nbytes + ALIGN_BYTES - 1) // ALIGN_BYTES * ALIGN_BYTES
         if slice_by_weight_name and chunk_bytes + aligned_bytes > SHARED_MEMORY_CHUNK_BYTES:
-            chunks.append(_Chunk(slice_by_weight_name=slice_by_weight_name, nbytes=chunk_bytes))
+            chunks.append(_Chunk(ranks=ranks, slice_by_weight_name=slice_by_weight_name, nbytes=chunk_bytes))
             slice_by_weight_name, chunk_bytes = {}, 0
         slice_by_weight_name[name] = _WeightSlice(byte_offset=chunk_bytes, descriptor=descriptor)
         chunk_bytes += aligned_bytes
     if slice_by_weight_name:
-        chunks.append(_Chunk(slice_by_weight_name=slice_by_weight_name, nbytes=chunk_bytes))
-    return tuple(chunks)
+        chunks.append(_Chunk(ranks=ranks, slice_by_weight_name=slice_by_weight_name, nbytes=chunk_bytes))
+    return chunks
+
+
+def _schedule_rounds(chunks: list[_Chunk]) -> list[dict[int, _Chunk]]:
+    """Put each chunk in the first round none of its ranks is busy in: a rank takes part in one chunk per round."""
+    chunk_by_rank_by_round: list[dict[int, _Chunk]] = []
+    for chunk in chunks:
+        free_round = next(
+            (chunk_by_rank for chunk_by_rank in chunk_by_rank_by_round if chunk_by_rank.keys().isdisjoint(chunk.ranks)), None
+        )
+        if free_round is None:
+            free_round = {}
+            chunk_by_rank_by_round.append(free_round)
+        free_round.update(dict.fromkeys(chunk.ranks, chunk))
+    return chunk_by_rank_by_round
 
 
 # <linux/memfd.h>

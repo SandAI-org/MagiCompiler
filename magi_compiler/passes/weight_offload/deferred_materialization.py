@@ -72,9 +72,9 @@ def classify_deferred_host_weight_sharing(
     )
     if parking_plan is None:
         return
-    shared_keys = parking_plan.shared_weight_names
+    sharing_group_size_by_key = parking_plan.sharing_group_size_by_weight_name
     for slot, key in weight_key_by_slot.items():
-        store.set_host_sharing_group_size(slot, parking_plan.group_size if key in shared_keys else 1)
+        store.set_host_sharing_group_size(slot, sharing_group_size_by_key.get(key, 1))
 
 
 def materialize_deferred_host_weights(
