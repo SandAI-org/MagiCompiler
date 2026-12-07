@@ -3,11 +3,20 @@
 
 from __future__ import annotations
 
+import torch
 import torch.distributed as dist
 
 from magi_compiler.utils.logger import magi_logger
 
 _CPU_GLOO_GROUP = "uninit"
+
+
+def as_nccl_movable(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor``'s bytes in a dtype NCCL moves on every GPU: before sm90 NCCL rejects 8-bit floats in any collective,
+    even a gather that only copies them, so they travel as ``uint8`` of the same shape."""
+    if tensor.dtype.is_floating_point and tensor.dtype.itemsize == 1:
+        return tensor.view(torch.uint8)
+    return tensor
 
 
 def get_cpu_gloo_group() -> dist.ProcessGroup | None:
