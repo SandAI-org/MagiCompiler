@@ -688,10 +688,7 @@ def _guard_checkpoint_loads(module: nn.Module, host_slots: Sequence[int]) -> Non
 
 
 def install_host_first_hooks(
-    instance: nn.Module,
-    *,
-    min_weight_bytes: int,
-    host_weight_sharing: HostWeightSharing = HostWeightSharing.OFF,
+    instance: nn.Module, *, min_weight_bytes: int, host_weight_sharing: HostWeightSharing = HostWeightSharing.OFF
 ) -> None:
     """Install host-first allocation and residency-aware moves once per module.
     Finish dtype conversion before parking. Sharing makes the first CUDA move a WORLD collective,
