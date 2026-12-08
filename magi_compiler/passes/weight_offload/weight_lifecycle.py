@@ -505,7 +505,7 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
             ),
             host_weight_sharing=state.host_weight_sharing,
         )
-        # A module that handed nothing over stays an ordinary one: its moves, a DTensor's included, go to its class.
+        # Nothing handed over, e.g. only weights below the size threshold: stay an ordinary module, as before this move.
         if host_slots:
             record_handoff_slots(module=self, slots=host_slots)
     if target is None:
