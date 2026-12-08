@@ -51,7 +51,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import Literal, Sequence
+from typing import Sequence
 
 import torch
 import torch.nn as nn
@@ -74,10 +74,15 @@ class OffloadState:
     min_weight_bytes: int = 0
     host_weight_sharing: HostWeightSharing = HostWeightSharing.OFF
     parking_decided: bool = False
-    handoff_status: Literal["not_started", "pending", "complete"] = "not_started"
+    # Weights to_empty staged in host memory; the handoff clears them before handing them over.
     parked_parameter_names: tuple[str, ...] = ()
+    # Slots this module handed over; with none, its device moves are its class's own.
     host_slots: tuple[int, ...] = ()
     released_slots: tuple[int, ...] = ()
+
+    @property
+    def handoff_pending(self) -> bool:
+        return bool(self.parked_parameter_names)
 
 
 def get_offload_state(instance: object) -> OffloadState | None:
@@ -91,17 +96,6 @@ def get_or_create_offload_state(module: nn.Module) -> OffloadState:
         state = OffloadState()
         module._magi_offload_state = state
     return state
-
-
-def record_handoff_slots(module: nn.Module, slots: Sequence[int]) -> None:
-    state = get_or_create_offload_state(module)
-    state.host_slots = tuple(slots)
-    state.handoff_status = "complete"
-
-
-def is_handoff_complete(module: nn.Module) -> bool:
-    state = get_offload_state(module)
-    return state is not None and state.handoff_status == "complete"
 
 
 def collect_subtree_host_slots(module: nn.Module) -> list[int]:
@@ -453,17 +447,18 @@ def _defer_private_parameters(private_parameters: list[tuple[list[str], nn.Param
 @torch.inference_mode(False)
 def _park_shared_and_defer_private(
     module: nn.Module, *, cpu_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
-) -> list[int]:
+) -> int:
     """Park the weights peers hold identically in rank-shared regions, as their originals may be one copy per rank,
-    and defer the others. Returns the slots handed over. Collective unless sharing is off."""
+    and defer the others. Returns the number of weights handed over. Collective unless sharing is off."""
     parking_plan = _plan_shared_parking(module=module, cpu_parameters=cpu_parameters, host_weight_sharing=host_weight_sharing)
     parked_slots_by_name, shared_bytes = _park_shared_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
     deferred_slots = _defer_private_parameters(
         [(names, param) for names, param in cpu_parameters if names[0] not in parked_slots_by_name]
     )
     host_slots = [*parked_slots_by_name.values(), *deferred_slots]
+    get_or_create_offload_state(module).host_slots = tuple(host_slots)
     if not host_slots:
-        return []
+        return 0
     _guard_checkpoint_loads(module=module, host_slots=host_slots)
     store = get_global_host_weight_store()
     magi_logger.info(
@@ -474,7 +469,7 @@ def _park_shared_and_defer_private(
         len(deferred_slots),
         sum(store.slot_bytes(slot) for slot in deferred_slots) / 2**20,
     )
-    return host_slots
+    return len(host_slots)
 
 
 def _call_class_apply(module: nn.Module, fn, recurse: bool):
@@ -496,7 +491,7 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
     # the host, or built on CUDA and moved to the host first. Weights already on CUDA never are.
     if target is not None and target.type == "cuda" and not state.parking_decided:
         state.parking_decided = True
-        host_slots = _park_shared_and_defer_private(
+        _park_shared_and_defer_private(
             module=self,
             cpu_parameters=(
                 _collect_cpu_parameters_to_park(module=self, min_weight_bytes=state.min_weight_bytes)
@@ -505,12 +500,9 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
             ),
             host_weight_sharing=state.host_weight_sharing,
         )
-        # Nothing handed over, e.g. only weights below the size threshold: stay an ordinary module, as before this move.
-        if host_slots:
-            record_handoff_slots(module=self, slots=host_slots)
     if target is None:
         _reject_cast_after_handoff(module=self, fn=fn)
-    if target is None or state.handoff_status == "not_started":
+    if target is None or not (state.handoff_pending or state.host_slots):
         return _call_class_apply(module=self, fn=fn, recurse=recurse)
     # A device move of a module that owns host slots: hand off first if to_empty left it pending.
     handoff_host_weights_if_pending(self)
@@ -609,7 +601,6 @@ def _materialize_host_weights(module: nn.Module, fn, recurse: bool, *, min_weigh
         host_buffers_by_param_id=host_buffers_by_param_id,
     )
     result = _call_class_apply(module=module, fn=allocate_parameter_storage, recurse=recurse)
-    state.handoff_status = "pending"
     state.parked_parameter_names = tuple(selected_names_by_param_id.values())
     parked_bytes = sum(buffer.numel() * buffer.element_size() for buffer in host_buffers_by_param_id.values())
     magi_logger.info(
@@ -684,7 +675,7 @@ def install_host_first_hooks(
 def handoff_host_weights_if_pending(instance: object) -> int:
     """Complete the handoff for ``instance`` if its weights are still on the host."""
     state = get_offload_state(instance)
-    if state is None or state.handoff_status != "pending":
+    if state is None or not state.handoff_pending:
         return 0
     return handoff_host_weights(instance)
 
@@ -697,12 +688,9 @@ def handoff_host_weights(module: nn.Module) -> int:
     state = get_or_create_offload_state(module)
     parked_parameters = _collect_parked_parameters(module)
     expected_names = state.parked_parameter_names
-    # Consume the record once; a repeated handoff would otherwise report every name missing.
+    # Clear first, so the handoff runs once even if it hands nothing over: its planning is collective.
     state.parked_parameter_names = ()
     _warn_missing_parked_weights(module=module, parked_parameters=parked_parameters, expected_names=expected_names)
-    host_slots = _park_shared_and_defer_private(
+    return _park_shared_and_defer_private(
         module=module, cpu_parameters=parked_parameters, host_weight_sharing=state.host_weight_sharing
     )
-    # Complete even with no slots: a pending handoff reruns on every move and compile, and its planning is collective.
-    record_handoff_slots(module=module, slots=host_slots)
-    return len(host_slots)

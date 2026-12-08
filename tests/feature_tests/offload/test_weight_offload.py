@@ -1438,21 +1438,17 @@ def test_host_first_installation_and_parking_decision_are_not_repeated():
 @requires_cuda
 def test_empty_handoff_completes_after_all_parked_weights_are_reclaimed():
     """An external reader may reclaim every parked weight; handoff must still finish exactly once."""
-    from magi_compiler.passes.weight_offload.weight_lifecycle import (
-        get_offload_state,
-        handoff_host_weights_if_pending,
-        is_handoff_complete,
-    )
+    from magi_compiler.passes.weight_offload.weight_lifecycle import get_offload_state, handoff_host_weights_if_pending
 
     module = _install_host_first_hooks(torch.nn.Linear(4, 4, bias=False, device="meta"))
-    assert not is_handoff_complete(module)
+    assert not get_offload_state(module).handoff_pending
     module.to_empty(device="cuda")
-    assert get_offload_state(module).handoff_status == "pending"
+    assert get_offload_state(module).handoff_pending
 
     # Bypass the instance hook, as an eager sibling does for a shared parameter.
     type(module)._apply(module, lambda tensor: torch.empty_like(tensor, device="cuda"))
     assert handoff_host_weights_if_pending(module) == 0
-    assert is_handoff_complete(module)
+    assert not get_offload_state(module).handoff_pending
     assert get_offload_state(module).host_slots == ()
     assert handoff_host_weights_if_pending(module) == 0
     assert module.weight.untyped_storage().nbytes() > 0
