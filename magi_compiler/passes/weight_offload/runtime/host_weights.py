@@ -14,6 +14,9 @@
 
 """Process-wide host-weight slots and device residency state.
 
+A slot is a weight's index in the store's table: minted when the weight is handed over, never reused,
+baked into ``magi::h2d_load(shard, slot)``, and found again from the weight's CUDA stand-in.
+
 Pinned buffers support asynchronous H2D copies. ``reserve_host_buffer`` supplies storage;
 ``bind_host_buffer`` pairs a filled host buffer with a storage-free CUDA stand-in by identity.
 Host-first handoff temporarily allocates one full CUDA shard before freeing its storage.
