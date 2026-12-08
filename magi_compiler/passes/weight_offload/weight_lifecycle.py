@@ -381,22 +381,20 @@ def _park_chunk_round(chunk: SharedHostChunk, chunk_parameters: list[tuple[list[
 
 
 def _park_shared_parameters(
-    cpu_parameters: list[tuple[list[str], nn.Parameter]], parking_plan: SharedHostParkingPlan | None
-) -> tuple[dict[str, int], int]:
-    """Park the weights the plan puts in rank-shared chunks; returns their slots by name and the bytes shared.
+    shared_parameters: list[tuple[list[str], nn.Parameter]], parking_plan: SharedHostParkingPlan | None
+) -> tuple[list[int], int]:
+    """Park the weights the plan puts in rank-shared chunks, round by round; returns the slots and the bytes shared.
     A weight whose bytes differ from the writer's gets a private copy instead."""
-    parameters_by_name = {names[0]: (names, param) for names, param in cpu_parameters}
-    slots_by_name = {}
+    parameters_by_name = {names[0]: (names, param) for names, param in shared_parameters}
+    parked_slots = []
     shared_bytes = 0
     with nullcontext() if parking_plan is None else intra_op_threads(parking_plan.parking_threads):
         for round_index in range(0 if parking_plan is None else parking_plan.round_count):
             with parking_plan.open_chunk(round_index) as chunk:
                 chunk_parameters = [parameters_by_name[name] for name in chunk.weight_names]
-                slots_by_name.update(
-                    zip(chunk.weight_names, _park_chunk_round(chunk=chunk, chunk_parameters=chunk_parameters))
-                )
+                parked_slots.extend(_park_chunk_round(chunk=chunk, chunk_parameters=chunk_parameters))
                 shared_bytes += chunk.shared_bytes
-    return slots_by_name, shared_bytes
+    return parked_slots, shared_bytes
 
 
 def _plan_shared_parking(
@@ -653,11 +651,12 @@ def handoff_host_weights(module: nn.Module) -> int:
     parking_plan = _plan_shared_parking(
         module=module, cpu_parameters=cpu_parameters, host_weight_sharing=state.host_weight_sharing
     )
-    parked_slots_by_name, shared_bytes = _park_shared_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
-    deferred_slots = _defer_private_parameters(
-        [(names, param) for names, param in cpu_parameters if names[0] not in parked_slots_by_name]
-    )
-    host_slots = [*parked_slots_by_name.values(), *deferred_slots]
+    shared_names = frozenset() if parking_plan is None else parking_plan.shared_weight_names
+    shared_parameters = [(names, param) for names, param in cpu_parameters if names[0] in shared_names]
+    private_parameters = [(names, param) for names, param in cpu_parameters if names[0] not in shared_names]
+    parked_slots, shared_bytes = _park_shared_parameters(shared_parameters=shared_parameters, parking_plan=parking_plan)
+    deferred_slots = _defer_private_parameters(private_parameters=private_parameters)
+    host_slots = [*parked_slots, *deferred_slots]
     state.host_slots = tuple(host_slots)
     if not host_slots:
         return 0

@@ -492,7 +492,7 @@ def _chunk_peak_worker(rank: int, port: str, result_dir: str, weight_counts: tup
                 sharing_scope=HostWeightSharing.PER_NUMA_NODE,
             )
             assert allocation_sizes == [], "planning must not allocate shared pages"
-            _, shared_bytes = weight_lifecycle._park_shared_parameters(cpu_parameters=parameters, parking_plan=parking_plan)
+            _, shared_bytes = weight_lifecycle._park_shared_parameters(shared_parameters=parameters, parking_plan=parking_plan)
         assert shared_bytes == weight_counts[rank] * _WEIGHT_BYTES
         assert torch.get_num_threads() == previous_threads
         with open(os.path.join(result_dir, f"{rank}.json"), "w") as result_file:
@@ -558,7 +558,7 @@ def _replica_parking_worker(rank: int, port: str, result_dir: str) -> None:
                 region_label="replica_test",
                 sharing_scope=HostWeightSharing.PER_HOST_INTERLEAVED,
             )
-            _, shared_bytes = weight_lifecycle._park_shared_parameters(cpu_parameters=parameters, parking_plan=parking_plan)
+            _, shared_bytes = weight_lifecycle._park_shared_parameters(shared_parameters=parameters, parking_plan=parking_plan)
         result = {
             "group_size_by_weight_name": parking_plan.group_size_by_weight_name,
             "shared_bytes": shared_bytes,
