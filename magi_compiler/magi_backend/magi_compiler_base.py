@@ -121,7 +121,9 @@ class MagiCompileState:
         """
         if self.compiled_entry is not None:
             return
-        backend = init_backend(self.compile_config, self.model_tag, self.traced_files, self.inductor_compile_config)
+        backend = init_backend(
+            self.compile_config, self.model_tag, self.traced_files, self.inductor_compile_config, compile_obj=self.obj
+        )
         options = None
         if isinstance(backend, str) and backend == "inductor":
             options = self.inductor_compile_config

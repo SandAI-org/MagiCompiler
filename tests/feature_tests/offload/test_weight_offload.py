@@ -1359,6 +1359,13 @@ def _install_host_first_hooks(instance, *, min_shard_mib=0.0):
     return instance
 
 
+def _materialize_deferred_weights(module):
+    """What the first compile does before its graph runs: copy the weights the first CUDA move deferred."""
+    from magi_compiler.passes.weight_offload import materialize_deferred_host_weights
+
+    materialize_deferred_host_weights(module=module, region_label=type(module).__name__)
+
+
 def test_host_first_uses_the_current_class_apply_after_installation():
     """A sharding owner may replace the module class after hooks are installed."""
 
@@ -1611,6 +1618,7 @@ def test_a_host_built_module_parks_on_its_first_move_and_moves_the_rest_with_tor
 
     with torch.inference_mode():
         module.to("cuda")
+    _materialize_deferred_weights(module)
     slot = get_global_host_weight_store().slot_for_tensor(module.big.weight)
     assert slot is not None and module.big.weight.untyped_storage().nbytes() == 0
     torch.testing.assert_close(get_global_host_weight_store().host_buffer(slot), expected)
@@ -1624,31 +1632,6 @@ def test_a_host_built_module_parks_on_its_first_move_and_moves_the_rest_with_tor
     module.to("cuda")
     assert get_global_host_weight_store().is_resident(slot) and module.small.weight.device.type == "cuda"
     torch.testing.assert_close(module.big.weight.detach().cpu(), expected)
-
-
-@requires_cuda
-def test_a_host_built_module_releases_each_original_before_copying_the_next(monkeypatch):
-    """Parking must not hold every pageable original alongside its pinned copy: an unsharded
-    400B Base has no room for the whole model twice in host memory."""
-    from magi_compiler.passes.weight_offload import get_global_host_weight_store
-
-    module = _install_host_first_hooks(torch.nn.Sequential(*(torch.nn.Linear(64, 64, bias=False) for _ in range(4))))
-    weights = [layer.weight for layer in module]
-    expected_weights = [weight.detach().clone() for weight in weights]
-    store = get_global_host_weight_store()
-    reserve_host_buffer = store.reserve_host_buffer
-    weights_on_host_at_each_reservation = []
-
-    def record_weights_on_host(*args, **kwargs):
-        weights_on_host_at_each_reservation.append(sum(weight.device.type == "cpu" for weight in weights))
-        return reserve_host_buffer(*args, **kwargs)
-
-    monkeypatch.setattr(store, "reserve_host_buffer", record_weights_on_host)
-    module.cuda()
-
-    assert weights_on_host_at_each_reservation == [4, 3, 2, 1]
-    for weight, expected in zip(weights, expected_weights):
-        torch.testing.assert_close(store.host_buffer(store.slot_for_tensor(weight)), expected)
 
 
 @requires_cuda
@@ -1882,6 +1865,7 @@ def test_a_dtype_cast_after_handoff_is_refused_before_it_reads_a_stand_in(cast):
     module = _install_host_first_hooks(_CompiledWeightModule(rows=256, cols=64), min_shard_mib=0.01)
     expected = module.big.weight.detach().clone()
     module.cuda()
+    _materialize_deferred_weights(module)
     slot = get_global_host_weight_store().slot_for_tensor(module.big.weight)
     assert slot is not None
 

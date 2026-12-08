@@ -58,8 +58,6 @@ class HostWeight:
     parameter_name: str = ""
     # Set while deferred: the CPU original, copied once when the slot is completed.
     pending_source: torch.Tensor | None = None
-    # Slots deferred by one first CUDA move; they are completed together.
-    deferred_group_id: int | None = None
     # Ranks sharing one host copy when offloaded (>1: host-shared, 1: rank-private).
     host_sharing_group_size: int = 1
 
@@ -82,21 +80,16 @@ class HostWeightStore:
         self._slot_by_tensor_id: dict[int, int] = {}
         self._slots_with_h2d_load: set[int] = set()
         self._resident_slots: set[int] = set()
-        # Resident slots whose only copy is on the device; always a subset of _resident_slots.
-        self._device_only_slots: set[int] = set()
         self._bandwidth_bytes_per_ns: float | None = None
-        self._deferred_group_count = 0
 
     def reset(self) -> None:
         """Drop every slot, slab and cached probe.  Tests only."""
         self._weights_by_slot.clear()
         self._pool.reset()
         self._resident_slots.clear()
-        self._device_only_slots.clear()
         self._slots_with_h2d_load.clear()
         self._slot_by_tensor_id.clear()
         self._bandwidth_bytes_per_ns = None
-        self._deferred_group_count = 0
 
     def _register_weight(self, entry: HostWeight) -> int:
         slot = len(self._weights_by_slot)
@@ -149,18 +142,8 @@ class HostWeightStore:
             )
         )
 
-    def new_deferred_group_id(self) -> int:
-        self._deferred_group_count += 1
-        return self._deferred_group_count
-
     def bind_deferred_weight(
-        self,
-        *,
-        placeholder: torch.Tensor,
-        device_standin: torch.Tensor,
-        parameter_name: str,
-        pending_source: torch.Tensor,
-        deferred_group_id: int,
+        self, *, placeholder: torch.Tensor, device_standin: torch.Tensor, parameter_name: str, pending_source: torch.Tensor
     ) -> int:
         """Bind a stand-in whose host bytes are not placed yet; returns its slot. Loads read ``placeholder`` until then."""
         if self._slot_by_tensor_id.get(id(device_standin)) is not None:
@@ -173,25 +156,11 @@ class HostWeightStore:
                 nbytes=placeholder.numel() * placeholder.element_size(),
                 parameter_name=parameter_name,
                 pending_source=pending_source,
-                deferred_group_id=deferred_group_id,
             )
         )
 
     def is_pending(self, slot: int) -> bool:
         return self._weight_for_slot(slot).pending_source is not None
-
-    def deferred_group_id(self, slot: int) -> int | None:
-        """The process-local id of the first CUDA move that deferred ``slot``, or None if it was not deferred."""
-        return self._weight_for_slot(slot).deferred_group_id
-
-    def pending_slots_in_groups_of(self, slots: Sequence[int]) -> list[int]:
-        """Every pending slot deferred together with any pending slot in ``slots``."""
-        group_ids = {self._weights_by_slot[slot].deferred_group_id for slot in slots if self.is_pending(slot)}
-        return [
-            slot
-            for slot, entry in enumerate(self._weights_by_slot)
-            if entry.pending_source is not None and entry.deferred_group_id in group_ids
-        ]
 
     def pending_source(self, slot: int) -> torch.Tensor:
         """The CPU original of a deferred slot, wherever the model loaded it."""
@@ -200,7 +169,7 @@ class HostWeightStore:
             raise RuntimeError(f"host offload: slot {slot} ({self.parameter_name(slot)!r}) is not pending")
         return pending_source
 
-    def complete_pending_slot_in_host_buffer(self, slot: int, host_buffer: torch.Tensor) -> None:
+    def complete_pending_slot_on_host(self, slot: int, host_buffer: torch.Tensor) -> None:
         """Replace a deferred slot's placeholder with ``host_buffer``, already filled, and drop its CPU original."""
         entry = self._pending_entry(slot)
         self._weights_by_slot[slot] = dataclasses.replace(entry, host_buffer=host_buffer, pending_source=None)
@@ -214,7 +183,6 @@ class HostWeightStore:
         with torch.no_grad():
             entry.device_standin.copy_(entry.pending_source)
         self._weights_by_slot[slot] = dataclasses.replace(entry, host_buffer=None, pending_source=None)
-        self._device_only_slots.add(slot)
 
     def _pending_entry(self, slot: int) -> HostWeight:
         entry = self._weight_for_slot(slot)
@@ -224,7 +192,7 @@ class HostWeightStore:
 
     def is_device_only(self, slot: int) -> bool:
         """Resident with no host copy: a deferred weight that settled on the device."""
-        return slot in self._device_only_slots
+        return self._weight_for_slot(slot).host_buffer is None
 
     def host_sharing_group_size(self, slot: int) -> int:
         """Ranks sharing one host copy for ``slot`` (1 for rank-private or unbound slots)."""
@@ -306,21 +274,19 @@ class HostWeightStore:
 
         The inverse of :meth:`make_weights_resident`, for a caller that parks a whole
         model between uses.  The host copy stays, so a released slot loads over
-        H2D again and ``make_weights_resident`` brings the device copy back.  The
-        caller must have synchronized every stream still reading these shards.
+        H2D again and ``make_weights_resident`` brings the device copy back; a
+        deferred slot that settled on the device gets its pinned host copy here.
+        The caller must have synchronized every stream still reading these shards.
         """
-        names_without_host_copy = [self.parameter_name(slot) for slot in slots if slot in self._device_only_slots]
-        if names_without_host_copy:
-            raise RuntimeError(
-                f"host offload: cannot move {len(names_without_host_copy)} weight(s) to the host "
-                f"({', '.join(names_without_host_copy[:8])}): with defer_host_materialization their only copy is "
-                "the resident one on the device, so the model must stay on CUDA"
-            )
         released_bytes = 0
         for slot in slots:
             if slot not in self._resident_slots:
                 continue
             entry = self._weight_for_slot(slot)
+            if entry.host_buffer is None:
+                host_buffer = self._pool.alloc(*self.slot_layout(slot))
+                host_buffer.copy_(entry.device_standin)
+                self._weights_by_slot[slot] = dataclasses.replace(entry, host_buffer=host_buffer)
             entry.device_standin.untyped_storage().resize_(0)
             self._resident_slots.discard(slot)
             released_bytes += entry.nbytes
