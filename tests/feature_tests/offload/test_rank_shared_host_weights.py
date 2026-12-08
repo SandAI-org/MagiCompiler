@@ -307,7 +307,7 @@ def _defer_and_materialize_worker(rank: int, world_size: int, port: str, result_
         }
         if rank == 0:
             # What rank 0's placement alone would choose at compile time.
-            store.make_weight_resident(slot_by_name["expert.weight"])
+            store.make_weights_resident([slot_by_name["expert.weight"]])
 
         materialize_deferred_host_weights(module=model, region_label="deferred")
 

@@ -48,7 +48,7 @@ from .host_memory_pool import HostMemPool
 class HostWeight:
     """One shard parked in host memory, plus the tensor it came out of.
 
-    ``device_standin`` is kept so :meth:`HostWeightStore.make_all_weights_resident` can put the shard back
+    ``device_standin`` is kept so :meth:`HostWeightStore.make_weights_resident` can put the shard back
     without the caller having to remember which parameter a slot belonged to.
     """
 
@@ -70,8 +70,8 @@ class HostWeightStore:
 
     Binding is idempotent on tensor identity: a second compile of the same
     stand-in must reuse the slot the first one minted.  ``_resident_slots`` and the
-    device tensor's storage are the same question -- ``make_all_weights_resident`` /
-    ``make_weight_resident`` / ``make_weights_offloaded`` always update both.
+    device tensor's storage are the same question -- ``make_weights_resident`` /
+    ``make_weights_offloaded`` always update both.
     """
 
     def __init__(self, pool: HostMemPool | None = None) -> None:
@@ -246,10 +246,6 @@ class HostWeightStore:
             )
         return copy_source
 
-    def make_weight_resident(self, slot: int) -> int:
-        """Put a shard back on the device.  Returns the bytes this cost (0 if already there)."""
-        return self.make_weights_resident([slot])
-
     def make_weights_resident(self, slots: Sequence[int]) -> int:
         """Restore listed shards, synchronizing once if any copies were submitted.
         Return newly resident bytes; already resident slots contribute zero."""
@@ -330,11 +326,6 @@ class HostWeightStore:
 
     def weight_count(self) -> int:
         return len(self._weights_by_slot)
-
-    def make_all_weights_resident(self) -> None:
-        """Restore all slots for teardown or execution outside the offloaded graph.
-        Mark them resident so later loads read their device copies."""
-        self.make_weights_resident(range(len(self._weights_by_slot)))
 
     def h2d_bandwidth_bytes_per_ns(self, override_gbps: float = 0.0) -> float:
         """Return H2D bandwidth in bytes/ns, using an override or a process-cached probe.
