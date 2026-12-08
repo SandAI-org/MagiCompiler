@@ -119,11 +119,11 @@ def update_residency_for_device_move(
 ) -> tuple[int, ...]:
     """Apply a device move to the supplied slots; return the slots left released on the host."""
     if to_host:
-        return _release_resident_weights(host_slots=host_slots, released_slots=released_slots, module_name=module_name)
-    return _restore_released_weights(released_slots=released_slots, module_name=module_name)
+        return _make_weights_offloaded(host_slots=host_slots, released_slots=released_slots, module_name=module_name)
+    return _make_released_weights_resident(released_slots=released_slots, module_name=module_name)
 
 
-def _release_resident_weights(
+def _make_weights_offloaded(
     *, host_slots: Sequence[int], released_slots: tuple[int, ...], module_name: str
 ) -> tuple[int, ...]:
     store = get_global_host_weight_store()
@@ -131,7 +131,7 @@ def _release_resident_weights(
     if not resident_slots:
         return released_slots
     torch.cuda.synchronize()
-    released_bytes = store.release_resident_weights(resident_slots)
+    released_bytes = store.make_weights_offloaded(resident_slots)
     magi_logger.info(
         "host offload: %s moved to host; freed %d promoted weight(s) (%.1f MiB) on the device",
         module_name,
@@ -141,7 +141,7 @@ def _release_resident_weights(
     return released_slots + tuple(resident_slots)
 
 
-def _restore_released_weights(*, released_slots: tuple[int, ...], module_name: str) -> tuple[int, ...]:
+def _make_released_weights_resident(*, released_slots: tuple[int, ...], module_name: str) -> tuple[int, ...]:
     if not released_slots:
         return ()
     restored_bytes = get_global_host_weight_store().make_weights_resident(released_slots)
@@ -161,7 +161,7 @@ def _local_weight_tensor(param: torch.Tensor) -> torch.Tensor:
 
 def _is_offloadable(param: object) -> bool:
     """Must agree with the weight sources: plain Parameters or single Shard(0)/Replicate DTensors.
-    ``restore_weights_without_h2d_load`` restores parked weights that no graph loads."""
+    ``make_weights_without_h2d_load_resident`` restores parked weights that no graph loads."""
     if isinstance(param, DTensor):
         placements = param.placements
         if len(placements) != 1:
@@ -251,7 +251,7 @@ def _reject_cast_after_handoff(module: nn.Module, fn) -> None:
     for name, param in module.named_parameters():
         local_weight = _local_weight_tensor(param)
         dtype_device = (local_weight.dtype, local_weight.device)
-        if dtype_device in probed_dtype_devices or get_global_host_weight_store().slot_for_tensor(local_weight) is None:
+        if dtype_device in probed_dtype_devices or get_global_host_weight_store().slot_for_standin(local_weight) is None:
             continue
         probed_dtype_devices.add(dtype_device)
         converted_probe = fn(torch.empty(0, dtype=local_weight.dtype, device=local_weight.device))
@@ -303,7 +303,7 @@ def _skip_managed_weights(fn):
     """``fn`` for everything but the stand-ins, whose placement is the pool's."""
 
     def apply_to_unmanaged_tensor(tensor):
-        return tensor if get_global_host_weight_store().slot_for_tensor(tensor) is not None else fn(tensor)
+        return tensor if get_global_host_weight_store().slot_for_standin(tensor) is not None else fn(tensor)
 
     return apply_to_unmanaged_tensor
 
@@ -369,7 +369,7 @@ def _park_in_shared_chunk(names: list[str], param: nn.Parameter, chunk: SharedHo
     slot = _install_weight_standin(names=names, param=param, host_buffer=host_buffer)
     store = get_global_host_weight_store()
     # Skip when unit tests mock _install_weight_standin without registering a slot.
-    if store.slot_for_tensor(_local_weight_tensor(param)) == slot:
+    if store.slot_for_standin(_local_weight_tensor(param)) == slot:
         store.set_host_sharing_group_size(slot, chunk.group_size)
     return slot
 
@@ -653,7 +653,7 @@ def _guard_checkpoint_loads(module: nn.Module, host_slots: Sequence[int]) -> Non
     modules_by_name = dict(module.named_modules(remove_duplicate=False))
     offloaded_weight_name_by_guarded_module: dict[nn.Module, str] = {}
     for name, param in module.named_parameters(remove_duplicate=False):
-        if store.slot_for_tensor(_local_weight_tensor(param)) not in handed_off_slots:
+        if store.slot_for_standin(_local_weight_tensor(param)) not in handed_off_slots:
             continue
         name_parts = name.split(".")
         for depth in range(len(name_parts)):

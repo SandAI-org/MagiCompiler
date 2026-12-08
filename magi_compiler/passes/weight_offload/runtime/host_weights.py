@@ -45,7 +45,7 @@ from .host_memory_pool import HostMemPool
 class HostWeight:
     """One shard parked in host memory, plus the tensor it came out of.
 
-    ``device_standin`` is kept so :meth:`HostWeightStore.restore_all_weights` can put the shard back
+    ``device_standin`` is kept so :meth:`HostWeightStore.make_all_weights_resident` can put the shard back
     without the caller having to remember which parameter a slot belonged to.
     """
 
@@ -67,8 +67,8 @@ class HostWeightStore:
 
     Binding is idempotent on tensor identity: a second compile of the same
     stand-in must reuse the slot the first one minted.  ``_resident_slots`` and the
-    device tensor's storage are the same question -- ``restore_all_weights`` /
-    ``make_weight_resident`` / ``release_resident_weights`` always update both.
+    device tensor's storage are the same question -- ``make_all_weights_resident`` /
+    ``make_weight_resident`` / ``make_weights_offloaded`` always update both.
     """
 
     def __init__(self, pool: HostMemPool | None = None) -> None:
@@ -212,7 +212,7 @@ class HostWeightStore:
         device_standin = self._weight_for_slot(slot).device_standin
         return tuple(int(dim) for dim in device_standin.shape), device_standin.dtype
 
-    def slot_for_tensor(self, device_standin: torch.Tensor) -> int | None:
+    def slot_for_standin(self, device_standin: torch.Tensor) -> int | None:
         """The slot this stand-in was adopted under, or None."""
         return self._slot_by_tensor_id.get(id(device_standin))
 
@@ -269,7 +269,7 @@ class HostWeightStore:
             torch.cuda.synchronize()
         return promoted_bytes
 
-    def release_resident_weights(self, slots: Sequence[int]) -> int:
+    def make_weights_offloaded(self, slots: Sequence[int]) -> int:
         """Free the device copy of every listed promoted shard.  Returns the bytes freed.
 
         The inverse of :meth:`make_weights_resident`, for a caller that parks a whole
@@ -299,7 +299,7 @@ class HostWeightStore:
         """Record that a graph now carries an H2D load for this slot."""
         self._slots_with_h2d_load.add(slot)
 
-    def restore_weights_without_h2d_load(self, slots: Sequence[int]) -> list[str]:
+    def make_weights_without_h2d_load_resident(self, slots: Sequence[int]) -> list[str]:
         """Restore nonresident weights without H2D loads before execution; return their names.
         Only pass the compiling graph's slots: other models may not have compiled yet."""
         slots_to_restore = [
@@ -328,7 +328,7 @@ class HostWeightStore:
     def weight_count(self) -> int:
         return len(self._weights_by_slot)
 
-    def restore_all_weights(self) -> None:
+    def make_all_weights_resident(self) -> None:
         """Restore all slots for teardown or execution outside the offloaded graph.
         Mark them resident so later loads read their device copies."""
         self.make_weights_resident(range(len(self._weights_by_slot)))

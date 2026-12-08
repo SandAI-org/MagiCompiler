@@ -173,7 +173,7 @@ def _park_and_probe_sharing_worker(
 
         store = get_global_host_weight_store()
         host_buffer_by_name = {
-            name: store.host_buffer(store.slot_for_tensor(param)) for name, param in model.named_parameters()
+            name: store.host_buffer(store.slot_for_standin(param)) for name, param in model.named_parameters()
         }
         result = {
             "gpu_numa_node": numa.cuda_device_numa_node(device_index),
@@ -297,7 +297,7 @@ def _defer_and_materialize_worker(rank: int, world_size: int, port: str, result_
         install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED)
         model.cuda()
         store = get_global_host_weight_store()
-        slot_by_name = {name: store.slot_for_tensor(param) for name, param in model.named_parameters()}
+        slot_by_name = {name: store.slot_for_standin(param) for name, param in model.named_parameters()}
         result = {
             "pending": {name: store.is_pending(slot) for name, slot in slot_by_name.items()},
             "group_size": {name: store.host_sharing_group_size(slot) for name, slot in slot_by_name.items()},
@@ -604,7 +604,7 @@ def _asymmetric_parking_worker(rank: int, port: str, result_dir: str, scenario: 
         install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=HostWeightSharing.PER_HOST_INTERLEAVED)
         model.cuda()
         store = get_global_host_weight_store()
-        parked_weights = [store.slot_for_tensor(param) is not None for param in model.parameters()]
+        parked_weights = [store.slot_for_standin(param) is not None for param in model.parameters()]
         with open(os.path.join(result_dir, f"{rank}.json"), "w") as result_file:
             json.dump(parked_weights, result_file)
     finally:
