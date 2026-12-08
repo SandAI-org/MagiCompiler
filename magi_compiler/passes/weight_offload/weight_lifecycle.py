@@ -14,12 +14,13 @@
 
 """Manage weight materialization, host handoff, and device residency.
 
-Park eligible weights in pinned memory on the first CPU-to-CUDA move of a host-built model,
+Hand eligible weights over on the first CPU-to-CUDA move of a host-built model,
 or at the handoff of a meta-built one, whose to_empty stages them in pageable memory for its loader.
-Weights a group of ranks holds identically can be parked once per NUMA node or per host
-in a rank-shared region (``runtime/rank_shared_host_region.py``).
-With ``defer_host_materialization`` that move only defers the weights; ``deferred_materialization.py``
-copies them once the first compile has chosen which stay resident.
+Weights a group of ranks holds identically are parked once per NUMA node or per host
+in a rank-shared region (``runtime/rank_shared_host_region.py``). A host-built model defers
+the rank's own weights, whose CPU originals cost what their host copies would;
+``deferred_materialization.py`` copies them once the first compile has chosen which stay resident.
+A meta-built model parks them in pinned memory at handoff.
 
 After initialization, handoff installs storage-free CUDA stand-ins before tracing;
 it temporarily allocates one local shard. Tied registrations share a reservation
@@ -73,7 +74,6 @@ class OffloadState:
     hooks_installed: bool = False
     min_weight_bytes: int = 0
     host_weight_sharing: HostWeightSharing = HostWeightSharing.OFF
-    defer_host_materialization: bool = False
     parking_decided: bool = False
     handoff_status: Literal["not_started", "pending", "complete"] = "not_started"
     parked_parameter_names: tuple[str, ...] = ()
@@ -397,9 +397,9 @@ def _park_shared_chunk(chunk: SharedHostChunk, chunk_parameters: list[tuple[list
 
 
 def _park_parameters(
-    cpu_parameters: list[tuple[list[str], nn.Parameter]], parking_plan: SharedHostParkingPlan | None
-) -> tuple[list[int], int]:
-    """Returns the slots and the bytes parked in rank-shared regions.
+    cpu_parameters: list[tuple[list[str], nn.Parameter]], parking_plan: SharedHostParkingPlan | None, park_private: bool = True
+) -> tuple[list[int | None], int]:
+    """Returns the slots, None for a private weight left unparked, and the bytes parked in rank-shared regions.
     Private weights park after the last round: no collective follows, so a local failure cannot strand peers."""
     parameters_by_name = {names[0]: (names, param) for names, param in cpu_parameters}
     slots_by_name = {}
@@ -413,14 +413,18 @@ def _park_parameters(
                 )
                 shared_bytes += chunk.shared_bytes
     for names, param in cpu_parameters:
-        if names[0] not in slots_by_name:
+        if park_private and names[0] not in slots_by_name:
             slots_by_name[names[0]] = _park_in_private_host_buffer(names=names, param=param)
-    return [slots_by_name[names[0]] for names, _ in cpu_parameters], shared_bytes
+    return [slots_by_name.get(names[0]) for names, _ in cpu_parameters], shared_bytes
 
 
 def _plan_and_park_parameters(
-    module: nn.Module, *, cpu_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
-) -> tuple[list[int], int]:
+    module: nn.Module,
+    *,
+    cpu_parameters: list[tuple[list[str], nn.Parameter]],
+    host_weight_sharing: HostWeightSharing,
+    park_private: bool = True,
+) -> tuple[list[int | None], int]:
     """Park each weight, in a rank-shared region where peers hold the same bytes; returns the slots and shared bytes.
     Collective unless sharing is off: every rank plans, even one without weights to park."""
     parking_plan = (
@@ -432,48 +436,29 @@ def _plan_and_park_parameters(
             sharing_scope=host_weight_sharing,
         )
     )
-    return _park_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
+    return _park_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan, park_private=park_private)
 
 
 @torch.inference_mode(False)
-def _park_cpu_parameters(module: nn.Module, *, min_weight_bytes: int, host_weight_sharing: HostWeightSharing) -> int:
-    """Hand off each weight before copying the next to avoid retaining all pageable originals."""
+def _defer_cpu_parameters(module: nn.Module, *, min_weight_bytes: int, host_weight_sharing: HostWeightSharing) -> int:
+    """Park the weights peers hold identically in rank-shared regions, as their originals may be one copy per rank,
+    and hand the others over without reading or pinning their bytes. Returns the number of weights handed over;
+    ``materialize_deferred_host_weights`` copies the deferred ones after compilation. Collective unless sharing is off."""
     cpu_parameters = (
         _collect_cpu_parameters_to_park(module=module, min_weight_bytes=min_weight_bytes)
         if _can_park_on_first_cuda_move(module)
         else []
     )
-    host_slots, shared_bytes = _plan_and_park_parameters(
-        module=module, cpu_parameters=cpu_parameters, host_weight_sharing=host_weight_sharing
+    parked_slots, shared_bytes = _plan_and_park_parameters(
+        module=module, cpu_parameters=cpu_parameters, host_weight_sharing=host_weight_sharing, park_private=False
     )
-    if not host_slots:
-        return 0
-    record_handoff_slots(module=module, slots=host_slots)
-    _guard_checkpoint_loads(module=module, host_slots=host_slots)
-    store = get_global_host_weight_store()
-    magi_logger.info(
-        "host offload: %s parked %d CPU weight(s), %.1f MiB, on first CUDA move; %.1f MiB in a rank-shared region",
-        type(module).__name__,
-        len(host_slots),
-        sum(store.slot_bytes(slot) for slot in host_slots) / 2**20,
-        shared_bytes / 2**20,
-    )
-    return len(host_slots)
-
-
-@torch.inference_mode(False)
-def _defer_cpu_parameters(module: nn.Module, *, min_weight_bytes: int) -> int:
-    """Hand a host-built module's offloadable weights over without reading or pinning their bytes.
-    Returns the number deferred; ``materialize_deferred_host_weights`` copies them after compilation."""
-    if not _can_park_on_first_cuda_move(module):
-        return 0
-    cpu_parameters = _collect_cpu_parameters_to_park(module=module, min_weight_bytes=min_weight_bytes)
-    if not cpu_parameters:
+    host_slots = [slot for slot in parked_slots if slot is not None]
+    cpu_parameters = [parameter for parameter, slot in zip(cpu_parameters, parked_slots) if slot is None]
+    if not cpu_parameters and not host_slots:
         return 0
     store = get_global_host_weight_store()
     deferred_group_id = store.new_deferred_group_id()
     placeholders = zero_placeholder_host_buffers([(param.shape, param.dtype) for _, param in cpu_parameters])
-    host_slots = []
     for (names, param), placeholder in zip(cpu_parameters, placeholders):
         # Taken before the swap, so it keeps the CPU original's storage.
         cpu_original = param.detach()
@@ -489,12 +474,14 @@ def _defer_cpu_parameters(module: nn.Module, *, min_weight_bytes: int) -> int:
         )
     record_handoff_slots(module=module, slots=host_slots)
     _guard_checkpoint_loads(module=module, host_slots=host_slots)
+    deferred_slots = host_slots[len(host_slots) - len(cpu_parameters) :]
     magi_logger.info(
-        "host offload: %s deferred %d CPU weight(s), %.1f MiB, on first CUDA move; "
-        "they are copied once its first compile has chosen the resident ones",
+        "host offload: %s parked %.1f MiB in a rank-shared region and deferred %d CPU weight(s), %.1f MiB, "
+        "on first CUDA move; those are copied once its first compile has chosen the resident ones",
         type(module).__name__,
-        len(host_slots),
-        sum(store.slot_bytes(slot) for slot in host_slots) / 2**20,
+        shared_bytes / 2**20,
+        len(deferred_slots),
+        sum(store.slot_bytes(slot) for slot in deferred_slots) / 2**20,
     )
     return len(host_slots)
 
@@ -508,11 +495,6 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
     state: OffloadState = self._magi_offload_state
     # Meta-built (e.g. SimpleFSDP): to_empty(cuda) puts eligible weights in the pool, handoff pending.
     if getattr(fn, "__qualname__", "") == _TO_EMPTY_QUALNAME:
-        if state.defer_host_materialization:
-            raise RuntimeError(
-                f"host offload: {type(self).__name__} is built on meta, but defer_host_materialization supports "
-                "host-built models only: to_empty would allocate host buffers before compilation picks residents"
-            )
         return _materialize_host_weights(module=self, fn=fn, recurse=recurse, min_weight_bytes=state.min_weight_bytes)
     # None unless fn is a pure host<->CUDA move: dtype casts and other conversions get None.
     # Combined device+dtype moves are unsupported once weights are parked (module docstring).
@@ -523,12 +505,7 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
     # the host, or built on CUDA and moved to the host first. Weights already on CUDA never are.
     if target is not None and target.type == "cuda" and not state.parking_decided:
         state.parking_decided = True
-        if state.defer_host_materialization:
-            _defer_cpu_parameters(module=self, min_weight_bytes=state.min_weight_bytes)
-        else:
-            _park_cpu_parameters(
-                module=self, min_weight_bytes=state.min_weight_bytes, host_weight_sharing=state.host_weight_sharing
-            )
+        _defer_cpu_parameters(module=self, min_weight_bytes=state.min_weight_bytes, host_weight_sharing=state.host_weight_sharing)
     if target is None:
         _reject_cast_after_handoff(module=self, fn=fn)
     if target is None or state.handoff_status == "not_started":
@@ -691,18 +668,15 @@ def install_host_first_hooks(
     *,
     min_weight_bytes: int,
     host_weight_sharing: HostWeightSharing = HostWeightSharing.OFF,
-    defer_host_materialization: bool = False,
 ) -> None:
     """Install host-first allocation and residency-aware moves once per module.
-    Finish dtype conversion before parking. Sharing makes the first CUDA move a WORLD collective;
-    with ``defer_host_materialization`` that collective moves to the end of the module's compiles,
-    and for a meta-built module to its handoff."""
+    Finish dtype conversion before parking. Sharing makes the first CUDA move a WORLD collective,
+    and for a meta-built module its handoff."""
     state = get_or_create_offload_state(instance)
     if state.hooks_installed:
         return
     state.min_weight_bytes = min_weight_bytes
     state.host_weight_sharing = host_weight_sharing
-    state.defer_host_materialization = defer_host_materialization
     instance._apply = _apply_with_host_offload.__get__(instance, type(instance))
     state.hooks_installed = True
     magi_logger.info("host offload: %s will materialize its offloadable weights in host memory", type(instance).__name__)

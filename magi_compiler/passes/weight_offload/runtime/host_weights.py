@@ -180,10 +180,6 @@ class HostWeightStore:
     def is_pending(self, slot: int) -> bool:
         return self._weight_for_slot(slot).pending_source is not None
 
-    def deferred_group_id(self, slot: int) -> int | None:
-        """The process-local id of the first CUDA move that deferred ``slot``, or None if it was not deferred."""
-        return self._weight_for_slot(slot).deferred_group_id
-
     def pending_slots_in_groups_of(self, slots: Sequence[int]) -> list[int]:
         """Every pending slot deferred together with any pending slot in ``slots``."""
         group_ids = {self._weights_by_slot[slot].deferred_group_id for slot in slots if self.is_pending(slot)}
@@ -306,21 +302,20 @@ class HostWeightStore:
 
         The inverse of :meth:`make_weights_resident`, for a caller that parks a whole
         model between uses.  The host copy stays, so a released slot loads over
-        H2D again and ``make_weights_resident`` brings the device copy back.  The
-        caller must have synchronized every stream still reading these shards.
+        H2D again and ``make_weights_resident`` brings the device copy back; a
+        deferred slot that settled on the device gets its pinned host copy here.
+        The caller must have synchronized every stream still reading these shards.
         """
-        names_without_host_copy = [self.parameter_name(slot) for slot in slots if slot in self._device_only_slots]
-        if names_without_host_copy:
-            raise RuntimeError(
-                f"host offload: cannot move {len(names_without_host_copy)} weight(s) to the host "
-                f"({', '.join(names_without_host_copy[:8])}): with defer_host_materialization their only copy is "
-                "the resident one on the device, so the model must stay on CUDA"
-            )
         released_bytes = 0
         for slot in slots:
             if slot not in self._resident_slots:
                 continue
             entry = self._weight_for_slot(slot)
+            if slot in self._device_only_slots:
+                host_buffer = self._pool.alloc(*self.slot_layout(slot))
+                host_buffer.copy_(entry.device_standin)
+                self._weights_by_slot[slot] = dataclasses.replace(entry, host_buffer=host_buffer)
+                self._device_only_slots.discard(slot)
             entry.device_standin.untyped_storage().resize_(0)
             self._resident_slots.discard(slot)
             released_bytes += entry.nbytes
