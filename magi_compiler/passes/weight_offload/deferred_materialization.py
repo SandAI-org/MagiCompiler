@@ -17,7 +17,7 @@
 A host-built model's first CUDA move parks the weights
 its peers hold identically and only defers the rest: each slot reads a zero placeholder and keeps its CPU
 original. Compilation reads nothing else, and its placement makes some slots resident. Before the compiled
-graph first runs, every deferred weight of the models it reads is copied once: a resident one into its
+graph first runs, every deferred weight of the compiled model is copied once: a resident one into its
 device storage with no host copy, any other into this rank's pinned host memory.
 """
 
@@ -25,22 +25,21 @@ from __future__ import annotations
 
 import ctypes
 import gc
-from typing import Any, Sequence
 
 import torch
-from torch.distributed.tensor import DTensor
+import torch.nn as nn
 
 from magi_compiler.utils import magi_logger
 
 from .runtime.host_weights import HostWeightStore, get_global_host_weight_store
+from .weight_lifecycle import collect_subtree_host_slots
 
 
-def materialize_deferred_host_weights(example_inputs: Sequence[Any], *, region_label: str) -> None:
-    """Complete every deferred slot of the models whose weights this compiled graph reads.
-    Other models' slots wait for their own first compile, which has not chosen their resident ones yet."""
+def materialize_deferred_host_weights(module: nn.Module, *, region_label: str) -> None:
+    """Complete every deferred slot of ``module`` once its compile has chosen the resident ones.
+    Other models' slots wait for their own first compile."""
     store = get_global_host_weight_store()
-    graph_input_slots = _host_slots_of_graph_inputs(example_inputs=example_inputs, store=store)
-    pending_slots = store.pending_slots_deferred_with(graph_input_slots)
+    pending_slots = [slot for slot in collect_subtree_host_slots(module) if store.is_pending(slot)]
     if not pending_slots:
         return
     resident_slots = [slot for slot in pending_slots if store.is_resident(slot)]
@@ -67,18 +66,6 @@ def _release_host_memory() -> None:
     if torch.cuda.is_available():
         torch._C._host_emptyCache()
     ctypes.CDLL("libc.so.6").malloc_trim(0)
-
-
-def _host_slots_of_graph_inputs(*, example_inputs: Sequence[Any], store: HostWeightStore) -> list[int]:
-    host_slots = []
-    for graph_input in example_inputs or ():
-        local_tensor = graph_input._local_tensor if isinstance(graph_input, DTensor) else graph_input
-        if not isinstance(local_tensor, torch.Tensor):
-            continue
-        host_slot = store.slot_for_tensor(local_tensor)
-        if host_slot is not None:
-            host_slots.append(host_slot)
-    return host_slots
 
 
 def _copy_into_private_host_buffer(*, store: HostWeightStore, slot: int) -> torch.Tensor:

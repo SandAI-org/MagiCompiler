@@ -154,6 +154,6 @@ def test_each_cpu_original_is_freed_before_the_next_host_copy(monkeypatch):
         return reserve_host_buffer(**kwargs)
 
     monkeypatch.setattr(store, "reserve_host_buffer", record_alive_originals)
-    materialize_deferred_host_weights(example_inputs=list(module.parameters()), region_label="release_order")
+    materialize_deferred_host_weights(module=module, region_label="release_order")
 
     assert alive_originals_at_each_allocation == [[0, 1, 2], [1, 2], [2]]

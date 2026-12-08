@@ -58,8 +58,6 @@ class HostWeight:
     parameter_name: str = ""
     # Set while deferred: the CPU original, copied once when the slot is completed.
     pending_source: torch.Tensor | None = None
-    # Slots deferred by one first CUDA move; they are completed together.
-    deferred_group_id: int | None = None
     # Ranks sharing one host copy when offloaded (>1: host-shared, 1: rank-private).
     host_sharing_group_size: int = 1
 
@@ -83,7 +81,6 @@ class HostWeightStore:
         self._slots_with_h2d_load: set[int] = set()
         self._resident_slots: set[int] = set()
         self._bandwidth_bytes_per_ns: float | None = None
-        self._deferred_group_count = 0
 
     def reset(self) -> None:
         """Drop every slot, slab and cached probe.  Tests only."""
@@ -93,7 +90,6 @@ class HostWeightStore:
         self._slots_with_h2d_load.clear()
         self._slot_by_tensor_id.clear()
         self._bandwidth_bytes_per_ns = None
-        self._deferred_group_count = 0
 
     def _register_weight(self, entry: HostWeight) -> int:
         slot = len(self._weights_by_slot)
@@ -146,18 +142,8 @@ class HostWeightStore:
             )
         )
 
-    def new_deferred_group_id(self) -> int:
-        self._deferred_group_count += 1
-        return self._deferred_group_count
-
     def bind_deferred_weight(
-        self,
-        *,
-        placeholder: torch.Tensor,
-        device_standin: torch.Tensor,
-        parameter_name: str,
-        pending_source: torch.Tensor,
-        deferred_group_id: int,
+        self, *, placeholder: torch.Tensor, device_standin: torch.Tensor, parameter_name: str, pending_source: torch.Tensor
     ) -> int:
         """Bind a stand-in whose host bytes are not placed yet; returns its slot. Loads read ``placeholder`` until then."""
         if self._slot_by_tensor_id.get(id(device_standin)) is not None:
@@ -170,21 +156,11 @@ class HostWeightStore:
                 nbytes=placeholder.numel() * placeholder.element_size(),
                 parameter_name=parameter_name,
                 pending_source=pending_source,
-                deferred_group_id=deferred_group_id,
             )
         )
 
     def is_pending(self, slot: int) -> bool:
         return self._weight_for_slot(slot).pending_source is not None
-
-    def pending_slots_deferred_with(self, slots: Sequence[int]) -> list[int]:
-        """Every pending slot deferred together with any pending slot in ``slots``."""
-        group_ids = {self._weights_by_slot[slot].deferred_group_id for slot in slots if self.is_pending(slot)}
-        return [
-            slot
-            for slot, entry in enumerate(self._weights_by_slot)
-            if entry.pending_source is not None and entry.deferred_group_id in group_ids
-        ]
 
     def pending_source(self, slot: int) -> torch.Tensor:
         """The CPU original of a deferred slot, wherever the model loaded it."""

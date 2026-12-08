@@ -625,9 +625,12 @@ class MagiBackend:
         model_tag: str,
         traced_files: "OrderedSet",
         inductor_compile_config: dict[str, Any],
+        compile_obj: object | None = None,
     ):
         self.compile_config = compile_config
         self.model_tag = model_tag
+        # The @magi_compile'd module or function, whose deferred host weights complete after its first compile.
+        self.compile_obj = compile_obj
         self.traced_files = traced_files
         self.inductor_compile_config = inductor_compile_config
         self._configure_custom_passes()
@@ -798,9 +801,9 @@ class MagiBackend:
             split_gm, self.compiler_manager, submod_names_to_compile, self.compile_config, self.inductor_compile_config
         ).run(*example_inputs)
 
-        if offload_config.graph_weight_offload:
+        if offload_config.graph_weight_offload and isinstance(self.compile_obj, torch.nn.Module):
             # Placement has fixed the resident weights, and Dynamo runs the graph on real inputs right after.
-            materialize_deferred_host_weights(example_inputs=example_inputs, region_label=self.model_tag)
+            materialize_deferred_host_weights(module=self.compile_obj, region_label=self.model_tag)
 
         self._called_once = True
 
@@ -820,7 +823,11 @@ class MagiBackend:
 
 
 def init_backend(
-    compile_config: CompileConfig, model_tag: str, traced_files: "OrderedSet", inductor_config: dict[str, Any]
+    compile_config: CompileConfig,
+    model_tag: str,
+    traced_files: "OrderedSet",
+    inductor_config: dict[str, Any],
+    compile_obj: object | None = None,
 ) -> str | Callable:
     """
     Initialize the backend based on CompileConfig.
@@ -837,6 +844,6 @@ def init_backend(
         return compile_config.backend
     elif compile_config.compile_mode == CompileMode.MAGI_COMPILE:
         assert compile_config.backend in ["eager", "inductor"], f"Invalid backend for MagiCompiler: {compile_config.backend}"
-        return MagiBackend(compile_config, model_tag, traced_files, inductor_config)
+        return MagiBackend(compile_config, model_tag, traced_files, inductor_config, compile_obj=compile_obj)
     else:
         raise ValueError(f"Invalid compile mode: {compile_config.compile_mode}")

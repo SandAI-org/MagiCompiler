@@ -169,7 +169,7 @@ def _park_and_probe_sharing_worker(
             expected_weight_by_name = {name: param.detach().clone() for name, param in model.named_parameters()}
             install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=sharing_scope)
             model.cuda()
-        materialize_deferred_host_weights(example_inputs=list(model.parameters()), region_label="probe")
+        materialize_deferred_host_weights(module=model, region_label="probe")
 
         store = get_global_host_weight_store()
         host_buffer_by_name = {
@@ -309,7 +309,7 @@ def _defer_and_materialize_worker(rank: int, world_size: int, port: str, result_
             # What rank 0's placement alone would choose at compile time.
             store.make_weight_resident(slot_by_name["expert.weight"])
 
-        materialize_deferred_host_weights(example_inputs=list(model.parameters()), region_label="deferred")
+        materialize_deferred_host_weights(module=model, region_label="deferred")
 
         parameter_by_name = dict(model.named_parameters())
         for name, slot in slot_by_name.items():

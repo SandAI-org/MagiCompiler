@@ -105,7 +105,7 @@ def is_handoff_complete(module: nn.Module) -> bool:
     return state is not None and state.handoff_status == "complete"
 
 
-def _collect_subtree_host_slots(module: nn.Module) -> list[int]:
+def collect_subtree_host_slots(module: nn.Module) -> list[int]:
     # A nested compiled instance may have parked its own weights.
     host_slots = []
     for child in module.modules():
@@ -455,7 +455,6 @@ def _defer_private_parameters(private_parameters: list[tuple[list[str], nn.Param
     if not private_parameters:
         return []
     store = get_global_host_weight_store()
-    deferred_group_id = store.new_deferred_group_id()
     placeholders = zero_placeholder_host_buffers([(param.shape, param.dtype) for _, param in private_parameters])
     deferred_slots = []
     for (names, param), placeholder in zip(private_parameters, placeholders):
@@ -468,7 +467,6 @@ def _defer_private_parameters(private_parameters: list[tuple[list[str], nn.Param
                 device_standin=device_standin,
                 parameter_name=_normalize_parameter_name(names[0]),
                 pending_source=cpu_original,
-                deferred_group_id=deferred_group_id,
             )
         )
     return deferred_slots
@@ -537,7 +535,7 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
     # A device move of a module that owns host slots: hand off first if to_empty left it pending.
     handoff_host_weights_if_pending(self)
     state.released_slots = update_residency_for_device_move(
-        host_slots=_collect_subtree_host_slots(self),
+        host_slots=collect_subtree_host_slots(self),
         released_slots=state.released_slots,
         module_name=type(self).__name__,
         to_host=target.type == "cpu",

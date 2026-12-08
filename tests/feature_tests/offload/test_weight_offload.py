@@ -1363,7 +1363,7 @@ def _materialize_deferred_weights(module):
     """What the first compile does before its graph runs: copy the weights the first CUDA move deferred."""
     from magi_compiler.passes.weight_offload import materialize_deferred_host_weights
 
-    materialize_deferred_host_weights(example_inputs=list(module.parameters()), region_label=type(module).__name__)
+    materialize_deferred_host_weights(module=module, region_label=type(module).__name__)
 
 
 def test_host_first_uses_the_current_class_apply_after_installation():
