@@ -82,8 +82,6 @@ class HostWeightStore:
         self._slot_by_tensor_id: dict[int, int] = {}
         self._slots_with_h2d_load: set[int] = set()
         self._resident_slots: set[int] = set()
-        # Resident slots whose only copy is on the device; always a subset of _resident_slots.
-        self._device_only_slots: set[int] = set()
         self._bandwidth_bytes_per_ns: float | None = None
         self._deferred_group_count = 0
 
@@ -92,7 +90,6 @@ class HostWeightStore:
         self._weights_by_slot.clear()
         self._pool.reset()
         self._resident_slots.clear()
-        self._device_only_slots.clear()
         self._slots_with_h2d_load.clear()
         self._slot_by_tensor_id.clear()
         self._bandwidth_bytes_per_ns = None
@@ -210,7 +207,6 @@ class HostWeightStore:
         with torch.no_grad():
             entry.device_standin.copy_(entry.pending_source)
         self._weights_by_slot[slot] = dataclasses.replace(entry, host_buffer=None, pending_source=None)
-        self._device_only_slots.add(slot)
 
     def _pending_entry(self, slot: int) -> HostWeight:
         entry = self._weight_for_slot(slot)
@@ -220,7 +216,7 @@ class HostWeightStore:
 
     def is_device_only(self, slot: int) -> bool:
         """Resident with no host copy: a deferred weight that settled on the device."""
-        return slot in self._device_only_slots
+        return self._weight_for_slot(slot).host_buffer is None
 
     def host_sharing_group_size(self, slot: int) -> int:
         """Ranks sharing one host copy for ``slot`` (1 for rank-private or unbound slots)."""
@@ -311,11 +307,10 @@ class HostWeightStore:
             if slot not in self._resident_slots:
                 continue
             entry = self._weight_for_slot(slot)
-            if slot in self._device_only_slots:
+            if entry.host_buffer is None:
                 host_buffer = self._pool.alloc(*self.slot_layout(slot))
                 host_buffer.copy_(entry.device_standin)
                 self._weights_by_slot[slot] = dataclasses.replace(entry, host_buffer=host_buffer)
-                self._device_only_slots.discard(slot)
             entry.device_standin.untyped_storage().resize_(0)
             self._resident_slots.discard(slot)
             released_bytes += entry.nbytes
