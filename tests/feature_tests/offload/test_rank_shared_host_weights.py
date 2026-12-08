@@ -136,7 +136,11 @@ def _park_and_probe_sharing_worker(
 ) -> None:
     from unittest.mock import patch
 
-    from magi_compiler.passes.weight_offload import get_global_host_weight_store, install_host_first_hooks
+    from magi_compiler.passes.weight_offload import (
+        get_global_host_weight_store,
+        install_host_first_hooks,
+        materialize_deferred_host_weights,
+    )
     from magi_compiler.utils import numa
 
     _init_process_group(rank=rank, world_size=world_size, port=port)
@@ -165,6 +169,7 @@ def _park_and_probe_sharing_worker(
             expected_weight_by_name = {name: param.detach().clone() for name, param in model.named_parameters()}
             install_host_first_hooks(model, min_weight_bytes=0, host_weight_sharing=sharing_scope)
             model.cuda()
+        materialize_deferred_host_weights(example_inputs=list(model.parameters()), region_label="probe")
 
         store = get_global_host_weight_store()
         host_buffer_by_name = {
