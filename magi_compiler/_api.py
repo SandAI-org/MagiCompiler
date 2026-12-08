@@ -325,10 +325,9 @@ def _magi_compile_bound_method(
         if torch.compiler.is_compiling():
             return old_method(*args, **kwargs)
 
-        # Pending host weights need CUDA stand-ins before tracing or compiled replay.
-        from magi_compiler.passes.weight_offload import handoff_host_weights_if_pending
+        from magi_compiler.passes.weight_offload import reject_pending_handoff
 
-        handoff_host_weights_if_pending(instance)
+        reject_pending_handoff(instance)
 
         return _run_orchestration(state, args, kwargs)
 

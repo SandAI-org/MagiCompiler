@@ -1700,8 +1700,7 @@ def test_checkpoint_load_before_handoff_reaches_compiled_execution(initial_devic
     if initial_device == "meta":
         module.to_empty(device="cuda")
     module.load_state_dict(checkpoint, assign=assign)
-    if initial_device == "cpu":
-        module.cuda()
+    module.cuda()
     inputs = torch.randn(8, 64, device="cuda")
     reference.cuda()
     with torch.no_grad():
@@ -1712,6 +1711,29 @@ def test_checkpoint_load_before_handoff_reaches_compiled_execution(initial_devic
     slot = store.slot_for_standin(module.big.weight)
     assert slot is not None and module.big.weight.untyped_storage().nbytes() == 0
     torch.testing.assert_close(store.host_buffer(slot), checkpoint["big.weight"])
+
+
+@requires_cuda
+@pytest.mark.usefixtures("no_process_group")
+def test_a_meta_built_module_called_before_its_handoff_is_rejected():
+    """Its weights are still in the loader's pageable staging until a device move hands them over."""
+    from magi_compiler import magi_compile
+    from magi_compiler.config import CompileMode, CudaGraphMode
+
+    def patch(cfg):
+        cfg.compile_mode = CompileMode.MAGI_COMPILE
+        cfg.cudagraph_mode = CudaGraphMode.NONE
+        cfg.disable_graph_split = True
+        cfg.offload_config.graph_weight_offload = True
+        cfg.offload_config.offload_min_shard_mib = 0
+        return cfg
+
+    with torch.device("meta"):
+        module = _CompiledWeightModule(rows=256, cols=64).eval()
+    module = magi_compile(module, config_patch=patch, dynamic_arg_dims={"x": 0})
+    module.to_empty(device="cuda")
+    with pytest.raises(RuntimeError, match="still in the pageable staging"):
+        module(torch.randn(8, 64, device="cuda"))
 
 
 def test_graph_weight_offload_refuses_aot_before_parking_anything():

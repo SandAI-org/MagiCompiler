@@ -94,6 +94,8 @@ def main() -> None:
             local_weight.copy_(weight.chunk(dist.get_world_size())[dist.get_rank()])
         else:
             model.fc.weight.copy_(weight)
+    # Loaded: this move hands the staged weights over.
+    model.to(DEVICE)
 
     x = x_cpu.to(device=DEVICE)
     with torch.no_grad():

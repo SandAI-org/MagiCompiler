@@ -185,6 +185,8 @@ def main() -> None:
     peak_mib = (torch.cuda.max_memory_allocated() - allocation_baseline_bytes) / 2**20
 
     log(f"OFFLOAD_LOAD peak_mib={peak_mib:.2f} weights_mib={weights_mib:.2f}", rank)
+    # Loaded: this move hands the staged weights over.
+    model.cuda()
 
     from magi_compiler.passes.weight_offload import get_global_host_weight_store
 

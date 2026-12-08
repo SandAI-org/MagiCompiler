@@ -14,8 +14,9 @@
 
 """Manage weight materialization, host handoff, and device residency.
 
-Hand eligible weights over on the first CPU-to-CUDA move of a host-built model,
-or at the handoff of a meta-built one, whose to_empty stages them in pageable memory for its loader.
+Hand eligible weights over on a model's first device move once loaded: a host-built model's first
+CPU-to-CUDA move, or a meta-built one's first move after its to_empty staged them in pageable memory
+for its loader. Calling a meta-built model before that move is refused.
 Weights a group of ranks holds identically are parked once per NUMA node or per host
 in a rank-shared region (``runtime/rank_shared_host_region.py``). The rank's own weights are
 deferred, their CPU originals (a meta-built model's staging) costing what their host copies would;
@@ -39,7 +40,7 @@ A cast that visibly changes a handed-over stand-in's dtype is refused; anything
 else, e.g. ``.to(device, dtype)``, is unsupported and not reliably detected.
 
 Load checkpoints before the first CUDA move of a host-built model, or between
-to_empty and handoff for a meta-built model. After handoff, load_state_dict is
+to_empty and the next device move for a meta-built model. After handoff, load_state_dict is
 refused before it writes any of the model's parameters or buffers, whether it
 enters through the model, a submodule, or a parent; only the model's own modules
 are guarded, so a parent load may already have written modules it visited first.
@@ -583,7 +584,7 @@ def _reject_checkpoint_load_after_handoff(
     raise RuntimeError(
         f"host offload: cannot load a checkpoint into {prefix}{offloaded_weight_name} ({type(module).__name__}) "
         "after host handoff. Load checkpoints before the first CUDA move of a host-built model, or after to_empty "
-        "and before handoff for a meta-built model. Recreate the model to load different weights."
+        "and before the next device move for a meta-built model. Recreate the model to load different weights."
     )
 
 
@@ -635,13 +636,25 @@ def handoff_host_weights_if_pending(instance: object) -> int:
     return handoff_host_weights(instance)
 
 
+def reject_pending_handoff(instance: object) -> None:
+    """Refuse to run ``instance`` while its to_empty staging waits for the device move that hands it over."""
+    state = get_offload_state(instance)
+    if state is None or not state.handoff_pending:
+        return
+    raise RuntimeError(
+        f"host offload: {type(instance).__name__} was called with {len(state.staged_weight_names)} weight(s) "
+        "still in the pageable staging its to_empty made for the loader. Move it to the device once its "
+        "checkpoint is loaded, e.g. module.cuda(), which hands them over."
+    )
+
+
 @torch.inference_mode(False)
 def handoff_host_weights(module: nn.Module) -> int:
     """Hand ``module``'s staged weights over and return how many: park those peers hold identically in rank-shared
     regions, as their originals may be one copy per rank, and defer the others behind storage-free CUDA stand-ins.
 
-    A host-built model runs it on its first CUDA move; a meta-built one after checkpoint loading and weight
-    post-processing, before Dynamo traces devices. Collective unless sharing is off."""
+    A host-built model runs it on its first CUDA move; a meta-built one on its first device move after its
+    loader filled the staging. Collective unless sharing is off."""
     state = get_or_create_offload_state(module)
     staged_names = state.staged_weight_names
     # Clear first, so the handoff runs once even if it hands nothing over: its planning is collective.
