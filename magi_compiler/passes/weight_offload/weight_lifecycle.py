@@ -374,7 +374,7 @@ def _park_in_shared_chunk(names: list[str], param: nn.Parameter, chunk: SharedHo
     return slot
 
 
-def _park_shared_chunk(chunk: SharedHostChunk, chunk_parameters: list[tuple[list[str], nn.Parameter]]) -> list[int]:
+def _park_chunk_round(chunk: SharedHostChunk, chunk_parameters: list[tuple[list[str], nn.Parameter]]) -> list[int]:
     """Writers fill before ``publish``; readers adopt the writer's pages before ``finish``."""
     host_slots = []
     writer_error = None
@@ -408,7 +408,7 @@ def _park_shared_parameters(
             with parking_plan.open_chunk(round_index) as chunk:
                 chunk_parameters = [parameters_by_name[name] for name in chunk.weight_names]
                 slots_by_name.update(
-                    zip(chunk.weight_names, _park_shared_chunk(chunk=chunk, chunk_parameters=chunk_parameters))
+                    zip(chunk.weight_names, _park_chunk_round(chunk=chunk, chunk_parameters=chunk_parameters))
                 )
                 shared_bytes += chunk.shared_bytes
     return slots_by_name, shared_bytes
