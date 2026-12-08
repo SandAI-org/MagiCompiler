@@ -177,7 +177,7 @@ class HostWeightStore:
     def is_pending(self, slot: int) -> bool:
         return self._weight_for_slot(slot).pending_source is not None
 
-    def pending_slots_in_groups_of(self, slots: Sequence[int]) -> list[int]:
+    def pending_slots_deferred_with(self, slots: Sequence[int]) -> list[int]:
         """Every pending slot deferred together with any pending slot in ``slots``."""
         group_ids = {self._weights_by_slot[slot].deferred_group_id for slot in slots if self.is_pending(slot)}
         return [
@@ -193,7 +193,7 @@ class HostWeightStore:
             raise RuntimeError(f"host offload: slot {slot} ({self.parameter_name(slot)!r}) is not pending")
         return pending_source
 
-    def complete_pending_slot_in_host_buffer(self, slot: int, host_buffer: torch.Tensor) -> None:
+    def complete_pending_slot_on_host(self, slot: int, host_buffer: torch.Tensor) -> None:
         """Replace a deferred slot's placeholder with ``host_buffer``, already filled, and drop its CPU original."""
         entry = self._pending_entry(slot)
         self._weights_by_slot[slot] = dataclasses.replace(entry, host_buffer=host_buffer, pending_source=None)

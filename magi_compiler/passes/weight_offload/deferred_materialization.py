@@ -40,7 +40,7 @@ def materialize_deferred_host_weights(example_inputs: Sequence[Any], *, region_l
     Other models' slots wait for their own first compile, which has not chosen their resident ones yet."""
     store = get_global_host_weight_store()
     graph_input_slots = _host_slots_of_graph_inputs(example_inputs=example_inputs, store=store)
-    pending_slots = store.pending_slots_in_groups_of(graph_input_slots)
+    pending_slots = store.pending_slots_deferred_with(graph_input_slots)
     if not pending_slots:
         return
     resident_slots = [slot for slot in pending_slots if store.is_resident(slot)]
@@ -49,7 +49,7 @@ def materialize_deferred_host_weights(example_inputs: Sequence[Any], *, region_l
     for slot in resident_slots:
         store.complete_pending_slot_on_device(slot)
     for slot in offloaded_slots:
-        store.complete_pending_slot_in_host_buffer(slot, _copy_into_private_host_buffer(store=store, slot=slot))
+        store.complete_pending_slot_on_host(slot, _copy_into_private_host_buffer(store=store, slot=slot))
     _release_host_memory()
     magi_logger.info(
         "host offload: %s materialized %d deferred weight(s): %.1f MiB resident on the device only, "
