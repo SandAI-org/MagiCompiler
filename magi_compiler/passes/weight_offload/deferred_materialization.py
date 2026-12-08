@@ -36,9 +36,11 @@ from .runtime.host_weights import HostWeightStore, get_global_host_weight_store
 
 
 def materialize_deferred_host_weights(example_inputs: Sequence[Any], *, region_label: str) -> None:
-    """Complete every deferred slot of the models whose weights this compiled graph reads."""
+    """Complete every deferred slot of the models whose weights this compiled graph reads.
+    Other models' slots wait for their own first compile, which has not chosen their resident ones yet."""
     store = get_global_host_weight_store()
-    pending_slots = store.pending_slots_in_groups_of(_host_slots_of_graph_inputs(example_inputs=example_inputs, store=store))
+    graph_input_slots = _host_slots_of_graph_inputs(example_inputs=example_inputs, store=store)
+    pending_slots = store.pending_slots_in_groups_of(graph_input_slots)
     if not pending_slots:
         return
     resident_slots = [slot for slot in pending_slots if store.is_resident(slot)]

@@ -396,11 +396,11 @@ def _park_shared_chunk(chunk: SharedHostChunk, chunk_parameters: list[tuple[list
     return host_slots
 
 
-def _park_parameters(
-    cpu_parameters: list[tuple[list[str], nn.Parameter]], parking_plan: SharedHostParkingPlan | None, park_private: bool = True
-) -> tuple[list[int | None], int]:
-    """Returns the slots, None for a private weight left unparked, and the bytes parked in rank-shared regions.
-    Private weights park after the last round: no collective follows, so a local failure cannot strand peers."""
+def _park_shared_parameters(
+    cpu_parameters: list[tuple[list[str], nn.Parameter]], parking_plan: SharedHostParkingPlan | None
+) -> tuple[dict[str, int], int]:
+    """Park the weights the plan puts in rank-shared chunks; returns their slots by name and the bytes shared.
+    A weight whose bytes differ from the writer's gets a private copy instead."""
     parameters_by_name = {names[0]: (names, param) for names, param in cpu_parameters}
     slots_by_name = {}
     shared_bytes = 0
@@ -412,58 +412,57 @@ def _park_parameters(
                     zip(chunk.weight_names, _park_shared_chunk(chunk=chunk, chunk_parameters=chunk_parameters))
                 )
                 shared_bytes += chunk.shared_bytes
+    return slots_by_name, shared_bytes
+
+
+def _park_parameters(
+    cpu_parameters: list[tuple[list[str], nn.Parameter]], parking_plan: SharedHostParkingPlan | None
+) -> tuple[list[int], int]:
+    """Returns the slots and the bytes parked in rank-shared regions.
+    Private weights park after the last round: no collective follows, so a local failure cannot strand peers."""
+    slots_by_name, shared_bytes = _park_shared_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
     for names, param in cpu_parameters:
-        if park_private and names[0] not in slots_by_name:
+        if names[0] not in slots_by_name:
             slots_by_name[names[0]] = _park_in_private_host_buffer(names=names, param=param)
-    return [slots_by_name.get(names[0]) for names, _ in cpu_parameters], shared_bytes
+    return [slots_by_name[names[0]] for names, _ in cpu_parameters], shared_bytes
+
+
+def _plan_shared_parking(
+    module: nn.Module, *, cpu_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
+) -> SharedHostParkingPlan | None:
+    """Collective unless sharing is off: every rank plans, even one without weights to park."""
+    if host_weight_sharing is HostWeightSharing.OFF:
+        return None
+    return plan_shared_host_parking(
+        tensor_by_weight_name={names[0]: _local_weight_tensor(param).detach() for names, param in cpu_parameters},
+        region_label=type(module).__name__,
+        sharing_scope=host_weight_sharing,
+    )
 
 
 def _plan_and_park_parameters(
-    module: nn.Module,
-    *,
-    cpu_parameters: list[tuple[list[str], nn.Parameter]],
-    host_weight_sharing: HostWeightSharing,
-    park_private: bool = True,
-) -> tuple[list[int | None], int]:
+    module: nn.Module, *, cpu_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
+) -> tuple[list[int], int]:
     """Park each weight, in a rank-shared region where peers hold the same bytes; returns the slots and shared bytes.
-    Collective unless sharing is off: every rank plans, even one without weights to park."""
-    parking_plan = (
-        None
-        if host_weight_sharing is HostWeightSharing.OFF
-        else plan_shared_host_parking(
-            tensor_by_weight_name={names[0]: _local_weight_tensor(param).detach() for names, param in cpu_parameters},
-            region_label=type(module).__name__,
-            sharing_scope=host_weight_sharing,
-        )
-    )
-    return _park_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan, park_private=park_private)
+    Collective unless sharing is off."""
+    parking_plan = _plan_shared_parking(module=module, cpu_parameters=cpu_parameters, host_weight_sharing=host_weight_sharing)
+    return _park_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
 
 
-@torch.inference_mode(False)
-def _defer_cpu_parameters(module: nn.Module, *, min_weight_bytes: int, host_weight_sharing: HostWeightSharing) -> int:
-    """Park the weights peers hold identically in rank-shared regions, as their originals may be one copy per rank,
-    and hand the others over without reading or pinning their bytes. Returns the number of weights handed over;
-    ``materialize_deferred_host_weights`` copies the deferred ones after compilation. Collective unless sharing is off."""
-    cpu_parameters = (
-        _collect_cpu_parameters_to_park(module=module, min_weight_bytes=min_weight_bytes)
-        if _can_park_on_first_cuda_move(module)
-        else []
-    )
-    parked_slots, shared_bytes = _plan_and_park_parameters(
-        module=module, cpu_parameters=cpu_parameters, host_weight_sharing=host_weight_sharing, park_private=False
-    )
-    host_slots = [slot for slot in parked_slots if slot is not None]
-    cpu_parameters = [parameter for parameter, slot in zip(cpu_parameters, parked_slots) if slot is None]
-    if not cpu_parameters and not host_slots:
-        return 0
+def _defer_private_parameters(private_parameters: list[tuple[list[str], nn.Parameter]]) -> list[int]:
+    """Hand each weight over without reading or pinning its bytes: its slot reads a zero placeholder and keeps
+    the CPU original until ``materialize_deferred_host_weights`` copies it. Returns the slots."""
+    if not private_parameters:
+        return []
     store = get_global_host_weight_store()
     deferred_group_id = store.new_deferred_group_id()
-    placeholders = zero_placeholder_host_buffers([(param.shape, param.dtype) for _, param in cpu_parameters])
-    for (names, param), placeholder in zip(cpu_parameters, placeholders):
+    placeholders = zero_placeholder_host_buffers([(param.shape, param.dtype) for _, param in private_parameters])
+    deferred_slots = []
+    for (names, param), placeholder in zip(private_parameters, placeholders):
         # Taken before the swap, so it keeps the CPU original's storage.
         cpu_original = param.detach()
         device_standin = _swap_in_storage_free_standin(param=param, like=cpu_original)
-        host_slots.append(
+        deferred_slots.append(
             store.bind_deferred_weight(
                 placeholder=placeholder,
                 device_standin=device_standin,
@@ -472,9 +471,26 @@ def _defer_cpu_parameters(module: nn.Module, *, min_weight_bytes: int, host_weig
                 deferred_group_id=deferred_group_id,
             )
         )
+    return deferred_slots
+
+
+@torch.inference_mode(False)
+def _park_shared_and_defer_private(
+    module: nn.Module, *, cpu_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
+) -> int:
+    """Park the weights peers hold identically in rank-shared regions, as their originals may be one copy per rank,
+    and defer the others. Returns the number of weights handed over. Collective unless sharing is off."""
+    parking_plan = _plan_shared_parking(module=module, cpu_parameters=cpu_parameters, host_weight_sharing=host_weight_sharing)
+    parked_slots_by_name, shared_bytes = _park_shared_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
+    deferred_slots = _defer_private_parameters(
+        [(names, param) for names, param in cpu_parameters if names[0] not in parked_slots_by_name]
+    )
+    host_slots = [*parked_slots_by_name.values(), *deferred_slots]
+    if not host_slots:
+        return 0
     record_handoff_slots(module=module, slots=host_slots)
     _guard_checkpoint_loads(module=module, host_slots=host_slots)
-    deferred_slots = host_slots[len(host_slots) - len(cpu_parameters) :]
+    store = get_global_host_weight_store()
     magi_logger.info(
         "host offload: %s parked %.1f MiB in a rank-shared region and deferred %d CPU weight(s), %.1f MiB, "
         "on first CUDA move; those are copied once its first compile has chosen the resident ones",
@@ -505,7 +521,15 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
     # the host, or built on CUDA and moved to the host first. Weights already on CUDA never are.
     if target is not None and target.type == "cuda" and not state.parking_decided:
         state.parking_decided = True
-        _defer_cpu_parameters(module=self, min_weight_bytes=state.min_weight_bytes, host_weight_sharing=state.host_weight_sharing)
+        _park_shared_and_defer_private(
+            module=self,
+            cpu_parameters=(
+                _collect_cpu_parameters_to_park(module=self, min_weight_bytes=state.min_weight_bytes)
+                if _can_park_on_first_cuda_move(self)
+                else []
+            ),
+            host_weight_sharing=state.host_weight_sharing,
+        )
     if target is None:
         _reject_cast_after_handoff(module=self, fn=fn)
     if target is None or state.handoff_status == "not_started":
