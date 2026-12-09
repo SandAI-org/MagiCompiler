@@ -193,7 +193,7 @@ class H2dLoadReorder(OverlapPass):
         # share, so on a later compile device-only plus in-flight can exceed the budget (12 MiB budget, 4 MiB
         # device-only, two 6 MiB loads whose buffers never overlap: 4 + 12 = 16 MiB instead of 4 + 6).
         for resident_budget_bytes, inflight_budget_bytes in self._iter_budget_splits(tasks):
-            resident_anchors = device_only_anchors | self._search_resident_weights(
+            resident_anchors = device_only_anchors | self.search_resident_weights(
                 tasks=promotable_tasks,
                 compute_prefix_ns=placement_prefix_ns,
                 resident_budget_bytes=max(0, resident_budget_bytes - device_only_bytes),
@@ -415,7 +415,7 @@ class H2dLoadReorder(OverlapPass):
             else max(preferred_weights, key=lambda p: p.transfer_bytes)
         )
 
-    def _search_resident_weights(self, tasks, compute_prefix_ns, resident_budget_bytes) -> frozenset:
+    def search_resident_weights(self, tasks, compute_prefix_ns, resident_budget_bytes) -> frozenset:
         """Search for the lowest feasible bus density within the residency budget.
         If none fits, use ``bus_utilization`` and spend the available budget there."""
         if resident_budget_bytes <= 0:
