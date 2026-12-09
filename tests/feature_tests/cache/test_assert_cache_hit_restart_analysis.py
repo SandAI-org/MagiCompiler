@@ -107,7 +107,7 @@ def test_assert_cache_hit_fails_fast_when_the_recorded_restart_does_not_happen(
     tmp_path: Path, inductor_cache: str, failure: str
 ):
     """The cache says this subgraph restarts before it loads; a verify whose trace already specialized the float (a
-    stale float specialization) compiles it from scratch instead, and on several ranks only that rank enters
+    stale float specialization, not the cached one) compiles it from scratch instead, and on several ranks only that rank enters
     Inductor's collectives, so the others wait for it until the collective timeout. Assert mode must fail first,
     whether Inductor's own cache returns the graph or Inductor lowers it."""
     bake, payload = _run_helper(tmp_path, "bake")
@@ -116,6 +116,8 @@ def test_assert_cache_hit_fails_fast_when_the_recorded_restart_does_not_happen(
     if inductor_cache == "dropped":
         shutil.rmtree(tmp_path / "cache" / "inductor_cache")
 
+    for cached_floats in (tmp_path / "cache").rglob("float_specializations.json"):
+        cached_floats.unlink()
     names = ",".join(payload["float_specializations"])
     verify, _ = _run_helper(tmp_path, "verify", "--force-float-specializations", names, assert_cache_hit=True)
     assert verify.returncode != 0, f"verify compiled from scratch instead of failing\nstderr:\n{verify.stderr}"
@@ -134,5 +136,5 @@ def test_assert_cache_hit_loads_a_model_after_another_model_restarted_in_the_sam
 
     verify, payload = _run_helper(tmp_path, "verify", "--tags", "a,b", assert_cache_hit=True)
     assert verify.returncode == 0, verify.stderr
-    assert verify.stderr.count("standalone_compile raised RestartAnalysis") == 2, verify.stderr
+    assert "standalone_compile raised RestartAnalysis" not in verify.stderr, verify.stderr
     assert payload["float_specializations"][0] == payload["float_specializations"][1], "the models name different floats"

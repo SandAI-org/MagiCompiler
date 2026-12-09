@@ -30,7 +30,7 @@ from torch import distributed as dist
 from torch import nn
 from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
-from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, triton_cache_dump_path
+from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, magi_cache_dump_path, triton_cache_dump_path
 from magi_compiler.cuda.cudart import pin_memory_in_place
 from magi_compiler.magi_backend.magi_compiler_base import MagiCompileState
 from magi_compiler.utils import compilation_counter, envs, magi_logger
@@ -498,12 +498,14 @@ def _compilation_context(state: MagiCompileState):
     (a full snapshot-restore), which also catches any implicit config
     mutations made by Dynamo internals during compilation.
 
-    Float specializations: ``TensorifyState`` is emptied on entry and on exit.
-    A ``TensorifyScalarRestartAnalysis`` records the float inputs to specialize
-    by symbol name ("zf0", ...) and Dynamo leaves them set once that compile
-    succeeds; every later frame names its floats from "zf0" again, so a stale
-    entry specializes them on the first attempt and skips the restart. Ranks
-    whose compile histories differ would then take different compile paths
+    Float specializations: ``TensorifyState`` starts from the floats the last
+    compile under this model's cache directory restarted for, so a cached graph
+    traces once, and is emptied on exit. A ``TensorifyScalarRestartAnalysis``
+    records the float inputs to specialize by symbol name ("zf0", ...) and
+    Dynamo leaves them set once that compile succeeds; every later frame names
+    its floats from "zf0" again, so another compile's entry would specialize
+    them on the first attempt and skip the restart. Ranks whose compile
+    histories differ would then take different compile paths
     (skip-and-recompile vs restart-and-load) and pair the collectives inside
     compilation across those paths.
 
@@ -516,6 +518,7 @@ def _compilation_context(state: MagiCompileState):
       managed cache tree.
     - explain_compilation: capture compilation debug artifacts.
     """
+    from .magi_backend.magi_backend import SEEDED_FLOAT_SPECIALIZATIONS, seed_float_specializations
     from .magi_depyf.inspect import explain_compilation
 
     _debug_dump_path = debug_dump_path(state.compile_config.cache_root_dir, state.model_tag)
@@ -544,9 +547,12 @@ def _compilation_context(state: MagiCompileState):
         explain_compilation(_debug_dump_path.as_posix()),
     ):
         TensorifyState.clear()
+        model_cache_dir = magi_cache_dump_path(state.compile_config.cache_root_dir, state.model_tag)
+        seeded = SEEDED_FLOAT_SPECIALIZATIONS.set(seed_float_specializations(model_cache_dir))
         try:
             yield
         finally:
+            SEEDED_FLOAT_SPECIALIZATIONS.reset(seeded)
             TensorifyState.clear()
 
 

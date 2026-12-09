@@ -17,10 +17,10 @@ import torch
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_restart_analysis_cache_handle_marks_and_skips_artifact_load(tmp_path: Path):
+def test_restart_analysis_cache_loads_without_restarting_again(tmp_path: Path):
     """Two-process integration test:
     process1 warms cache and should hit RestartAnalysis;
-    process2 reuses cache and should complete without hard failure.
+    process2 starts from the floats it specialized and loads the artifact from its one trace.
     """
 
     helper_path = Path(__file__).parent / "cache_reuse_helper" / "restart_analysis_cache_helper.py"
@@ -82,25 +82,8 @@ def test_restart_analysis_cache_handle_marks_and_skips_artifact_load(tmp_path: P
     failed_compile = merged_events["fullgraph_failed_compiler_compile"]
 
     assert before_load, "expected process2 timeline to record compiler_manager_load for graph_index=0"
-    assert after_load, "expected process2 timeline to record compiler_manager_load completion for graph_index=0"
-    assert before_compile, "expected process2 timeline to record compiler_compile for graph_index=0"
-    assert failed_compile, "expected process2 timeline to record failed compiler_compile (RestartAnalysis) for graph_index=0"
+    assert "standalone_compile raised RestartAnalysis" not in p2.stderr
+    assert not before_compile and not failed_compile, "expected process2 to load subgraph_0 without compiling it"
 
     load_results = [(record.get("attributes") or {}).get("load_result") for record in after_load if isinstance(record, dict)]
-    assert "hit" in load_results, "expected process2 timeline to show subgraph_0 cache load hit after one RestartAnalysis"
-
-    hit_record = next(
-        (
-            record
-            for record in after_load
-            if isinstance(record, dict) and (record.get("attributes") or {}).get("load_result") == "hit"
-        ),
-        None,
-    )
-    assert hit_record is not None
-
-    hit_index = int(hit_record["index"])
-    compile_after_hit = [
-        record for record in before_compile if isinstance(record, dict) and int(record.get("index", -1)) > hit_index
-    ]
-    assert not compile_after_hit, "expected no further compiler_compile for subgraph_0 after cache load hit in process2"
+    assert load_results == ["hit"], f"expected one cache load hit for subgraph_0 in process2, got {load_results}"

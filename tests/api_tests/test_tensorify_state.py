@@ -18,6 +18,8 @@ from types import SimpleNamespace
 from torch._dynamo.symbolic_convert import TensorifyState
 
 from magi_compiler._api import _compilation_context
+from magi_compiler.config import magi_cache_dump_path
+from magi_compiler.magi_backend.magi_backend import FLOAT_SPECIALIZATIONS_FILE
 
 
 def test_compilation_context_neither_reads_nor_leaves_float_specializations(tmp_path):
@@ -37,6 +39,22 @@ def test_compilation_context_neither_reads_nor_leaves_float_specializations(tmp_
         assert TensorifyState.empty()
     finally:
         TensorifyState.clear()
+
+
+def test_compilation_context_seeds_the_floats_its_cache_recorded(tmp_path):
+    """A compile starts from the floats the last one under its model's cache directory restarted for."""
+    state = SimpleNamespace(
+        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path)),
+        model_tag="tensorify_seed",
+        traced_files=set(),
+        original_code_for_hook=test_compilation_context_seeds_the_floats_its_cache_recorded.__code__,
+    )
+    model_cache_dir = magi_cache_dump_path(str(tmp_path), state.model_tag)
+    model_cache_dir.mkdir(parents=True)
+    (model_cache_dir / FLOAT_SPECIALIZATIONS_FILE).write_text('{"hash": "h", "names": ["zf3"]}')
+    with _compilation_context(state):
+        assert TensorifyState.force_specializations == {"zf3"}
+    assert TensorifyState.empty()
 
 
 def test_compilation_context_preserves_unrelated_env_vars_set_inside(tmp_path, monkeypatch):

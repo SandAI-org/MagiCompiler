@@ -14,11 +14,13 @@
 
 import ast
 import dataclasses
+import json
 import pprint
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +30,8 @@ if TYPE_CHECKING:
 import torch
 import torch.fx as fx
 from torch._dispatch.python import enable_python_dispatcher
+from torch._dynamo.exc import TensorifyScalarRestartAnalysis
+from torch._dynamo.symbolic_convert import TensorifyState
 from torch._guards import detect_fake_mode
 
 import magi_compiler.utils.envs as envs
@@ -50,6 +54,21 @@ from .weight_transfer_pipeline import WeightTransferPipeline
 _OVERLAP_PASSES_KEY = "reorder_for_compute_comm_overlap_passes"
 
 compilation_start_time: float = 0.0
+
+# The float inputs ("zf0", ...) the last compile under a model's cache directory specialized after its
+# TensorifyScalarRestartAnalysis, with the cache hash they were recorded under.
+FLOAT_SPECIALIZATIONS_FILE = "float_specializations.json"
+# The floats this compile's first trace was seeded with, until its backend has checked them.
+SEEDED_FLOAT_SPECIALIZATIONS: ContextVar[frozenset[str] | None] = ContextVar("magi_seeded_floats", default=None)
+
+
+def seed_float_specializations(model_cache_dir: Path) -> frozenset[str]:
+    """Specialize the floats the last compile under ``model_cache_dir`` restarted for, so its graph traces once."""
+    path = model_cache_dir / FLOAT_SPECIALIZATIONS_FILE
+    names = frozenset(json.loads(path.read_text())["names"]) if path.exists() else frozenset()
+    for name in names:
+        TensorifyState.specialize(name)
+    return names
 
 
 def _print_with_shape_and_time(runtime_shape: int | None, prefix: str = ""):
@@ -92,6 +111,9 @@ class CompilerManager:
     def __init__(self, compile_config: CompileConfig):
         self.cache: dict[CacheEntry, CacheHandle] = dict()
         self._remaining_restart_skips: dict[int, int] = {}
+        # A trace seeded with the floats its cache recorded is already the graph their restarts produce: its
+        # artifacts load directly instead of after replaying those restarts.
+        self.graph_is_final = False
         self.compile_config = compile_config
         self.compiler = make_compiler(compile_config)
         self.disable_cache = compile_config.disable_cache
@@ -233,7 +255,7 @@ class CompilerManager:
         if cache_entry.graph_index not in self._remaining_restart_skips:
             self._remaining_restart_skips[cache_entry.graph_index] = cache_handle.restart_analysis_count
         remaining = self._remaining_restart_skips[cache_entry.graph_index]
-        if remaining > 0:
+        if remaining > 0 and not self.graph_is_final:
             remaining_after = remaining - 1
             self._remaining_restart_skips[cache_entry.graph_index] = remaining_after
             magi_logger.info(
@@ -284,7 +306,7 @@ class CompilerManager:
                     f"graph_index={graph_index}. The pre-baked compile cache does not cover this subgraph."
                 )
             cache_handle = self.cache[cache_entry]
-            if cache_handle.restart_analysis_count == 0:
+            if cache_handle.restart_analysis_count == 0 or self.graph_is_final:
                 raise RuntimeError(
                     f"MAGI_COMPILE_ASSERT_CACHE_HIT: cache load failed for runtime_shape={runtime_shape} "
                     f"graph_index={graph_index}. Cache entry exists but artifact could not be loaded "
@@ -682,6 +704,28 @@ class MagiBackend:
         self.local_magi_cache_path: Path = magi_cache_dump_path(self.compile_config.cache_root_dir, self.model_tag) / hash_key
         self.local_magi_cache_path.mkdir(parents=True, exist_ok=True)
         self.compiler_manager.initialize_cache(self.local_magi_cache_path)
+        self._check_seeded_float_specializations(hash_key)
+
+    def _check_seeded_float_specializations(self, hash_key: str) -> None:
+        """A first trace seeded with the floats recorded under this hash is the graph their restart produced, so its
+        artifacts load without replaying that restart. Floats recorded under another hash (other code or configs)
+        may be ones this graph keeps dynamic: it retraces without them."""
+        seeded = SEEDED_FLOAT_SPECIALIZATIONS.get()
+        if not seeded:
+            return
+        SEEDED_FLOAT_SPECIALIZATIONS.set(None)
+        recorded = json.loads((self.local_magi_cache_path.parent / FLOAT_SPECIALIZATIONS_FILE).read_text())
+        if recorded["hash"] == hash_key:
+            self.compiler_manager.graph_is_final = True
+            return
+        TensorifyState.clear()
+        raise TensorifyScalarRestartAnalysis()
+
+    def _record_float_specializations(self) -> None:
+        if self.compiler_manager.disable_cache or self.compiler_manager.graph_is_final:
+            return
+        record = {"hash": self.local_magi_cache_path.name, "names": sorted(TensorifyState.force_specializations)}
+        (self.local_magi_cache_path.parent / FLOAT_SPECIALIZATIONS_FILE).write_text(json.dumps(record))
 
     @observe_lifecycle("weight_transfer_pipeline")
     def _apply_weight_transfer_pipeline(self, graph: fx.GraphModule, example_inputs) -> None:
@@ -805,6 +849,7 @@ class MagiBackend:
             # Placement has fixed the resident weights, and Dynamo runs the graph on real inputs right after.
             materialize_deferred_host_weights(module=self.compile_obj, region_label=self.model_tag)
 
+        self._record_float_specializations()
         self._called_once = True
 
         # TODO: Support DBO (Dynamic Batching Orchestration) and NAT here.
