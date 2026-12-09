@@ -28,6 +28,7 @@ from unittest.mock import patch
 import torch
 from torch import distributed as dist
 from torch import nn
+from torch._dynamo.exc import TensorifyScalarRestartAnalysis
 from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
 from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, triton_cache_dump_path
@@ -147,9 +148,14 @@ def _run_orchestration(state: MagiCompileState, args, kwargs):
 
     # AOT Fast Path
     if state.compile_config.aot:
-        if state.aot_compiled_fn or state.load_aot_compile_artifacts():
-            with state.dispatch_to_compiled_fwd(mode="aot") as compiled_runtime_invoker:
-                return compiled_runtime_invoker(*args, **kwargs)
+        try:
+            if state.aot_compiled_fn or state.load_aot_compile_artifacts():
+                with state.dispatch_to_compiled_fwd(mode="aot") as compiled_runtime_invoker:
+                    return compiled_runtime_invoker(*args, **kwargs)
+        except TensorifyScalarRestartAnalysis:
+            # A replay compiles only once the backend cache it rebuilds from is gone, and only Dynamo can retrace.
+            magi_logger.warning("AOT replay of %s missed its backend cache: compiling it again", state.original_code_for_hook)
+            state.aot_compiled_fn = None
 
     # First compilation
     _apply_shape_marks(state, args, kwargs)
