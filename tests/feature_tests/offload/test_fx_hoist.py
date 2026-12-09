@@ -135,13 +135,20 @@ def test_a_view_read_later_keeps_its_weight_in_flight():
     assert _op_order(graph_module) == ["load0", "load1", "wait0", "t", "mm", "wait1", "mm", "load2", "wait2", "mm", "mm"]
 
 
-def test_a_load_due_past_a_collective_on_the_load_stream_launches_behind_it():
+def test_a_load_that_waits_for_the_collective_input_launches_behind_the_collective():
+    graph_module = _layer_chain(2, all_to_all_after_layer=0)
+    # One weight in flight: w1 can only launch once mm has read w0, which is when the all-to-all's input is ready.
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=_WEIGHT_BYTES, share_link_with_collectives=True)
+    assert _op_order(graph_module) == ["load0", "wait0", "mm", "a2a", "load1", "wait_a2a", "wait1", "mm"]
+
+
+def test_a_load_with_compute_left_before_the_collective_launches_ahead_of_it():
     graph_module = _layer_chain(2, all_to_all_after_layer=0)
     hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=0, share_link_with_collectives=True)
-    assert _op_order(graph_module) == ["load0", "wait0", "mm", "a2a", "load1", "wait_a2a", "wait1", "mm"]
+    assert _op_order(graph_module) == ["load0", "load1", "wait0", "mm", "a2a", "wait_a2a", "wait1", "mm"]
 
 
 def test_without_link_sharing_a_load_launches_ahead_of_the_collective():
     graph_module = _layer_chain(2, all_to_all_after_layer=0)
-    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=0)
-    assert _op_order(graph_module) == ["load0", "load1", "wait0", "mm", "a2a", "wait_a2a", "wait1", "mm"]
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=_WEIGHT_BYTES)
+    assert _op_order(graph_module) == ["load0", "wait0", "mm", "load1", "a2a", "wait_a2a", "wait1", "mm"]

@@ -22,10 +22,11 @@ splits it, residency spreads the remaining bus bytes evenly over the nodes, and
 each other load is launched as early as FIFO order on the one load stream and
 the in-flight budget allow; its wait stays in place.
 
-With collectives on the load stream (``LinkSharing.PCIE``), a load whose launch
-point comes before the next collective but whose deadline comes after it is
-launched right behind that collective instead: queued ahead of it, the load would
-hold the collective back for its whole transfer.
+With collectives on the load stream (``LinkSharing.PCIE``), a load that could
+only launch once the next collective's input is ready, and is due after that
+collective, is launched right behind it instead: queued ahead of it with no
+compute left to hide behind, the load would hold the collective back for its
+whole transfer.
 """
 
 from __future__ import annotations
@@ -68,11 +69,11 @@ def hoist_h2d_loads_in_fx(graph: fx.GraphModule, weight_budget_bytes: int, share
     store = get_global_host_weight_store()
     resident_bytes = store.make_weights_resident([task.host_slot for task in tasks if task.anchor in resident_anchors])
     bus_tasks = [task for task in tasks if task.anchor not in resident_anchors]
-    link_collective_indices = (
-        [index for index, node in enumerate(nodes) if fx_link_collective_op(node) is not None]
-        if share_link_with_collectives
-        else []
+    link_collectives = (
+        [node for node in nodes if fx_link_collective_op(node) is not None] if share_link_with_collectives else []
     )
+    link_collective_indices = [index_by_node[node] for node in link_collectives]
+    input_ready_indices = [max(index_by_node[arg] for arg in node.all_input_nodes) for node in link_collectives]
 
     budget = InflightMemoryBudget(inflight_budget_bytes)
     launch_index_by_anchor = {}
@@ -82,7 +83,9 @@ def hoist_h2d_loads_in_fx(graph: fx.GraphModule, weight_budget_bytes: int, share
         earliest_index = max(
             task.earliest_launch_index, launch_floor, budget.earliest_start_index(task.last_user_index, task.transfer_bytes)
         )
-        launch_index = _behind_next_collective(earliest_index, task.deadline_index, link_collective_indices)
+        launch_index = _behind_next_collective(
+            earliest_index, task.deadline_index, link_collective_indices, input_ready_indices
+        )
         behind_collective_count += launch_index != earliest_index
         launch_index = min(launch_index, unhoisted_index(task))
         budget.reserve_live_range(launch_index, task.last_user_index, task.transfer_bytes)
@@ -115,10 +118,17 @@ def hoist_h2d_loads_in_fx(graph: fx.GraphModule, weight_budget_bytes: int, share
     )
 
 
-def _behind_next_collective(launch_index: int, deadline_index: int, link_collective_indices: list[int]) -> int:
-    """Just behind the first collective at or after ``launch_index``, if it comes before the deadline."""
+def _behind_next_collective(
+    launch_index: int, deadline_index: int, link_collective_indices: list[int], input_ready_indices: list[int]
+) -> int:
+    """Just behind the first collective at or after ``launch_index``, if its input is ready by then and the load is
+    due after it."""
     position = bisect_left(link_collective_indices, launch_index)
-    if position < len(link_collective_indices) and link_collective_indices[position] < deadline_index:
+    if (
+        position < len(link_collective_indices)
+        and input_ready_indices[position] < launch_index
+        and link_collective_indices[position] < deadline_index
+    ):
         return link_collective_indices[position] + 1
     return launch_index
 
