@@ -179,6 +179,11 @@ class SharedHostParkingPlan:
     gloo_group: dist.ProcessGroup
 
     @property
+    def shared_weight_names(self) -> frozenset[str]:
+        """The weights this rank parks in a shared chunk."""
+        return frozenset(self.group_size_by_weight_name)
+
+    @property
     def group_size_by_weight_name(self) -> dict[str, int]:
         """How many ranks share each weight this rank parks in a shared chunk."""
         return {
@@ -310,9 +315,7 @@ def _plan_group_chunks(plan_input_by_group_rank: Mapping[int, _RankPlanInput]) -
         if len(holders) > 1:
             weight_keys_by_holders.setdefault(tuple(holders), []).append(weight_key)
     return tuple(
-        chunk
-        for holders, weight_keys in weight_keys_by_holders.items()
-        for chunk in _pack_chunks(weight_keys, ranks=holders)
+        chunk for holders, weight_keys in weight_keys_by_holders.items() for chunk in _pack_chunks(weight_keys, ranks=holders)
     )
 
 

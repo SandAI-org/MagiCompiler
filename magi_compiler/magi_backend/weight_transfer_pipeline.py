@@ -199,7 +199,7 @@ def _validate_weight_transfer_config(
         )
 
 
-def _restore_weights_without_h2d_load(example_inputs) -> None:
+def _make_weights_without_h2d_load_resident(example_inputs) -> None:
     """Restore this graph's parked weights that the offload rewrite left without loads."""
     # Other models' slots must stay parked until their own graphs compile.
     store = get_global_host_weight_store()
@@ -208,12 +208,12 @@ def _restore_weights_without_h2d_load(example_inputs) -> None:
     for tensor in input_local_tensors:
         if not isinstance(tensor, torch.Tensor):
             continue
-        host_slot = store.slot_for_tensor(tensor)
+        host_slot = store.slot_for_standin(tensor)
         if host_slot is not None:
             input_host_slots.append(host_slot)
     # Exclude bytes made resident by other calls or passes.
     resident_bytes_before = store.resident_bytes()
-    restored_weight_names = store.restore_weights_without_h2d_load(input_host_slots)
+    restored_weight_names = store.make_weights_without_h2d_load_resident(input_host_slots)
     if not restored_weight_names:
         return
     restored_bytes = store.resident_bytes() - resident_bytes_before
@@ -273,7 +273,7 @@ class WeightTransferPipeline:
         )
         if self._offload_config.graph_weight_offload:
             # The compilation interpreter runs next and must not read storage-free weights.
-            _restore_weights_without_h2d_load(example_inputs)
+            _make_weights_without_h2d_load_resident(example_inputs)
         if passes is not None:
             _allow_reorder_without_process_group()
         return passes

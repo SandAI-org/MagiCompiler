@@ -70,7 +70,7 @@ def test_first_cuda_move_neither_reads_nor_pins_the_weight():
     module.cuda()
 
     store = get_global_host_weight_store()
-    slot = store.slot_for_tensor(module.big.weight)
+    slot = store.slot_for_standin(module.big.weight)
     assert store.is_pending(slot)
     assert store.pending_source(slot).data_ptr() == cpu_original.data_ptr()
     assert module.big.weight.untyped_storage().nbytes() == 0
@@ -118,8 +118,8 @@ def test_first_compile_places_each_deferred_weight_once(max_device_weight_mib, i
         torch.testing.assert_close(module(inputs), expected)
 
     store = get_global_host_weight_store()
-    big_slot = store.slot_for_tensor(module.big.weight)
-    unread_slot = store.slot_for_tensor(module.unread.weight)
+    big_slot = store.slot_for_standin(module.big.weight)
+    unread_slot = store.slot_for_standin(module.unread.weight)
     assert not store.is_pending(big_slot) and not store.is_pending(unread_slot)
     torch.testing.assert_close(store.host_buffer(unread_slot), reference.unread.weight.cpu())
     assert store.is_device_only(big_slot) == is_big_resident
@@ -145,7 +145,7 @@ def test_each_cpu_original_is_freed_before_the_next_host_copy(monkeypatch):
     module = _install_deferring_hooks(torch.nn.Sequential(*(torch.nn.Linear(_COLS, _ROWS, bias=False) for _ in range(3))))
     module.cuda()
     store = get_global_host_weight_store()
-    original_refs = [weakref.ref(store.pending_source(store.slot_for_tensor(layer.weight))) for layer in module]
+    original_refs = [weakref.ref(store.pending_source(store.slot_for_standin(layer.weight))) for layer in module]
     alive_originals_at_each_allocation = []
     reserve_host_buffer = store.reserve_host_buffer
 

@@ -98,14 +98,14 @@ def _fill_shards_from_reference(model: nn.Module, ref: nn.Module, rank: int, wor
 def _record_weights_restored_without_h2d_load(store) -> list[str]:
     """Record weights restored during compilation because they have no H2D loads."""
     restored: list[str] = []
-    restore_weights_without_h2d_load = store.restore_weights_without_h2d_load
+    make_weights_without_h2d_load_resident = store.make_weights_without_h2d_load_resident
 
     def _restore_and_record_weight_names(slots):
-        names = restore_weights_without_h2d_load(slots)
+        names = make_weights_without_h2d_load_resident(slots)
         restored.extend(names)
         return names
 
-    store.restore_weights_without_h2d_load = _restore_and_record_weight_names
+    store.make_weights_without_h2d_load_resident = _restore_and_record_weight_names
     return restored
 
 
@@ -185,6 +185,8 @@ def main() -> None:
     peak_mib = (torch.cuda.max_memory_allocated() - allocation_baseline_bytes) / 2**20
 
     log(f"OFFLOAD_LOAD peak_mib={peak_mib:.2f} weights_mib={weights_mib:.2f}", rank)
+    # Loaded: this move hands the staged weights over.
+    model.cuda()
 
     from magi_compiler.passes.weight_offload import get_global_host_weight_store
 

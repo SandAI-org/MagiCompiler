@@ -495,23 +495,6 @@ def test_many_shards_share_one_pinned_slab():
 
 
 @requires_cuda
-def test_restore_all_puts_the_shards_back():
-    from magi_compiler.passes.weight_offload import get_global_host_weight_store
-
-    local = torch.randn(64, 8, device="cuda")
-    expected = local.clone()
-    slot = _park_weight_in_host_store(local)
-    assert local.untyped_storage().nbytes() == 0
-
-    get_global_host_weight_store().restore_all_weights()
-    torch.testing.assert_close(local, expected)
-    assert get_global_host_weight_store().is_resident(
-        slot
-    ), "restore_all_weights must mark the slot resident so source() agrees"
-    assert get_global_host_weight_store().copy_source(slot).data_ptr() == local.data_ptr()
-
-
-@requires_cuda
 def test_reserve_and_adopt_park_a_shard_that_was_never_on_the_device():
     """bind_host_buffer associates a filled host buffer with an empty CUDA stand-in.
 
@@ -528,7 +511,7 @@ def test_reserve_and_adopt_park_a_shard_that_was_never_on_the_device():
     slot = get_global_host_weight_store().bind_host_buffer(host, stand_in, parameter_name="layers.0.w")
 
     assert (
-        get_global_host_weight_store().slot_for_tensor(stand_in) == slot
+        get_global_host_weight_store().slot_for_standin(stand_in) == slot
     ), "the source looks the slot up by the device tensor's identity"
     assert get_global_host_weight_store().parameter_name(slot) == "layers.0.w"
     assert (
@@ -541,7 +524,7 @@ def test_reserve_and_adopt_park_a_shard_that_was_never_on_the_device():
 
     # And the shard can still be handed back, which is what the placement pass
     # does for a load it cannot hide.
-    get_global_host_weight_store().make_weight_resident(slot)
+    get_global_host_weight_store().make_weights_resident([slot])
     torch.testing.assert_close(stand_in, host.cuda())
 
 
@@ -572,13 +555,13 @@ def test_weights_without_h2d_load_are_restored_to_device():
     other_slot = _park_weight_in_host_store(other_model, name="other model")
     get_global_host_weight_store().mark_slot_with_h2d_load(loaded_slot)
 
-    assert get_global_host_weight_store().restore_weights_without_h2d_load([loaded_slot, orphan_slot]) == ["orphan"]
+    assert get_global_host_weight_store().make_weights_without_h2d_load_resident([loaded_slot, orphan_slot]) == ["orphan"]
     assert not get_global_host_weight_store().is_resident(loaded_slot), "a shard the graph loads must stay in host memory"
     assert get_global_host_weight_store().is_resident(orphan_slot)
     assert not get_global_host_weight_store().is_resident(other_slot), "another model's weight is not this graph's to restore"
     torch.testing.assert_close(orphan, expected)
     assert (
-        get_global_host_weight_store().restore_weights_without_h2d_load([orphan_slot]) == []
+        get_global_host_weight_store().make_weights_without_h2d_load_resident([orphan_slot]) == []
     ), "already-restored shards must not be reported twice"
 
 
@@ -605,13 +588,13 @@ def test_release_resident_many_falls_back_to_host_and_can_be_promoted_again():
     shard = torch.randn(32, 16, device="cuda")
     expected = shard.clone()
     slot = _park_weight_in_host_store(shard)
-    get_global_host_weight_store().make_weight_resident(slot)
+    get_global_host_weight_store().make_weights_resident([slot])
 
-    assert get_global_host_weight_store().release_resident_weights([slot]) == expected.numel() * expected.element_size()
+    assert get_global_host_weight_store().make_weights_offloaded([slot]) == expected.numel() * expected.element_size()
     assert shard.untyped_storage().nbytes() == 0
     assert not get_global_host_weight_store().is_resident(slot), "h2d_load would D2D-copy from freed storage"
     assert get_global_host_weight_store().copy_source(slot).device.type == "cpu"
-    assert get_global_host_weight_store().release_resident_weights([slot]) == 0
+    assert get_global_host_weight_store().make_weights_offloaded([slot]) == 0
 
     get_global_host_weight_store().make_weights_resident([slot])
     assert get_global_host_weight_store().is_resident(slot)
@@ -1270,7 +1253,7 @@ def test_promotion_switches_the_source_and_updates_the_byte_accounting():
     assert get_global_host_weight_store().resident_bytes() == 0
     assert get_global_host_weight_store().copy_source(slot).device.type == "cpu"
 
-    assert get_global_host_weight_store().make_weight_resident(slot) == get_global_host_weight_store().slot_bytes(slot)
+    assert get_global_host_weight_store().make_weights_resident([slot]) == get_global_host_weight_store().slot_bytes(slot)
     assert get_global_host_weight_store().is_resident(slot)
     assert get_global_host_weight_store().copy_source(slot).is_cuda
     torch.testing.assert_close(get_global_host_weight_store().copy_source(slot), expected)
@@ -1278,7 +1261,7 @@ def test_promotion_switches_the_source_and_updates_the_byte_accounting():
     assert get_global_host_weight_store().total_weight_bytes() == total
     assert get_global_host_weight_store().offloaded_bytes() == total - get_global_host_weight_store().slot_bytes(slot)
     assert get_global_host_weight_store().resident_bytes() == get_global_host_weight_store().slot_bytes(slot)
-    assert get_global_host_weight_store().make_weight_resident(slot) == 0, "promotion must be idempotent"
+    assert get_global_host_weight_store().make_weights_resident([slot]) == 0, "promotion must be idempotent"
 
 
 @requires_cuda
@@ -1293,7 +1276,7 @@ def test_a_promoted_load_still_returns_its_own_buffer():
     expected = [s.clone() for s in shards]
     slots = [_park_weight_in_host_store(s) for s in shards]
     for slot in slots:
-        get_global_host_weight_store().make_weight_resident(slot)
+        get_global_host_weight_store().make_weights_resident([slot])
 
     before = _c10d._get_work_registry_size()
     outs = [H2D_LOAD(shard, slot) for shard, slot in zip(shards, slots)]
@@ -1395,7 +1378,7 @@ def test_host_first_propagates_apply_probe_errors(probe_stage, error_type):
     if probe_stage == "dtype":
         module.cuda()
     weight_before = module.weight
-    slot_before = get_global_host_weight_store().slot_for_tensor(weight_before)
+    slot_before = get_global_host_weight_store().slot_for_standin(weight_before)
     parking_decided_before = get_offload_state(module).parking_decided
     probe_error = error_type("user conversion failed")
 
@@ -1414,7 +1397,7 @@ def test_host_first_propagates_apply_probe_errors(probe_stage, error_type):
         module._apply(failing_conversion)
     assert caught.value is probe_error
     assert module.weight is weight_before
-    assert get_global_host_weight_store().slot_for_tensor(module.weight) == slot_before
+    assert get_global_host_weight_store().slot_for_standin(module.weight) == slot_before
     assert get_offload_state(module).parking_decided == parking_decided_before
 
 
@@ -1426,33 +1409,29 @@ def test_host_first_installation_and_parking_decision_are_not_repeated():
     module = _install_host_first_hooks(torch.nn.Linear(4, 4, bias=False), min_shard_mib=1.0)
     _install_host_first_hooks(module, min_shard_mib=0.0)
     module.cuda()
-    assert get_global_host_weight_store().slot_for_tensor(module.weight) is None
+    assert get_global_host_weight_store().slot_for_standin(module.weight) is None
 
     module.cpu()
     module.weight = torch.nn.Parameter(torch.ones(1024, 1024))
     module.cuda()
-    assert get_global_host_weight_store().slot_for_tensor(module.weight) is None
+    assert get_global_host_weight_store().slot_for_standin(module.weight) is None
     torch.testing.assert_close(module.weight, torch.ones_like(module.weight))
 
 
 @requires_cuda
 def test_empty_handoff_completes_after_all_parked_weights_are_reclaimed():
     """An external reader may reclaim every parked weight; handoff must still finish exactly once."""
-    from magi_compiler.passes.weight_offload.weight_lifecycle import (
-        get_offload_state,
-        handoff_host_weights_if_pending,
-        is_handoff_complete,
-    )
+    from magi_compiler.passes.weight_offload.weight_lifecycle import get_offload_state, handoff_host_weights_if_pending
 
     module = _install_host_first_hooks(torch.nn.Linear(4, 4, bias=False, device="meta"))
-    assert not is_handoff_complete(module)
+    assert not get_offload_state(module).handoff_pending
     module.to_empty(device="cuda")
-    assert get_offload_state(module).handoff_status == "pending"
+    assert get_offload_state(module).handoff_pending
 
     # Bypass the instance hook, as an eager sibling does for a shared parameter.
     type(module)._apply(module, lambda tensor: torch.empty_like(tensor, device="cuda"))
     assert handoff_host_weights_if_pending(module) == 0
-    assert is_handoff_complete(module)
+    assert not get_offload_state(module).handoff_pending
     assert get_offload_state(module).host_slots == ()
     assert handoff_host_weights_if_pending(module) == 0
     assert module.weight.untyped_storage().nbytes() > 0
@@ -1548,7 +1527,7 @@ def _assert_both_names_share_one_slot(root: torch.nn.Module) -> None:
         local = _registered_parameter(getattr(root.inner, name))._local_tensor
         assert local.device.type == "cuda", f"{name} must be lowered against a CUDA parameter"
         assert local.untyped_storage().nbytes() == 0, f"{name} must carry no device bytes"
-        slot = get_global_host_weight_store().slot_for_tensor(local)
+        slot = get_global_host_weight_store().slot_for_standin(local)
         assert slot is not None, f"{name} must resolve to a slot, or its reader gathers the empty stand-in"
         slots.add(slot)
     assert len(slots) == 1, "one shard means one slot, whichever name the graph arrives by"
@@ -1619,12 +1598,12 @@ def test_a_host_built_module_parks_on_its_first_move_and_moves_the_rest_with_tor
     with torch.inference_mode():
         module.to("cuda")
     _materialize_deferred_weights(module)
-    slot = get_global_host_weight_store().slot_for_tensor(module.big.weight)
+    slot = get_global_host_weight_store().slot_for_standin(module.big.weight)
     assert slot is not None and module.big.weight.untyped_storage().nbytes() == 0
     torch.testing.assert_close(get_global_host_weight_store().host_buffer(slot), expected)
     assert module.small.weight.device.type == "cuda" and module.scale.device.type == "cuda"
 
-    get_global_host_weight_store().make_weight_resident(slot)
+    get_global_host_weight_store().make_weights_resident([slot])
     module.to("cpu")
     assert not get_global_host_weight_store().is_resident(slot) and module.big.weight.device.type == "cuda"
     assert module.small.weight.device.type == "cpu" and module.scale.device.type == "cpu"
@@ -1651,10 +1630,10 @@ def test_checkpoint_load_after_handoff_is_rejected_before_any_write(assign, load
     root.compiled.cuda()
     store = get_global_host_weight_store()
     standin = root.compiled.big.weight
-    slot = store.slot_for_tensor(standin)
+    slot = store.slot_for_standin(standin)
     expected_host_weight = store.host_buffer(slot).clone()
     if resident:
-        store.make_weight_resident(slot)
+        store.make_weights_resident([slot])
     parameters_before = dict(root.compiled.named_parameters())
     expected_small_weight = root.compiled.small.weight.detach().clone()
     target, rejected_key = {
@@ -1668,7 +1647,7 @@ def test_checkpoint_load_after_handoff_is_rejected_before_any_write(assign, load
         target.load_state_dict(checkpoint, assign=assign)
 
     assert all(parameter is parameters_before[name] for name, parameter in root.compiled.named_parameters())
-    assert store.slot_for_tensor(root.compiled.big.weight) == slot
+    assert store.slot_for_standin(root.compiled.big.weight) == slot
     assert store.is_resident(slot) == resident
     torch.testing.assert_close(store.host_buffer(slot), expected_host_weight)
     torch.testing.assert_close(root.compiled.small.weight, expected_small_weight)
@@ -1721,8 +1700,7 @@ def test_checkpoint_load_before_handoff_reaches_compiled_execution(initial_devic
     if initial_device == "meta":
         module.to_empty(device="cuda")
     module.load_state_dict(checkpoint, assign=assign)
-    if initial_device == "cpu":
-        module.cuda()
+    module.cuda()
     inputs = torch.randn(8, 64, device="cuda")
     reference.cuda()
     with torch.no_grad():
@@ -1730,9 +1708,32 @@ def test_checkpoint_load_before_handoff_reaches_compiled_execution(initial_devic
         torch.testing.assert_close(module(inputs), expected)
         torch.testing.assert_close(module(inputs), expected)
     store = get_global_host_weight_store()
-    slot = store.slot_for_tensor(module.big.weight)
+    slot = store.slot_for_standin(module.big.weight)
     assert slot is not None and module.big.weight.untyped_storage().nbytes() == 0
     torch.testing.assert_close(store.host_buffer(slot), checkpoint["big.weight"])
+
+
+@requires_cuda
+@pytest.mark.usefixtures("no_process_group")
+def test_a_meta_built_module_called_before_its_handoff_is_rejected():
+    """Its weights are still in the loader's pageable staging until a device move hands them over."""
+    from magi_compiler import magi_compile
+    from magi_compiler.config import CompileMode, CudaGraphMode
+
+    def patch(cfg):
+        cfg.compile_mode = CompileMode.MAGI_COMPILE
+        cfg.cudagraph_mode = CudaGraphMode.NONE
+        cfg.disable_graph_split = True
+        cfg.offload_config.graph_weight_offload = True
+        cfg.offload_config.offload_min_shard_mib = 0
+        return cfg
+
+    with torch.device("meta"):
+        module = _CompiledWeightModule(rows=256, cols=64).eval()
+    module = magi_compile(module, config_patch=patch, dynamic_arg_dims={"x": 0})
+    module.to_empty(device="cuda")
+    with pytest.raises(RuntimeError, match="still in the pageable staging"):
+        module(torch.randn(8, 64, device="cuda"))
 
 
 def test_graph_weight_offload_refuses_aot_before_parking_anything():
@@ -1866,14 +1867,14 @@ def test_a_dtype_cast_after_handoff_is_refused_before_it_reads_a_stand_in(cast):
     expected = module.big.weight.detach().clone()
     module.cuda()
     _materialize_deferred_weights(module)
-    slot = get_global_host_weight_store().slot_for_tensor(module.big.weight)
+    slot = get_global_host_weight_store().slot_for_standin(module.big.weight)
     assert slot is not None
 
     with pytest.raises(RuntimeError, match="already handed to host memory"):
         cast(module)
 
     assert module.big.weight.dtype is torch.float32 and module.small.weight.dtype is torch.float32
-    assert get_global_host_weight_store().slot_for_tensor(module.big.weight) == slot
+    assert get_global_host_weight_store().slot_for_standin(module.big.weight) == slot
     torch.testing.assert_close(get_global_host_weight_store().host_buffer(slot), expected)
     module.float()  # a cast that changes no stand-in's dtype stays allowed
 
@@ -1896,7 +1897,7 @@ def test_device_moves_free_and_repromote_only_this_instances_promoted_shards():
 
     model_a, model_b = build(), build()
     resident_slot_a, offloaded_slot_a, resident_slot_b = (
-        get_global_host_weight_store().slot_for_tensor(w)
+        get_global_host_weight_store().slot_for_standin(w)
         for w in (model_a.big.weight, model_a.small.weight, model_b.big.weight)
     )
     expected = get_global_host_weight_store().host_buffer(resident_slot_a).clone()
@@ -1946,7 +1947,7 @@ def test_host_first_materializes_hands_off_and_binds_the_compiled_subtree(dist_1
     assert local.untyped_storage().nbytes() == 0, "no device bytes until the graph loads them"
     assert local.shape == expected.shape and local.dtype == expected.dtype
 
-    slot = get_global_host_weight_store().slot_for_tensor(local)
+    slot = get_global_host_weight_store().slot_for_standin(local)
     assert slot is not None, "the source finds a pre-parked shard by its device tensor's identity"
     assert get_global_host_weight_store().is_pending(slot), "handoff defers the staging to the first compile"
     _materialize_deferred_weights(root.inner)
@@ -1961,7 +1962,7 @@ def test_host_first_materializes_hands_off_and_binds_the_compiled_subtree(dist_1
     (load,) = _find_nodes_by_target(gm, H2D_LOAD)
     assert load.args[1] == slot
 
-    get_global_host_weight_store().make_weight_resident(slot)
+    get_global_host_weight_store().make_weights_resident([slot])
     torch.testing.assert_close(local.cpu(), expected)
 
 
@@ -2026,7 +2027,7 @@ def test_handoff_preserves_a_weight_shared_with_the_eager_subtree(dist_1rank, ea
     shared = _registered_parameter(root.eager)._local_tensor
     assert shared.untyped_storage().nbytes() > 0, "the handoff must not empty a weight it does not own"
     assert (
-        get_global_host_weight_store().slot_for_tensor(shared) is None
+        get_global_host_weight_store().slot_for_standin(shared) is None
     ), "a weight the compiled graph does not own must never be adopted"
 
 
@@ -2365,7 +2366,7 @@ def test_plain_host_first_materializes_hands_off_and_binds_the_compiled_subtree(
     assert weight.device.type == "cuda", "the graph is lowered against the parameter's device"
     assert weight.untyped_storage().nbytes() == 0, "no device bytes until the graph loads them"
     assert weight.shape == expected.shape and weight.dtype == expected.dtype
-    slot = get_global_host_weight_store().slot_for_tensor(weight)
+    slot = get_global_host_weight_store().slot_for_standin(weight)
     assert slot is not None, "PlainParamSource finds the pre-parked Parameter by identity"
     assert get_global_host_weight_store().is_pending(slot), "handoff defers the staging to the first compile"
     _materialize_deferred_weights(root.inner)
@@ -2380,5 +2381,5 @@ def test_plain_host_first_materializes_hands_off_and_binds_the_compiled_subtree(
     (load,) = _find_nodes_by_target(gm, H2D_LOAD)
     assert load.args[1] == slot
 
-    get_global_host_weight_store().make_weight_resident(slot)
+    get_global_host_weight_store().make_weights_resident([slot])
     torch.testing.assert_close(weight.cpu(), expected)

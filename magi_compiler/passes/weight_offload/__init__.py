@@ -38,7 +38,7 @@ from .node_meta import is_host_offloaded
 from .runtime.host_weights import get_global_host_weight_store
 from .schedule.collective_routing import RouteCollectivesToLinkStream
 from .schedule.h2d_reorder import H2dLoadReorder
-from .weight_lifecycle import handoff_host_weights_if_pending, install_host_first_hooks
+from .weight_lifecycle import install_host_first_hooks, reject_pending_handoff
 
 __all__ = [
     "bind_host_slots_to_graph",
@@ -49,8 +49,8 @@ __all__ = [
     "FsdpShardSource",
     "PlainParamSource",
     "get_global_host_weight_store",
-    "handoff_host_weights_if_pending",
     "install_host_first_hooks",
     "is_host_offloaded",
     "materialize_deferred_host_weights",
+    "reject_pending_handoff",
 ]
