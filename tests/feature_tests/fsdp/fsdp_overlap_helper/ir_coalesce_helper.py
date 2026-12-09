@@ -223,7 +223,7 @@ def main() -> None:
         cfg.compile_mode = CompileMode.MAGI_COMPILE
         cfg.cudagraph_mode = CudaGraphMode.NONE
         cfg.disable_graph_split = True
-        cfg.fsdp_config.enable_fsdp = True
+        cfg.fsdp_config.enable_overlap = True
         cfg.fsdp_config.bucket_mode = "none" if args.pair > 0 else "auto"
         cfg.fsdp_config.bucket_size_mib = args.bucket_size_mib
         cfg.fsdp_config.cost_mode = args.cost_mode

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import torch
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .utils import compute_hash
@@ -294,14 +294,14 @@ class FSDPConfig(BaseModel):
     compiled with ``disable_graph_split=True``).
     """
 
-    enable_fsdp: bool = Field(
+    enable_overlap: bool = Field(
         False,
         description=(
-            "Lower SimpleFSDP weight prim_redistribute to explicit collectives, bucket them during scheduling "
-            "(bucket_mode), "
-            "and install the latest-safe-launch reorder pass that hoists each all-gather launch just far "
-            "enough upstream for compute to hide it. Requires cudagraph_mode=NONE. Applies only to graphs compiled "
-            "with disable_graph_split=True; split-graph compiles that share this flag (e.g. a VAE) skip it."
+            "Bucket SimpleFSDP weight all-gathers during scheduling (bucket_mode) and install the "
+            "latest-safe-launch reorder pass that hoists each all-gather launch just far enough upstream for "
+            "compute to hide it. Requires cudagraph_mode=NONE. Applies only to graphs compiled with "
+            "disable_graph_split=True, which always lower the gathers to explicit collectives; split-graph "
+            "compiles that share this flag (e.g. a VAE) skip it."
         ),
     )
     bucket_mode: Literal["none", "auto"] = Field(
@@ -365,6 +365,13 @@ class FSDPConfig(BaseModel):
             "Minimum local-shard MiB to bind for copy_engine. Smaller shards stay on NCCL. " "0 = bind every eligible weight."
         ),
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_renamed_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "enable_fsdp" in data:
+            raise ValueError("fsdp_config.enable_fsdp was renamed enable_overlap (MAGI_COMPILE_FSDP_CONFIG__ENABLE_OVERLAP)")
+        return data
 
 
 def _find_cutlass_root() -> str:
@@ -467,7 +474,7 @@ class CompileConfig(BaseSettings):
     fsdp_config: FSDPConfig = Field(
         FSDPConfig(),
         description=(
-            "Whole-graph FSDP weight all-gather / compute overlap (lowering + bucketing + reorder + cost "
+            "Whole-graph FSDP weight all-gather / compute overlap (bucketing + reorder + cost "
             "model). Fields reachable via MAGI_COMPILE_FSDP_CONFIG__<FIELD> env vars."
         ),
     )

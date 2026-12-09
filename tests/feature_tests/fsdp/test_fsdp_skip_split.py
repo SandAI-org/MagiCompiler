@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""enable_fsdp is process-wide; split-graph models (VAE) must not enter fullgraph overlap."""
+"""enable_overlap is process-wide; split-graph models (VAE) must not enter fullgraph overlap."""
 
 from __future__ import annotations
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -43,7 +44,7 @@ def _apply_weight_transfer_pipeline(cfg: CompileConfig, monkeypatch) -> tuple[li
 
 
 def test_split_graph_skips_fsdp_overlap_when_graph_split_enabled(monkeypatch) -> None:
-    cfg = CompileConfig(fsdp_config=FSDPConfig(enable_fsdp=True))
+    cfg = CompileConfig(fsdp_config=FSDPConfig(enable_overlap=True))
     assert cfg.disable_graph_split is False
 
     lowered, inductor_config = _apply_weight_transfer_pipeline(cfg, monkeypatch)
@@ -53,9 +54,24 @@ def test_split_graph_skips_fsdp_overlap_when_graph_split_enabled(monkeypatch) ->
 
 
 def test_fullgraph_still_applies_fsdp_overlap(monkeypatch) -> None:
-    cfg = CompileConfig(disable_graph_split=True, fsdp_config=FSDPConfig(enable_fsdp=True))
+    cfg = CompileConfig(disable_graph_split=True, fsdp_config=FSDPConfig(enable_overlap=True))
 
     lowered, inductor_config = _apply_weight_transfer_pipeline(cfg, monkeypatch)
 
     assert len(lowered) == 1
     assert any(isinstance(p, FsdpOverlapReorder) for p in inductor_config[_PASSES_KEY])
+
+
+def test_fullgraph_lowers_gathers_without_overlap(monkeypatch) -> None:
+    lowered, inductor_config = _apply_weight_transfer_pipeline(CompileConfig(disable_graph_split=True), monkeypatch)
+
+    assert len(lowered) == 1
+    assert not any(isinstance(p, FsdpOverlapReorder) for p in inductor_config.get(_PASSES_KEY) or ())
+
+
+def test_renamed_enable_fsdp_raises(monkeypatch) -> None:
+    with pytest.raises(ValueError, match="renamed enable_overlap"):
+        FSDPConfig(enable_fsdp=True)
+    monkeypatch.setenv("MAGI_COMPILE_FSDP_CONFIG__ENABLE_FSDP", "1")
+    with pytest.raises(ValueError, match="renamed enable_overlap"):
+        CompileConfig()

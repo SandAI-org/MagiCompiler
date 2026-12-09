@@ -32,7 +32,7 @@ Multi-rank contract
 Every rendezvous a weight-transfer compile (FSDP gathers, graph weight offload)
 can enter with an initialized multi-rank WORLD.  "Compiling ranks" are the ranks
 whose Dynamo backend sees the graph; Inductor runs only on the ones that miss
-the compile cache.  ``enable_fsdp`` is the graph's effective value: split-graph
+the compile cache.  ``enable_overlap`` is the graph's effective value: split-graph
 compiles turn it off.
 
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
@@ -43,7 +43,7 @@ compiles turn it off.
 |               | (rank_shared_host_region)             |            |                                | offers           |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
 | backend (FX)  | ``_any_rank_inserted_loads``          | WORLD      | graph_weight_offload and not   | compiling ranks  |
-|               | (weight_transfer_pipeline)            |            | enable_fsdp, any cost_mode     |                  |
+|               | (weight_transfer_pipeline)            |            | enable_overlap, any cost_mode  |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
 | backend (FX)  | offload candidate intersection        | shard mesh | graph_weight_offload with      | compiling ranks  |
 |               | (weight_offload.graph.bind)           |            | DTensor weights                | of that mesh     |
@@ -51,11 +51,11 @@ compiles turn it off.
 | cache verdict | ``OffloadCache.prepare_graph_replay`` | WORLD      | graph_weight_offload and       | compiling ranks  |
 |               | miss OR                               |            | ``_compiles_in_rank_lockstep`` |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
-| Inductor      | ``SnodeCostProfile`` and              | WORLD      | enable_fsdp or                 | cache-miss ranks |
+| Inductor      | ``SnodeCostProfile`` and              | WORLD      | enable_overlap or              | cache-miss ranks |
 |               | ``ProfilingRuntimeEstimator.          |            | graph_weight_offload, with     |                  |
 |               | warm_and_sync``                       |            | cost_mode='profile_sync'       |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
-| Inductor      | FSDP reorder and auto-bucket          | WORLD      | enable_fsdp, any cost_mode     | cache-miss ranks |
+| Inductor      | FSDP reorder and auto-bucket          | WORLD      | enable_overlap, any cost_mode  | cache-miss ranks |
 |               | (negotiate / align / agree)           |            |                                |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
 | Inductor      | H2D load placement                    | none       | --                             | rank-local       |
@@ -66,7 +66,7 @@ What follows from it:
 * Host sharing requires the same first-CUDA-move order on every rank, including
   empty offers. Every group's chunk k parks in round k; ranks without one join
   with an empty chunk. ``to_empty`` is local.
-* Once graph_weight_offload or enable_fsdp is on, every rank compiles the same
+* Once graph_weight_offload or enable_overlap is on, every rank compiles the same
   graphs in the same order, including ranks that offload or gather nothing.
 * Inductor rows reach only cache-miss ranks, so ranks must agree on the cache
   verdict whenever one of them can fire.  ``_compiles_in_rank_lockstep`` in
