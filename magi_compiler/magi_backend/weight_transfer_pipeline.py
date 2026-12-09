@@ -242,7 +242,7 @@ class WeightTransferPipeline:
         disable_graph_split: bool,
     ) -> None:
         if fsdp_config.enable_fsdp and not disable_graph_split:
-            # enable_fsdp is process-wide: split-graph models (e.g. a VAE beside an FSDP DiT)
+            # enable_fsdp is process-wide: split-graph models compiled beside a whole-graph FSDP one
             # share it, but whole-graph FSDP overlap only applies to fullgraph compiles.
             fsdp_config = fsdp_config.model_copy(update={"enable_fsdp": False})
         _validate_weight_transfer_config(fsdp_config=fsdp_config, offload_config=offload_config, cudagraph_mode=cudagraph_mode)

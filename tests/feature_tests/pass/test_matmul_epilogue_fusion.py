@@ -103,7 +103,7 @@ def _fixed_rng_seed():
         torch.cuda.set_rng_state_all(cuda_states)
 
 
-# ── Activations from athena/performer_v16/activation.py (verbatim) ────────────
+# ── Activations fused into the matmul epilogue ────────────────────────────────
 
 
 def high_precision_silu(x, out_dtype: Optional[torch.dtype] = None):

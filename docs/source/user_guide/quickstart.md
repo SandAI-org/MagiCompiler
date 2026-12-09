@@ -45,7 +45,7 @@ graph partitioning and recomputation.
 from magi_compiler import magi_register_custom_op
 
 @magi_register_custom_op(
-    name="athena::flash_attn",
+    name="mylib::flash_attn",
     infer_output_meta_fn=["q"],       # Output shape matches parameter 'q'
     is_subgraph_boundary=True,        # Split graph here for subgraph compilation
     is_compute_sensitive=True,        # Retain this output during recomputation
