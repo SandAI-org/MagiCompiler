@@ -14,16 +14,42 @@
 
 """Verify FX-order H2D load placement for the eager backend on synthetic layer chains."""
 
+import pytest
 import torch
 import torch.fx as fx
 
 from magi_compiler.passes.weight_offload import hoist_h2d_loads_in_fx
+from magi_compiler.passes.weight_offload.schedule import fx_hoist
 from magi_compiler.passes.weight_offload.runtime.h2d_op import H2D_LOAD
 
 _WAIT = torch.ops._c10d_functional.wait_tensor.default
 _MM = torch.ops.aten.mm.default
 _T = torch.ops.aten.t.default
 _WEIGHT_BYTES = 4 * 4 * 4
+
+
+class _FakeHostWeightStore:
+    """Every slot has a rank-private host copy; records the slots made resident."""
+
+    def __init__(self) -> None:
+        self.resident_slots: list[int] = []
+
+    def is_device_only(self, slot: int) -> bool:
+        return False
+
+    def host_sharing_group_size(self, slot: int) -> int:
+        return 1
+
+    def make_weights_resident(self, slots) -> int:
+        self.resident_slots.extend(slots)
+        return len(slots) * _WEIGHT_BYTES
+
+
+@pytest.fixture(autouse=True)
+def store(monkeypatch) -> _FakeHostWeightStore:
+    fake_store = _FakeHostWeightStore()
+    monkeypatch.setattr(fx_hoist, "get_global_host_weight_store", lambda: fake_store)
+    return fake_store
 
 
 def _meta():
@@ -65,10 +91,20 @@ def _op_order(graph_module: fx.GraphModule) -> list[str]:
     return [label(node) for node in graph_module.graph.nodes if node.op == "call_function"]
 
 
-def test_loads_launch_at_the_top_in_fifo_order_and_waits_stay_put():
+def test_a_budget_for_every_weight_makes_them_all_resident_in_place(store):
     graph_module = _layer_chain(3)
+    expected_order = _op_order(graph_module)
     hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=2**20)
-    assert _op_order(graph_module) == ["load0", "load1", "load2", "wait0", "mm", "wait1", "mm", "wait2", "mm"]
+    assert store.resident_slots == [0, 1, 2]
+    assert _op_order(graph_module) == expected_order
+
+
+def test_residency_takes_the_front_weight_and_the_rest_hoist_above_it(store):
+    graph_module = _layer_chain(3)
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=3 * _WEIGHT_BYTES)
+    # Two loads' worth of in-flight room; the third goes where bus bytes pile up soonest, the first deadline.
+    assert store.resident_slots == [0]
+    assert _op_order(graph_module) == ["load1", "load2", "load0", "wait0", "mm", "wait1", "mm", "wait2", "mm"]
 
 
 def test_default_budget_keeps_one_load_ahead():
