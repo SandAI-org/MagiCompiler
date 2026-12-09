@@ -122,8 +122,10 @@ class MagiCompileState:
         """
         if self.compiled_entry is not None:
             return
+        # A copy, which the backend fills in (overlap passes among them): the backend of an AOT retrace after a
+        # TensorifyScalarRestartAnalysis keys its cache like the first one, as the AOT load's rebuilt backend does.
         backend = init_backend(
-            self.compile_config, self.model_tag, self.traced_files, self.inductor_compile_config, compile_obj=self.obj
+            self.compile_config, self.model_tag, self.traced_files, dict(self.inductor_compile_config), compile_obj=self.obj
         )
         options = None
         if isinstance(backend, str) and backend == "inductor":

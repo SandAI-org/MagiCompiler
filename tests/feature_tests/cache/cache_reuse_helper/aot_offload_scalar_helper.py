@@ -63,11 +63,14 @@ def main() -> None:
     MagiCompileState.load_aot_compile_artifacts = recording_load
 
     torch.manual_seed(0)
-    model = FloatAttributeModule().cuda()
+    model = FloatAttributeModule()
+    # Copied before the move: with graph weight offload, the moved weight is a stand-in for its host copy.
+    weight = model.weight.detach().cuda()
+    model = model.cuda()
     x = torch.randn(4, 8, device="cuda")
     with torch.no_grad():
         out = model(x)
-    events["correct"] = torch.allclose(out, x * model.weight.detach().cuda() + 0.25)
+    events["correct"] = torch.allclose(out, x * weight + 0.25)
     args.output.write_text(json.dumps(events))
 
 

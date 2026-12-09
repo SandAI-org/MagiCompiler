@@ -424,25 +424,50 @@ def test_bind_miss_raises_when_assert_cache_hit(tmp_path: Path, baked_index: boo
         compiler_manager.bind_offload_cache(_make_slot_tagged_graph(slot), sync_across_ranks=False)
 
 
-@requires_cuda
-def test_aot_replay_offloads_like_its_compile(tmp_path: Path):
-    """An AOT replay skips Dynamo, yet finds each weight's host slot from the live weights as its compile did."""
-    helper_path = Path(__file__).parent / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
-    env = {**os.environ, "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache")}
+def _compile_then_replay(tmp_path: Path, helper: str, *args: str, **env: str) -> list[dict]:
+    """Run ``helper`` twice on one cache, in fresh processes: the first compiles, the second replays."""
+    helper_path = Path(__file__).parent / "cache_reuse_helper" / helper
+    env = {**os.environ, "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache"), **env}
     reports = []
     for name in ("compile", "replay"):
         report_path = tmp_path / f"{name}.json"
         result = subprocess.run(
-            [sys.executable, str(helper_path), "--aot", "--output", str(report_path)], env=env, capture_output=True, text=True
+            [sys.executable, str(helper_path), *args, "--output", str(report_path)], env=env, capture_output=True, text=True
         )
         assert result.returncode == 0, f"{name} failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         reports.append(json.loads(report_path.read_text()))
+    return reports
 
-    compiled, replayed = reports
+
+@requires_cuda
+def test_aot_replay_offloads_like_its_compile(tmp_path: Path):
+    """An AOT replay skips Dynamo, yet finds each weight's host slot from the live weights as its compile did,
+    and loads the graph its compile cached instead of compiling one for the call's concrete sizes."""
+    compiled, replayed = _compile_then_replay(tmp_path, "offload_cache_reuse_helper.py", "--aot")
     assert not compiled["aot_loaded"] and replayed["aot_loaded"]
     assert compiled["resident_bytes"] > 0
+    assert replayed["inductor_compiles"] == 0
     for key in ("sum", "weight_count", "resident_bytes"):
         assert replayed[key] == compiled[key], key
+
+
+@requires_cuda
+def test_aot_retrace_caches_where_its_replay_looks(tmp_path: Path):
+    """A Python float makes the AOT compile retrace after TensorifyScalarRestartAnalysis. The retrace keys its cache
+    like the first trace, as the replay does: otherwise the replay misses the offload sidecar, compiles for the call's
+    concrete sizes, and raises the restart again with no Dynamo to catch it."""
+    reports = _compile_then_replay(
+        tmp_path,
+        "aot_offload_scalar_helper.py",
+        MAGI_COMPILE_DISABLE_GRAPH_SPLIT="true",
+        MAGI_COMPILE_OFFLOAD_CONFIG__GRAPH_WEIGHT_OFFLOAD="true",
+        MAGI_COMPILE_OFFLOAD_CONFIG__OFFLOAD_MIN_SHARD_MIB="0",
+        MAGI_COMPILE_OFFLOAD_CONFIG__OFFLOAD_MAX_DEVICE_WEIGHT_MIB="0",
+    )
+
+    assert [report["aot_loaded"] for report in reports] == [False, True]
+    assert all(report["correct"] for report in reports)
+    assert len(list((tmp_path / "cache" / "magi_cache").glob("*/*/"))) == 1
 
 
 @requires_cuda
