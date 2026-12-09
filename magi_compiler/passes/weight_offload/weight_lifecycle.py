@@ -17,10 +17,9 @@
 Hand eligible weights over on the first CPU-to-CUDA move of a host-built model,
 or at the handoff of a meta-built one, whose to_empty stages them in pageable memory for its loader.
 Weights a group of ranks holds identically are parked once per NUMA node or per host
-in a rank-shared region (``runtime/rank_shared_host_region.py``). A host-built model defers
-the rank's own weights, whose CPU originals cost what their host copies would;
+in a rank-shared region (``runtime/rank_shared_host_region.py``). The rank's own weights are
+deferred, their CPU originals (a meta-built model's staging) costing what their host copies would;
 ``deferred_materialization.py`` copies them once the first compile has chosen which stay resident.
-A meta-built model parks them in pinned memory at handoff.
 
 After initialization, handoff installs storage-free CUDA stand-ins before tracing;
 it temporarily allocates one local shard. Tied registrations share a reservation
@@ -415,18 +414,6 @@ def _park_shared_parameters(
     return slots_by_name, shared_bytes
 
 
-def _park_parameters(
-    cpu_parameters: list[tuple[list[str], nn.Parameter]], parking_plan: SharedHostParkingPlan | None
-) -> tuple[list[int], int]:
-    """Returns the slots and the bytes parked in rank-shared regions.
-    Private weights park after the last round: no collective follows, so a local failure cannot strand peers."""
-    slots_by_name, shared_bytes = _park_shared_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
-    for names, param in cpu_parameters:
-        if names[0] not in slots_by_name:
-            slots_by_name[names[0]] = _park_in_private_host_buffer(names=names, param=param)
-    return [slots_by_name[names[0]] for names, _ in cpu_parameters], shared_bytes
-
-
 def _plan_shared_parking(
     module: nn.Module, *, cpu_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
 ) -> SharedHostParkingPlan | None:
@@ -440,26 +427,17 @@ def _plan_shared_parking(
     )
 
 
-def _plan_and_park_parameters(
-    module: nn.Module, *, cpu_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
-) -> tuple[list[int], int]:
-    """Park each weight, in a rank-shared region where peers hold the same bytes; returns the slots and shared bytes.
-    Collective unless sharing is off."""
-    parking_plan = _plan_shared_parking(module=module, cpu_parameters=cpu_parameters, host_weight_sharing=host_weight_sharing)
-    return _park_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
-
-
 def _defer_private_parameters(private_parameters: list[tuple[list[str], nn.Parameter]]) -> list[int]:
     """Hand each weight over without reading or pinning its bytes: its slot reads a zero placeholder and keeps
     the CPU original until ``materialize_deferred_host_weights`` copies it. Returns the slots."""
     if not private_parameters:
         return []
     store = get_global_host_weight_store()
-    placeholders = zero_placeholder_host_buffers([(param.shape, param.dtype) for _, param in private_parameters])
+    # Taken before the swaps, so they keep the CPU originals' storage.
+    cpu_originals = [_local_weight_tensor(param).detach() for _, param in private_parameters]
+    placeholders = zero_placeholder_host_buffers([(original.shape, original.dtype) for original in cpu_originals])
     deferred_slots = []
-    for (names, param), placeholder in zip(private_parameters, placeholders):
-        # Taken before the swap, so it keeps the CPU original's storage.
-        cpu_original = param.detach()
+    for (names, param), cpu_original, placeholder in zip(private_parameters, cpu_originals, placeholders):
         device_standin = _swap_in_storage_free_standin(param=param, like=cpu_original)
         deferred_slots.append(
             store.bind_deferred_weight(
@@ -475,9 +453,9 @@ def _defer_private_parameters(private_parameters: list[tuple[list[str], nn.Param
 @torch.inference_mode(False)
 def _park_shared_and_defer_private(
     module: nn.Module, *, cpu_parameters: list[tuple[list[str], nn.Parameter]], host_weight_sharing: HostWeightSharing
-) -> int:
+) -> list[int]:
     """Park the weights peers hold identically in rank-shared regions, as their originals may be one copy per rank,
-    and defer the others. Returns the number of weights handed over. Collective unless sharing is off."""
+    and defer the others. Returns the slots handed over. Collective unless sharing is off."""
     parking_plan = _plan_shared_parking(module=module, cpu_parameters=cpu_parameters, host_weight_sharing=host_weight_sharing)
     parked_slots_by_name, shared_bytes = _park_shared_parameters(cpu_parameters=cpu_parameters, parking_plan=parking_plan)
     deferred_slots = _defer_private_parameters(
@@ -485,19 +463,18 @@ def _park_shared_and_defer_private(
     )
     host_slots = [*parked_slots_by_name.values(), *deferred_slots]
     if not host_slots:
-        return 0
-    record_handoff_slots(module=module, slots=host_slots)
+        return []
     _guard_checkpoint_loads(module=module, host_slots=host_slots)
     store = get_global_host_weight_store()
     magi_logger.info(
-        "host offload: %s parked %.1f MiB in a rank-shared region and deferred %d CPU weight(s), %.1f MiB, "
-        "on first CUDA move; those are copied once its first compile has chosen the resident ones",
+        "host offload: %s parked %.1f MiB in a rank-shared region and deferred %d CPU weight(s), %.1f MiB; "
+        "those are copied once its first compile has chosen the resident ones",
         type(module).__name__,
         shared_bytes / 2**20,
         len(deferred_slots),
         sum(store.slot_bytes(slot) for slot in deferred_slots) / 2**20,
     )
-    return len(host_slots)
+    return host_slots
 
 
 def _call_class_apply(module: nn.Module, fn, recurse: bool):
@@ -519,7 +496,7 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
     # the host, or built on CUDA and moved to the host first. Weights already on CUDA never are.
     if target is not None and target.type == "cuda" and not state.parking_decided:
         state.parking_decided = True
-        _park_shared_and_defer_private(
+        host_slots = _park_shared_and_defer_private(
             module=self,
             cpu_parameters=(
                 _collect_cpu_parameters_to_park(module=self, min_weight_bytes=state.min_weight_bytes)
@@ -528,6 +505,9 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
             ),
             host_weight_sharing=state.host_weight_sharing,
         )
+        # Nothing handed over, e.g. only weights below the size threshold: stay an ordinary module, as before this move.
+        if host_slots:
+            record_handoff_slots(module=self, slots=host_slots)
     if target is None:
         _reject_cast_after_handoff(module=self, fn=fn)
     if target is None or state.handoff_status == "not_started":
@@ -602,7 +582,7 @@ def _allocate_parameter_storage(
         return materialize_tensor(tensor)
     host_buffer = host_buffers_by_param_id.get(id(tensor))
     if host_buffer is None:
-        # Pageable: the pool never frees a pinned view, and handoff parks these bytes and drops the staging.
+        # Pageable: the pool never frees a pinned view, and the staging is freed once its weight has a final place.
         local_weight = _local_weight_tensor(tensor)
         host_buffer = torch.empty(local_weight.shape, dtype=local_weight.dtype, device="cpu")
         host_buffers_by_param_id[id(tensor)] = host_buffer
@@ -633,7 +613,7 @@ def _materialize_host_weights(module: nn.Module, fn, recurse: bool, *, min_weigh
     state.parked_parameter_names = tuple(selected_names_by_param_id.values())
     parked_bytes = sum(buffer.numel() * buffer.element_size() for buffer in host_buffers_by_param_id.values())
     magi_logger.info(
-        "host offload: %s materialized %d weight(s), %.1f MiB, for %s, in pageable staging the handoff will park",
+        "host offload: %s materialized %d weight(s), %.1f MiB, for %s, in pageable staging the handoff will hand over",
         type(module).__name__,
         len(host_buffers_by_param_id),
         parked_bytes / 2**20,
@@ -709,32 +689,20 @@ def handoff_host_weights_if_pending(instance: object) -> int:
     return handoff_host_weights(instance)
 
 
-@torch.inference_mode(False)
 def handoff_host_weights(module: nn.Module) -> int:
-    """Park the loaded staging buffers, install storage-free CUDA stand-ins, and return the number of weights handed off.
+    """Hand the loaded staging buffers over as a host-built model's first CUDA move does its CPU weights, install
+    storage-free CUDA stand-ins, and return the number of weights handed off.
 
-    Run after checkpoint loading and weight post-processing, but before Dynamo traces devices.
-    Each staging buffer is freed as soon as its weight is parked, so parking adds little on top of the staging."""
+    Run after checkpoint loading and weight post-processing, but before Dynamo traces devices."""
     state = get_or_create_offload_state(module)
     parked_parameters = _collect_parked_parameters(module)
     expected_names = state.parked_parameter_names
     # Consume the record once; a repeated handoff would otherwise report every name missing.
     state.parked_parameter_names = ()
     _warn_missing_parked_weights(module=module, parked_parameters=parked_parameters, expected_names=expected_names)
-    host_slots, shared_bytes = _plan_and_park_parameters(
+    host_slots = _park_shared_and_defer_private(
         module=module, cpu_parameters=parked_parameters, host_weight_sharing=state.host_weight_sharing
     )
+    # Complete even with no slots: a pending handoff reruns on every move and compile, and its planning is collective.
     record_handoff_slots(module=module, slots=host_slots)
-    if not host_slots:
-        return 0
-    _guard_checkpoint_loads(module=module, host_slots=host_slots)
-    store = get_global_host_weight_store()
-    magi_logger.info(
-        "host offload: %s parked %d weight(s), %.1f MiB, at handoff; %.1f MiB in a rank-shared region; "
-        "their CUDA stand-ins have no storage",
-        type(module).__name__,
-        len(host_slots),
-        sum(store.slot_bytes(slot) for slot in host_slots) / 2**20,
-        shared_bytes / 2**20,
-    )
     return len(host_slots)

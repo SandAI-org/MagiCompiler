@@ -1948,8 +1948,10 @@ def test_host_first_materializes_hands_off_and_binds_the_compiled_subtree(dist_1
 
     slot = get_global_host_weight_store().slot_for_tensor(local)
     assert slot is not None, "the source finds a pre-parked shard by its device tensor's identity"
+    assert get_global_host_weight_store().is_pending(slot), "handoff defers the staging to the first compile"
+    _materialize_deferred_weights(root.inner)
     torch.testing.assert_close(get_global_host_weight_store().host_buffer(slot), expected)
-    assert get_global_host_weight_store().host_buffer(slot).is_pinned(), "handoff parks the staging in pinned memory"
+    assert get_global_host_weight_store().host_buffer(slot).is_pinned(), "the first compile pins what stays offloaded"
     # Bind while still offloaded, before the restoration check changes the source.
     param = _registered_parameter(root.inner.big)
     gm, _ = _lowered_weight_graph(dist_1rank, rows=256, cols=64)
@@ -2365,8 +2367,10 @@ def test_plain_host_first_materializes_hands_off_and_binds_the_compiled_subtree(
     assert weight.shape == expected.shape and weight.dtype == expected.dtype
     slot = get_global_host_weight_store().slot_for_tensor(weight)
     assert slot is not None, "PlainParamSource finds the pre-parked Parameter by identity"
+    assert get_global_host_weight_store().is_pending(slot), "handoff defers the staging to the first compile"
+    _materialize_deferred_weights(root.inner)
     torch.testing.assert_close(get_global_host_weight_store().host_buffer(slot), expected)
-    assert get_global_host_weight_store().host_buffer(slot).is_pinned(), "handoff parks the staging in pinned memory"
+    assert get_global_host_weight_store().host_buffer(slot).is_pinned(), "the first compile pins what stays offloaded"
 
     # Bind before restoring device storage, while the parameter is still offloaded.
     gm, examples = _linear_graph(weight)

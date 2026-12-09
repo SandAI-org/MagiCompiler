@@ -14,7 +14,7 @@
 
 """Copy deferred weights to their final place once compilation has chosen the resident ones.
 
-A host-built model's first CUDA move parks the weights
+A host-built model's first CUDA move, or a meta-built one's handoff, parks the weights
 its peers hold identically and only defers the rest: each slot reads a zero placeholder and keeps its CPU
 original. Compilation reads nothing else, and its placement makes some slots resident. Before the compiled
 graph first runs, every deferred weight of the compiled model is copied once: a resident one into its
