@@ -23,6 +23,7 @@ from magi_compiler.passes.weight_offload.schedule import fx_hoist
 from magi_compiler.passes.weight_offload.runtime.h2d_op import H2D_LOAD
 
 _WAIT = torch.ops._c10d_functional.wait_tensor.default
+_ALL_TO_ALL = torch.ops._c10d_functional.all_to_all_single.default
 _MM = torch.ops.aten.mm.default
 _T = torch.ops.aten.t.default
 _WEIGHT_BYTES = 4 * 4 * 4
@@ -62,7 +63,9 @@ def _call(graph: fx.Graph, target, args, example_value) -> fx.Node:
     return node
 
 
-def _layer_chain(num_layers: int, *, reread_first_weight_view: bool = False) -> fx.GraphModule:
+def _layer_chain(
+    num_layers: int, *, reread_first_weight_view: bool = False, all_to_all_after_layer: int | None = None
+) -> fx.GraphModule:
     """``x @ w0 @ w1 ...`` with each load right above its reader, as ``insert_h2d_loads`` leaves it."""
     graph = fx.Graph()
     hidden = graph.placeholder("x")
@@ -74,6 +77,8 @@ def _layer_chain(num_layers: int, *, reread_first_weight_view: bool = False) -> 
         if slot == 0 and reread_first_weight_view:
             wait = first_weight_view = _call(graph, _T, (wait,), loaded.t())
         hidden = _call(graph, _MM, (hidden, wait), _meta())
+        if slot == all_to_all_after_layer:
+            hidden = _call(graph, _WAIT, (_call(graph, _ALL_TO_ALL, (hidden, [1, 1], [1, 1], "ep"), _meta()),), _meta())
     if first_weight_view is not None:
         hidden = _call(graph, _MM, (hidden, first_weight_view), _meta())
     graph.output(hidden)
@@ -84,8 +89,11 @@ def _op_order(graph_module: fx.GraphModule) -> list[str]:
     def label(node: fx.Node) -> str:
         if node.target is H2D_LOAD:
             return f"load{node.args[1]}"
+        if node.target is _ALL_TO_ALL:
+            return "a2a"
         if node.target is _WAIT:
-            return f"wait{node.args[0].args[1]}"
+            source = node.args[0]
+            return "wait_a2a" if source.target is _ALL_TO_ALL else f"wait{source.args[1]}"
         return "t" if node.target is _T else "mm"
 
     return [label(node) for node in graph_module.graph.nodes if node.op == "call_function"]
@@ -125,3 +133,15 @@ def test_a_view_read_later_keeps_its_weight_in_flight():
     hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=2 * _WEIGHT_BYTES)
     # w0 stays alive through its view until the last mm, so w2 must wait for w1's buffer.
     assert _op_order(graph_module) == ["load0", "load1", "wait0", "t", "mm", "wait1", "mm", "load2", "wait2", "mm", "mm"]
+
+
+def test_a_load_due_past_a_collective_on_the_load_stream_launches_behind_it():
+    graph_module = _layer_chain(2, all_to_all_after_layer=0)
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=0, share_link_with_collectives=True)
+    assert _op_order(graph_module) == ["load0", "wait0", "mm", "a2a", "load1", "wait_a2a", "wait1", "mm"]
+
+
+def test_without_link_sharing_a_load_launches_ahead_of_the_collective():
+    graph_module = _layer_chain(2, all_to_all_after_layer=0)
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=0)
+    assert _op_order(graph_module) == ["load0", "load1", "wait0", "mm", "a2a", "wait_a2a", "wait1", "mm"]

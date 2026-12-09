@@ -21,9 +21,16 @@ compute time: the device-weight budget is split as ``H2dLoadReorder`` first
 splits it, residency spreads the remaining bus bytes evenly over the nodes, and
 each other load is launched as early as FIFO order on the one load stream and
 the in-flight budget allow; its wait stays in place.
+
+With collectives on the load stream (``LinkSharing.PCIE``), a load whose launch
+point comes before the next collective but whose deadline comes after it is
+launched right behind that collective instead: queued ahead of it, the load would
+hold the collective back for its whole transfer.
 """
 
 from __future__ import annotations
+
+from bisect import bisect_left
 
 import torch
 import torch.fx as fx
@@ -34,10 +41,11 @@ from magi_compiler.utils import magi_logger
 from ...transfer_overlap import InflightMemoryBudget, inflight_peak_bytes, unhoisted_index
 from ..runtime.h2d_op import H2D_LOAD
 from ..runtime.host_weights import get_global_host_weight_store
+from .collective_routing import fx_link_collective_op
 from .h2d_reorder import H2dLoadReorder, H2dLoadTask
 
 
-def hoist_h2d_loads_in_fx(graph: fx.GraphModule, weight_budget_bytes: int) -> None:
+def hoist_h2d_loads_in_fx(graph: fx.GraphModule, weight_budget_bytes: int, share_link_with_collectives: bool = False) -> None:
     """Make some weights resident and move every other load as early as its budget allows.
 
     ``weight_budget_bytes`` caps the device weights alive at once, resident or in
@@ -60,14 +68,22 @@ def hoist_h2d_loads_in_fx(graph: fx.GraphModule, weight_budget_bytes: int) -> No
     store = get_global_host_weight_store()
     resident_bytes = store.make_weights_resident([task.host_slot for task in tasks if task.anchor in resident_anchors])
     bus_tasks = [task for task in tasks if task.anchor not in resident_anchors]
+    link_collective_indices = (
+        [index for index, node in enumerate(nodes) if fx_link_collective_op(node) is not None]
+        if share_link_with_collectives
+        else []
+    )
 
     budget = InflightMemoryBudget(inflight_budget_bytes)
     launch_index_by_anchor = {}
     launch_floor = 0
+    behind_collective_count = 0
     for task in bus_tasks:
-        launch_index = max(
+        earliest_index = max(
             task.earliest_launch_index, launch_floor, budget.earliest_start_index(task.last_user_index, task.transfer_bytes)
         )
+        launch_index = _behind_next_collective(earliest_index, task.deadline_index, link_collective_indices)
+        behind_collective_count += launch_index != earliest_index
         launch_index = min(launch_index, unhoisted_index(task))
         budget.reserve_live_range(launch_index, task.last_user_index, task.transfer_bytes)
         launch_index_by_anchor[task.anchor] = launch_floor = launch_index
@@ -85,17 +101,26 @@ def hoist_h2d_loads_in_fx(graph: fx.GraphModule, weight_budget_bytes: int) -> No
 
     hoisted_nodes = sum(index_by_node[task.anchor] - launch_index_by_anchor[task.anchor] for task in bus_tasks)
     magi_logger.info(
-        "h2d fx hoist: %d/%d load(s) resident, promoted %.1f MiB; hoisted %d/%d bus load(s), %.1f nodes ahead on average; "
-        "in-flight peak %.1f MiB of the %.1f MiB budget",
+        "h2d fx hoist: %d/%d load(s) resident, promoted %.1f MiB; hoisted %d/%d bus load(s), %.1f nodes ahead on average, "
+        "%d behind a collective on the load stream; in-flight peak %.1f MiB of the %.1f MiB budget",
         len(resident_anchors),
         len(tasks),
         resident_bytes / 2**20,
         sum(launch_index_by_anchor[task.anchor] < index_by_node[task.anchor] for task in bus_tasks),
         len(bus_tasks),
         hoisted_nodes / max(len(bus_tasks), 1),
+        behind_collective_count,
         inflight_peak_bytes(bus_tasks, launch_index_by_anchor) / 2**20,
         inflight_budget_bytes / 2**20,
     )
+
+
+def _behind_next_collective(launch_index: int, deadline_index: int, link_collective_indices: list[int]) -> int:
+    """Just behind the first collective at or after ``launch_index``, if it comes before the deadline."""
+    position = bisect_left(link_collective_indices, launch_index)
+    if position < len(link_collective_indices) and link_collective_indices[position] < deadline_index:
+        return link_collective_indices[position] + 1
+    return launch_index
 
 
 def _plan_residency(tasks: list[H2dLoadTask], weight_budget_bytes: int, node_count: int) -> tuple[frozenset, int]:
