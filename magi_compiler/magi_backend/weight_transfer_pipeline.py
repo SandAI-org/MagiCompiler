@@ -284,11 +284,14 @@ class WeightTransferPipeline:
                 self._route_collectives_in_fx(graph)
         return passes
 
+    @functools.cached_property
+    def _link_sharing(self) -> LinkSharing:
+        return _resolve_link_sharing(self._transfer_link_sharing)
+
     def _route_collectives_in_fx(self, graph: fx.GraphModule) -> None:
         # Inductor routes them at codegen (RouteCollectivesToLinkStream); eager runs this FX graph as is.
-        link_sharing = _resolve_link_sharing(self._transfer_link_sharing)
-        if link_sharing.collectives_take_turns:
-            route_collectives_to_link_stream_in_fx(graph, link_sharing)
+        if self._link_sharing.collectives_take_turns:
+            route_collectives_to_link_stream_in_fx(graph, self._link_sharing)
 
     def _rewrite_weight_transfers(self, graph: fx.GraphModule, example_inputs) -> bool:
         """Rewrite copy-engine gathers or host-offload transfers; return True when H2D loads were inserted."""
@@ -311,5 +314,9 @@ class WeightTransferPipeline:
         insert_h2d_loads(graph)
         if self._backend == "eager":
             # The eager backend runs this FX order as is; Inductor's H2dLoadReorder never sees it.
-            hoist_h2d_loads_in_fx(graph, _mib_to_bytes(self._offload_config.offload_max_device_weight_mib))
+            hoist_h2d_loads_in_fx(
+                graph,
+                _mib_to_bytes(self._offload_config.offload_max_device_weight_mib),
+                share_link_with_collectives=self._link_sharing.loads_take_turns_with_collectives,
+            )
         return True

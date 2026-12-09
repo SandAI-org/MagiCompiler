@@ -58,16 +58,22 @@ def route_collectives_to_link_stream_in_fx(graph: fx.GraphModule, link_sharing: 
     """``RouteCollectivesToLinkStream`` for the eager backend, which runs the FX graph itself: retarget the nodes."""
     routed_count_by_kernel: Counter = Counter()
     for node in graph.graph.nodes:
-        if node.op != "call_function":
+        collective_op = fx_link_collective_op(node)
+        if collective_op is None:
             continue
-        target = node.target.default if isinstance(node.target, torch._ops.OpOverloadPacket) else node.target
-        if target not in LINK_COLLECTIVE_OPS:
-            continue
-        node.target = link_op(target, link_sharing)
-        routed_count_by_kernel[link_kernel_name(target, link_sharing).removeprefix("torch.ops.magi.")] += 1
+        node.target = link_op(collective_op, link_sharing)
+        routed_count_by_kernel[link_kernel_name(collective_op, link_sharing).removeprefix("torch.ops.magi.")] += 1
     if routed_count_by_kernel:
         graph.recompile()
     _log_routed(link_sharing, routed_count_by_kernel)
+
+
+def fx_link_collective_op(node: fx.Node) -> torch._ops.OpOverload | None:
+    """The collective in ``LINK_COLLECTIVE_OPS`` this FX node calls, as Dynamo (overload packet) or AOT traced it."""
+    if node.op != "call_function":
+        return None
+    target = node.target.default if isinstance(node.target, torch._ops.OpOverloadPacket) else node.target
+    return target if target in LINK_COLLECTIVE_OPS else None
 
 
 def _log_routed(link_sharing: LinkSharing, routed_count_by_kernel: Counter) -> None:
