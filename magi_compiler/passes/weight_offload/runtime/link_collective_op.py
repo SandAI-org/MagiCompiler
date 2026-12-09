@@ -75,6 +75,12 @@ def link_kernel_name(collective_op: torch._ops.OpOverload, link_sharing: LinkSha
     return f"torch.ops.magi.{_LINK_OP_NAME_BY_COLLECTIVE[collective_op]}.{link_sharing.value}"
 
 
+def link_op(collective_op: torch._ops.OpOverload, link_sharing: LinkSharing) -> torch._ops.OpOverload:
+    """The link op that queues ``collective_op`` on ``link_sharing``'s link stream."""
+    assert link_sharing.collectives_take_turns, "collectives keep NCCL's own streams when link sharing is off"
+    return getattr(getattr(torch.ops.magi, _LINK_OP_NAME_BY_COLLECTIVE[collective_op]), link_sharing.value)
+
+
 def _queue_behind_compute(link_stream: torch.cuda.Stream) -> None:
     # Inputs come from the compute stream, and an output allocated there may reuse a block it just freed.
     link_stream.wait_stream(torch.cuda.current_stream())
