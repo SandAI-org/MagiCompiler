@@ -18,7 +18,7 @@ from ...magi_depyf.timeline import observe_lifecycle
 from .fold_python_scalar_constants import FoldPythonScalarConstantsPass
 from .remove_item import RemoveItemPass
 from .remove_useless_ops import EliminateIdentityViewCastPass
-from .replace_sage_atten import ReplaceSageAttentionPass
+from .replace_custom_ops import ReplaceCustomOpsPass
 
 
 class FullGraphPassManager:
@@ -29,8 +29,8 @@ class FullGraphPassManager:
     def __init__(self, pass_config):
         self.pass_config = pass_config
         self.passes = []
-        if self.pass_config.enable_sage_attn:
-            self.passes.append(ReplaceSageAttentionPass())
+        if self.pass_config.custom_op_replacements:
+            self.passes.append(ReplaceCustomOpsPass(self.pass_config.custom_op_replacements))
         self.passes.append(RemoveItemPass())
         self.passes.append(FoldPythonScalarConstantsPass())
         self.passes.append(EliminateIdentityViewCastPass())

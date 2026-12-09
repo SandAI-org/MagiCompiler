@@ -21,6 +21,8 @@ import torch
 from magi_compiler.magi_depyf.timeline import observe_lifecycle
 from magi_compiler.utils import magi_logger, nvtx
 
+CUDAGRAPH_QUALNAME_PREFIX = "MagiCompiler_CUDAGraph_"
+
 
 class InplaceSubstituteFakeClass:
     """
@@ -900,9 +902,9 @@ def gen_wrap_func_for_cudagraph(func: Callable, mode_prefix: str, target_prefix=
     # Generate a unique identifier to avoid cache conflicts
     func_id = id(func) if not hasattr(func, "__name__") else func.__name__
     if mode_prefix == "full":
-        wrapped_func_name = f"Athena_CUDAGraph_{mode_prefix}_{func_id}"
+        wrapped_func_name = f"{CUDAGRAPH_QUALNAME_PREFIX}{mode_prefix}_{func_id}"
     else:  # piecewise
-        wrapped_func_name = f"Athena_CUDAGraph_{mode_prefix}_{target_prefix}_{func_id}"
+        wrapped_func_name = f"{CUDAGRAPH_QUALNAME_PREFIX}{mode_prefix}_{target_prefix}_{func_id}"
 
     @nvtx.instrument_nvtx
     def wrapped_func(*args, **kwargs):
@@ -929,4 +931,4 @@ def init_cudagraph_global_pool():
 
     if cuda_graph_mgr().graph_mem_pool is None:
         cuda_graph_mgr().graph_mem_pool = torch.cuda.graph_pool_handle()
-        magi_logger.info("Initialized global CUDA graph pool for Athena.")
+        magi_logger.info("Initialized global CUDA graph pool.")
