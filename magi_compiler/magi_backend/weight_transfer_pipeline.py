@@ -48,6 +48,7 @@ from magi_compiler.passes.weight_offload import (
     get_global_host_weight_store,
     hoist_h2d_loads_in_fx,
     insert_h2d_loads,
+    route_collectives_to_link_stream_in_fx,
 )
 from magi_compiler.profiling import ProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
@@ -279,7 +280,15 @@ class WeightTransferPipeline:
             _restore_weights_without_h2d_load(example_inputs)
         if passes is not None:
             _allow_reorder_without_process_group()
+            if self._backend == "eager":
+                self._route_collectives_in_fx(graph)
         return passes
+
+    def _route_collectives_in_fx(self, graph: fx.GraphModule) -> None:
+        # Inductor routes them at codegen (RouteCollectivesToLinkStream); eager runs this FX graph as is.
+        link_sharing = _resolve_link_sharing(self._transfer_link_sharing)
+        if link_sharing.collectives_take_turns:
+            route_collectives_to_link_stream_in_fx(graph, link_sharing)
 
     def _rewrite_weight_transfers(self, graph: fx.GraphModule, example_inputs) -> bool:
         """Rewrite copy-engine gathers or host-offload transfers; return True when H2D loads were inserted."""

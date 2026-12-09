@@ -24,13 +24,15 @@ from __future__ import annotations
 
 from collections import Counter
 
+import torch
+import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 
 from magi_compiler.utils import magi_logger
 
-from ...snode_utils import link_collective_node
+from ...snode_utils import LINK_COLLECTIVE_OPS, link_collective_node
 from ...transfer_overlap import LinkSharing
-from ..runtime.link_collective_op import link_kernel_name
+from ..runtime.link_collective_op import link_kernel_name, link_op
 
 
 class RouteCollectivesToLinkStream:
@@ -48,10 +50,30 @@ class RouteCollectivesToLinkStream:
             kernel_name = link_kernel_name(collective_node.op_overload, self.link_sharing)
             collective_node.python_kernel_name = kernel_name
             routed_count_by_kernel[kernel_name.removeprefix("torch.ops.magi.")] += 1
-        if routed_count_by_kernel:
-            magi_logger.info(
-                "collective routing: link sharing %s: %s",
-                self.link_sharing.value,
-                ", ".join(f"{count} {kernel_name}" for kernel_name, count in sorted(routed_count_by_kernel.items())),
-            )
+        _log_routed(self.link_sharing, routed_count_by_kernel)
         return snodes
+
+
+def route_collectives_to_link_stream_in_fx(graph: fx.GraphModule, link_sharing: LinkSharing) -> None:
+    """``RouteCollectivesToLinkStream`` for the eager backend, which runs the FX graph itself: retarget the nodes."""
+    routed_count_by_kernel: Counter = Counter()
+    for node in graph.graph.nodes:
+        if node.op != "call_function":
+            continue
+        target = node.target.default if isinstance(node.target, torch._ops.OpOverloadPacket) else node.target
+        if target not in LINK_COLLECTIVE_OPS:
+            continue
+        node.target = link_op(target, link_sharing)
+        routed_count_by_kernel[link_kernel_name(target, link_sharing).removeprefix("torch.ops.magi.")] += 1
+    if routed_count_by_kernel:
+        graph.recompile()
+    _log_routed(link_sharing, routed_count_by_kernel)
+
+
+def _log_routed(link_sharing: LinkSharing, routed_count_by_kernel: Counter) -> None:
+    if routed_count_by_kernel:
+        magi_logger.info(
+            "collective routing: link sharing %s: %s",
+            link_sharing.value,
+            ", ".join(f"{count} {kernel_name}" for kernel_name, count in sorted(routed_count_by_kernel.items())),
+        )
