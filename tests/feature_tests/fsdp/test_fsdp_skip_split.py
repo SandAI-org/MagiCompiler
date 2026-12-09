@@ -20,7 +20,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from magi_compiler.config import CompileConfig, FSDPConfig
+from magi_compiler.config import CompileConfig, CudaGraphMode, FSDPConfig, OffloadConfig
 from magi_compiler.magi_backend import weight_transfer_pipeline
 from magi_compiler.magi_backend.magi_backend import MagiBackend
 from magi_compiler.passes.fsdp_overlap import FsdpOverlapReorder
@@ -62,10 +62,16 @@ def test_fullgraph_still_applies_fsdp_overlap(monkeypatch) -> None:
     assert any(isinstance(p, FsdpOverlapReorder) for p in inductor_config[_PASSES_KEY])
 
 
-def test_fullgraph_lowers_gathers_without_overlap(monkeypatch) -> None:
-    lowered, inductor_config = _apply_weight_transfer_pipeline(CompileConfig(disable_graph_split=True), monkeypatch)
+@pytest.mark.parametrize("graph_weight_offload", [False, True])
+def test_fullgraph_lowers_gathers_for_offload_without_overlap(monkeypatch, graph_weight_offload) -> None:
+    cfg = CompileConfig(
+        disable_graph_split=True,
+        cudagraph_mode=CudaGraphMode.NONE,
+        offload_config=OffloadConfig(graph_weight_offload=graph_weight_offload),
+    )
+    lowered, inductor_config = _apply_weight_transfer_pipeline(cfg, monkeypatch)
 
-    assert len(lowered) == 1
+    assert len(lowered) == graph_weight_offload
     assert not any(isinstance(p, FsdpOverlapReorder) for p in inductor_config.get(_PASSES_KEY) or ())
 
 

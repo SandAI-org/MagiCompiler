@@ -247,8 +247,11 @@ class WeightTransferPipeline:
             # enable_overlap is process-wide: split-graph models (e.g. a VAE beside an FSDP DiT)
             # share it, but whole-graph FSDP overlap only applies to fullgraph compiles.
             fsdp_config = fsdp_config.model_copy(update={"enable_overlap": False})
-        # A gather lowered here may land in another submod than its wait once the graph is split.
-        self._lowers_weight_gathers = disable_graph_split
+        # Only the overlap passes and graph weight offload read the lowered gathers; a lowered gather may land in
+        # another submod than its wait once the graph is split.
+        self._lowers_weight_gathers = disable_graph_split and (
+            fsdp_config.enable_overlap or offload_config.graph_weight_offload
+        )
         _validate_weight_transfer_config(fsdp_config=fsdp_config, offload_config=offload_config, cudagraph_mode=cudagraph_mode)
         self._fsdp_config = fsdp_config
         self._offload_config = offload_config

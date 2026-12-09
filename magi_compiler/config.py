@@ -303,8 +303,8 @@ class FSDPConfig(BaseModel):
             "Bucket SimpleFSDP weight all-gathers during scheduling (bucket_mode) and install the "
             "latest-safe-launch reorder pass that hoists each all-gather launch just far enough upstream for "
             "compute to hide it. Requires cudagraph_mode=NONE. Applies only to graphs compiled with "
-            "disable_graph_split=True, which always lower the gathers to explicit collectives; split-graph "
-            "compiles that share this flag (e.g. a VAE) skip it."
+            "disable_graph_split=True, which lower the gathers to explicit collectives whenever this or "
+            "graph weight offload is on; split-graph compiles that share this flag (e.g. a VAE) skip it."
         ),
     )
     bucket_mode: Literal["none", "auto"] = Field(
