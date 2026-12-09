@@ -28,6 +28,7 @@ import torch
 
 from magi_compiler.config import CompileConfig, model_rank_dir_name
 from magi_compiler.magi_backend._aot_compat import extract_aot_artifacts_from_fn, load_aot_artifacts, save_aot_artifacts
+from magi_compiler.magi_backend.compile_artifacts import LOADING_COMPILE_OBJ
 from magi_compiler.magi_backend.magi_backend import init_backend
 from magi_compiler.magi_depyf.timeline import emit_after_dynamo_bytecode_transform, observe_lifecycle
 from magi_compiler.utils import OrderedSet, compute_code_hash, compute_hash, compute_module_state_hash, magi_logger
@@ -190,7 +191,11 @@ class MagiCompileState:
 
         magi_logger.info("AOT cache hit: loading compiled artifacts from %s", aot_path)
 
-        self.aot_compiled_fn = load_aot_artifacts(aot_path, f_globals=self._aot_f_globals())
+        token = LOADING_COMPILE_OBJ.set(self.obj)
+        try:
+            self.aot_compiled_fn = load_aot_artifacts(aot_path, f_globals=self._aot_f_globals())
+        finally:
+            LOADING_COMPILE_OBJ.reset(token)
         magi_logger.info("AOT cache loaded successfully from %s", aot_path)
         return True
 
