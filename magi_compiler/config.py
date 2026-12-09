@@ -436,6 +436,14 @@ class CompileConfig(BaseSettings):
             "Env var: MAGI_COMPILE_ASSERT_CACHE_HIT."
         ),
     )
+    debug_dump: bool = Field(
+        True,
+        description=(
+            "Write magi_depyf's compilation explanation (timeline, decompiled bytecode, readable graphs) under "
+            "``{cache_root_dir}/magi_depyf``. It renders every graph each compile, cache hits included. "
+            "Env var: MAGI_COMPILE_DEBUG_DUMP."
+        ),
+    )
 
     # ---- CPU Offload ----
     offload_config: OffloadConfig = Field(
@@ -521,7 +529,7 @@ class CompileConfig(BaseSettings):
     def has_cutlass(self) -> bool:
         return bool(self.cutlass_root)
 
-    _HASH_EXCLUDE_FIELDS = frozenset({"cache_root_dir", "disable_cache", "assert_cache_hit"})
+    _HASH_EXCLUDE_FIELDS = frozenset({"cache_root_dir", "disable_cache", "assert_cache_hit", "debug_dump"})
 
     @property
     def hash(self) -> str:

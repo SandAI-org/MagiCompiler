@@ -20,7 +20,7 @@ from typing import Any
 
 import torch.fx as fx
 
-from .core import emit_event
+from .core import emit_event, timeline_active
 from .formatters import graph_files
 from .naming import lifecycle_event_name, sanitize_event_fragment, scope_attributes
 from .registry import get_attrs_resolver
@@ -46,6 +46,8 @@ def emit_before_lifecycle_run(
     extra_attributes: dict[str, Any] | None = None,
     extra_files: dict[str, str] | None = None,
 ):
+    if not timeline_active():
+        return
     attributes = scope_attributes(subgraph_index)
     attributes["lifecycle_name"] = lifecycle_name
     attributes["runtime_shape"] = runtime_shape
@@ -68,6 +70,8 @@ def emit_after_lifecycle_run(
     extra_attributes: dict[str, Any] | None = None,
     extra_files: dict[str, str] | None = None,
 ):
+    if not timeline_active():
+        return
     attributes = scope_attributes(subgraph_index)
     attributes["lifecycle_name"] = lifecycle_name
     attributes["runtime_shape"] = runtime_shape
@@ -106,6 +110,8 @@ def emit_lifecycle_run_failed(
     extra_attributes: dict[str, Any] | None = None,
     extra_files: dict[str, str] | None = None,
 ):
+    if not timeline_active():
+        return
     attributes = scope_attributes(subgraph_index)
     attributes["lifecycle_name"] = lifecycle_name
     attributes["runtime_shape"] = runtime_shape
@@ -237,6 +243,10 @@ def observe_lifecycle(
     def decorator(call_fn: Callable[..., Any]):
         @functools.wraps(call_fn)
         def wrapped(*args, **kwargs):
+            # Resolving a lifecycle's attributes and files renders its graphs: only a live timeline records them.
+            if not timeline_active():
+                return call_fn(*args, **kwargs)
+
             def resolve_lifecycle_name() -> str:
                 if callable(lifecycle_name):
                     return lifecycle_name(args, kwargs)

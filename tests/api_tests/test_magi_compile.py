@@ -502,6 +502,27 @@ class TempModel(nn.Module):
         assert_close(output2, native_output, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("debug_dump", [True, False])
+def test_debug_dump_writes_magi_depyf_only_when_on(tmp_path, debug_dump):
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x).relu()
+
+    native = Model().cuda()
+    compiled = magi_compile(
+        Model().cuda(), config_patch=lambda c: c.model_copy(update={"cache_root_dir": str(tmp_path), "debug_dump": debug_dump})
+    )
+    compiled.load_state_dict(native.state_dict())
+    x = torch.randn(4, 8, device="cuda")
+    with torch.no_grad():
+        assert_close(compiled(x), native(x))
+    assert (tmp_path / "magi_depyf").exists() == debug_dump
+
+
 class TestPerformanceImprovementConsistency:
     def test_simple_model_performance_improvement_consistency(self):
         """Test that a simple model achieves similar performance across all compilation levels."""

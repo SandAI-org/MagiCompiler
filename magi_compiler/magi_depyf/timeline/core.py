@@ -34,6 +34,10 @@ def start_timeline(timeline_dir: str | Path) -> None:
     _start_time = None
 
 
+def timeline_active() -> bool:
+    return _timeline_dir is not None
+
+
 def end_timeline() -> None:
     global _timeline_dir, _timeline_jsonl_path, _event_index, _start_time
     _timeline_dir = None
