@@ -213,7 +213,7 @@ def test_cpu_offload_moves_numpy_inputs_to_cuda():
         torch.testing.assert_close(out, x * model.weight.detach().cuda() + torch.from_numpy(offset).cuda())
 
 
-@magi_register_custom_op("athena::my_attention", infer_output_meta_fn=["q"], is_subgraph_boundary=True)
+@magi_register_custom_op("test::my_attention", infer_output_meta_fn=["q"], is_subgraph_boundary=True)
 def my_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return q + k + v
 

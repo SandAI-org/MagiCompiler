@@ -582,7 +582,7 @@ def _settle_weight_on_device(cpu_original: torch.Tensor) -> int:
     slot = store.bind_deferred_weight(
         placeholder=placeholder, device_standin=device_standin, parameter_name="settled", pending_source=cpu_original
     )
-    store.make_weight_resident(slot)
+    store.make_weights_resident([slot])
     store.complete_pending_slot_on_device(slot)
     return slot
 

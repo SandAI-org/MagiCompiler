@@ -83,7 +83,7 @@ def _block_cls(transport: str) -> type:
         cfg.compile_mode = CompileMode.MAGI_COMPILE
         cfg.cudagraph_mode = CudaGraphMode.NONE
         cfg.disable_graph_split = True
-        cfg.fsdp_config.enable_fsdp = True
+        cfg.fsdp_config.enable_overlap = True
         cfg.fsdp_config.transport = transport
         return cfg
 

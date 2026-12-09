@@ -32,7 +32,7 @@ def resolve_defined_ops(op_names: list[str]) -> list["torch._ops.OpOverload"]:
 
     Args:
         op_names: List of operator names in PyTorch format
-            (e.g., "athena::flash_attn_func")
+            (e.g., "mylib::flash_attn")
 
     Returns:
         List of successfully resolved operator overloads

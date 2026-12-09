@@ -37,7 +37,7 @@ from magi_compiler.magi_backend.cuda_graph_mgr import CudaGraphMgr
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 
 
-@magi_register_custom_op("athena::my_split_op", infer_output_meta_fn=["x"], is_subgraph_boundary=True)
+@magi_register_custom_op("test::my_split_op", infer_output_meta_fn=["x"], is_subgraph_boundary=True)
 def my_split_op(x: torch.Tensor) -> torch.Tensor:
     return x.clone()
 
@@ -162,7 +162,7 @@ class TestCudaGraphPiecewiseMode:
 
                 def forward(self, x: torch.Tensor) -> torch.Tensor:
                     x = self.linear1(x)
-                    x = torch.ops.athena.my_split_op(x)  # Split point
+                    x = torch.ops.test.my_split_op(x)  # Split point
                     x = self.linear2(x)
                     return x
 

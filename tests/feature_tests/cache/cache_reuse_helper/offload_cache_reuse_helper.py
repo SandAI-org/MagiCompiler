@@ -42,7 +42,7 @@ def _patch_offload(cfg, *, fsdp: bool, cost_mode: str):
     cfg.offload_config.offload_min_shard_mib = 0
     cfg.offload_config.offload_max_device_weight_mib = 4
     cfg.offload_config.offload_h2d_bandwidth_gbps = 20.0
-    cfg.fsdp_config.enable_fsdp = fsdp
+    cfg.fsdp_config.enable_overlap = fsdp
     cfg.fsdp_config.cost_mode = cost_mode
     cfg.cudagraph_mode = CudaGraphMode.NONE
     cfg.disable_graph_split = True
@@ -94,6 +94,8 @@ def main() -> None:
             local_weight.copy_(weight.chunk(dist.get_world_size())[dist.get_rank()])
         else:
             model.fc.weight.copy_(weight)
+    # Loaded: this move hands the staged weights over.
+    model.to(DEVICE)
 
     x = x_cpu.to(device=DEVICE)
     with torch.no_grad():

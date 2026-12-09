@@ -139,7 +139,7 @@ def test_collect_and_refresh_read_the_live_pool():
     assert table[slot]["shape"] == (16, 8)
     assert table[slot]["resident"] is False
 
-    get_global_host_weight_store().make_weight_resident(slot)
+    get_global_host_weight_store().make_weights_resident([slot])
     refreshed = refresh_resident_flags(table)
     assert refreshed[slot]["resident"] is True
 

@@ -128,7 +128,7 @@ def lookup_host_slot(device_standin: Any) -> tuple[int | None, str | None]:
 
     if not isinstance(device_standin, torch.Tensor):
         return None, "graph input is not a tensor"
-    host_slot = get_global_host_weight_store().slot_for_tensor(device_standin)
+    host_slot = get_global_host_weight_store().slot_for_standin(device_standin)
     if host_slot is None:
         return None, "weight was not materialized in host memory"
     return host_slot, None

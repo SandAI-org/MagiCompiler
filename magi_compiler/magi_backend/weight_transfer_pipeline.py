@@ -97,7 +97,7 @@ def _compiles_in_rank_lockstep(*, fsdp_config: FSDPConfig, offload_config: Offlo
     """
     # FSDP placement negotiates over WORLD in every cost mode; offload alone only through the lockstep estimator.
     profiles_offload_in_lockstep = offload_config.graph_weight_offload and fsdp_config.cost_mode == "profile_sync"
-    return fsdp_config.enable_fsdp or profiles_offload_in_lockstep
+    return fsdp_config.enable_overlap or profiles_offload_in_lockstep
 
 
 def build_transfer_overlap_passes(
@@ -115,7 +115,9 @@ def build_transfer_overlap_passes(
     Inductor's ``raise_comms``/``sink_waits`` are never added: ``sink_waits`` treats H2D waits
     as collective waits and hoists every dependency-free ``empty`` to the graph start.
     """
-    if not (fsdp_config.enable_fsdp or _any_rank_inserted_loads(offload_config=offload_config, loads_inserted=loads_inserted)):
+    if not (
+        fsdp_config.enable_overlap or _any_rank_inserted_loads(offload_config=offload_config, loads_inserted=loads_inserted)
+    ):
         return None
 
     link_sharing = _resolve_link_sharing(transfer_link_sharing)
@@ -129,7 +131,7 @@ def build_transfer_overlap_passes(
     )
     passes: list = [SnodeCostProfile(costs, estimator)]
 
-    if fsdp_config.enable_fsdp:
+    if fsdp_config.enable_overlap:
         if fsdp_config.bucket_mode == "auto":
             # Ahead of the FSDP reorder, which places the merged gathers;
             # bucketing needs profiled costs and prices the nodes it creates.
@@ -185,8 +187,8 @@ def _resolve_link_sharing(transfer_link_sharing: str) -> LinkSharing:
 def _validate_weight_transfer_config(
     *, fsdp_config: FSDPConfig, offload_config: OffloadConfig, cudagraph_mode: CudaGraphMode
 ) -> None:
-    if fsdp_config.enable_fsdp:
-        assert cudagraph_mode == CudaGraphMode.NONE, "fsdp_config.enable_fsdp requires cudagraph_mode=NONE"
+    if fsdp_config.enable_overlap:
+        assert cudagraph_mode == CudaGraphMode.NONE, "fsdp_config.enable_overlap requires cudagraph_mode=NONE"
     if offload_config.graph_weight_offload:
         assert (
             not offload_config.model_cpu_offload
@@ -195,13 +197,13 @@ def _validate_weight_transfer_config(
             "offload_config.graph_weight_offload requires cudagraph_mode=NONE: "
             "magi::h2d_load uses a separate stream and CUDA events"
         )
-        assert not (fsdp_config.enable_fsdp and fsdp_config.transport == "copy_engine"), (
+        assert not (fsdp_config.enable_overlap and fsdp_config.transport == "copy_engine"), (
             "offload_config.graph_weight_offload requires fsdp_config.transport='nccl': "
             "copy-engine gathers require device-resident peer shards"
         )
 
 
-def _restore_weights_without_h2d_load(example_inputs) -> None:
+def _make_weights_without_h2d_load_resident(example_inputs) -> None:
     """Restore this graph's parked weights that the offload rewrite left without loads."""
     # Other models' slots must stay parked until their own graphs compile.
     store = get_global_host_weight_store()
@@ -210,12 +212,12 @@ def _restore_weights_without_h2d_load(example_inputs) -> None:
     for tensor in input_local_tensors:
         if not isinstance(tensor, torch.Tensor):
             continue
-        host_slot = store.slot_for_tensor(tensor)
+        host_slot = store.slot_for_standin(tensor)
         if host_slot is not None:
             input_host_slots.append(host_slot)
     # Exclude bytes made resident by other calls or passes.
     resident_bytes_before = store.resident_bytes()
-    restored_weight_names = store.restore_weights_without_h2d_load(input_host_slots)
+    restored_weight_names = store.make_weights_without_h2d_load_resident(input_host_slots)
     if not restored_weight_names:
         return
     restored_bytes = store.resident_bytes() - resident_bytes_before
@@ -244,10 +246,15 @@ class WeightTransferPipeline:
         disable_graph_split: bool,
         backend: str = "inductor",
     ) -> None:
-        if fsdp_config.enable_fsdp and not disable_graph_split:
-            # enable_fsdp is process-wide: split-graph models (e.g. a VAE beside an FSDP DiT)
+        if fsdp_config.enable_overlap and not disable_graph_split:
+            # enable_overlap is process-wide: split-graph models compiled beside a whole-graph FSDP one
             # share it, but whole-graph FSDP overlap only applies to fullgraph compiles.
-            fsdp_config = fsdp_config.model_copy(update={"enable_fsdp": False})
+            fsdp_config = fsdp_config.model_copy(update={"enable_overlap": False})
+        # Only the overlap passes and graph weight offload read the lowered gathers; a lowered gather may land in
+        # another submod than its wait once the graph is split.
+        self._lowers_weight_gathers = disable_graph_split and (
+            fsdp_config.enable_overlap or offload_config.graph_weight_offload
+        )
         _validate_weight_transfer_config(fsdp_config=fsdp_config, offload_config=offload_config, cudagraph_mode=cudagraph_mode)
         self._fsdp_config = fsdp_config
         self._offload_config = offload_config
@@ -260,8 +267,9 @@ class WeightTransferPipeline:
         self, graph: fx.GraphModule, example_inputs, *, default_passes: list | None
     ) -> list | None:
         """Rewrite ``graph`` in place; return its scheduler passes, or None to leave Inductor's own."""
-        if self._fsdp_config.enable_fsdp:
+        if self._lowers_weight_gathers:
             lower_prim_redistribute_to_collectives(graph)
+        if self._fsdp_config.enable_overlap:
             magi_logger.info(
                 "FSDP fullgraph overlap: transport=%s bucket_mode=%s",
                 self._fsdp_config.transport,
@@ -277,7 +285,7 @@ class WeightTransferPipeline:
         )
         if self._offload_config.graph_weight_offload:
             # The compilation interpreter runs next and must not read storage-free weights.
-            _restore_weights_without_h2d_load(example_inputs)
+            _make_weights_without_h2d_load_resident(example_inputs)
         if passes is not None:
             _allow_reorder_without_process_group()
             if self._backend == "eager":
@@ -296,7 +304,7 @@ class WeightTransferPipeline:
     def _rewrite_weight_transfers(self, graph: fx.GraphModule, example_inputs) -> bool:
         """Rewrite copy-engine gathers or host-offload transfers; return True when H2D loads were inserted."""
         fsdp_config = self._fsdp_config
-        if fsdp_config.enable_fsdp and fsdp_config.transport == "copy_engine":
+        if fsdp_config.enable_overlap and fsdp_config.transport == "copy_engine":
             bind_weights_for_copy_engine(
                 graph=graph, example_inputs=example_inputs, min_shard_bytes=_mib_to_bytes(fsdp_config.symm_min_shard_mib)
             )
@@ -304,10 +312,10 @@ class WeightTransferPipeline:
             return False
         if not self._offload_config.graph_weight_offload:
             return False
+        # Only the lowered, tagged gathers lead to a SimpleFSDP weight's shard and its host slot.
+        holds_shards = self._lowers_weight_gathers and any(isinstance(ex, DTensor) for ex in example_inputs or ())
         bound_weight_count = bind_host_slots_to_graph(
-            graph=graph,
-            example_inputs=example_inputs,
-            source=FsdpShardSource() if fsdp_config.enable_fsdp else PlainParamSource(),
+            graph=graph, example_inputs=example_inputs, source=FsdpShardSource() if holds_shards else PlainParamSource()
         )
         if bound_weight_count == 0:
             return False
