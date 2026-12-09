@@ -136,9 +136,9 @@ def test_profile_sync_estimator_locks_ranks_for_offload_and_fsdp():
     from magi_compiler.config import FSDPConfig, OffloadConfig
     from magi_compiler.magi_backend.weight_transfer_pipeline import build_transfer_overlap_passes
 
-    def sync_across_ranks(*, enable_fsdp: bool, graph_weight_offload: bool, cost_mode: str = "profile_sync"):
+    def sync_across_ranks(*, enable_overlap: bool, graph_weight_offload: bool, cost_mode: str = "profile_sync"):
         passes = build_transfer_overlap_passes(
-            fsdp_config=FSDPConfig(enable_fsdp=enable_fsdp, cost_mode=cost_mode),
+            fsdp_config=FSDPConfig(enable_overlap=enable_overlap, cost_mode=cost_mode),
             offload_config=OffloadConfig(graph_weight_offload=graph_weight_offload, offload_h2d_bandwidth_gbps=20.0),
             transfer_link_sharing="off",
             loads_inserted=graph_weight_offload,
@@ -147,14 +147,14 @@ def test_profile_sync_estimator_locks_ranks_for_offload_and_fsdp():
         estimator = passes[0].estimator
         return None if estimator is None else estimator.sync_across_ranks
 
-    assert sync_across_ranks(enable_fsdp=False, graph_weight_offload=True) is True
-    assert sync_across_ranks(enable_fsdp=True, graph_weight_offload=False) is True
-    assert sync_across_ranks(enable_fsdp=True, graph_weight_offload=True) is True
-    assert sync_across_ranks(enable_fsdp=False, graph_weight_offload=True, cost_mode="analytical") is None
+    assert sync_across_ranks(enable_overlap=False, graph_weight_offload=True) is True
+    assert sync_across_ranks(enable_overlap=True, graph_weight_offload=False) is True
+    assert sync_across_ranks(enable_overlap=True, graph_weight_offload=True) is True
+    assert sync_across_ranks(enable_overlap=False, graph_weight_offload=True, cost_mode="analytical") is None
 
 
 @pytest.mark.parametrize(
-    "enable_fsdp, cost_mode, disable_graph_split, expected",
+    "enable_overlap, cost_mode, disable_graph_split, expected",
     [
         (False, "profile_sync", True, True),
         (False, "analytical", True, False),
@@ -163,12 +163,14 @@ def test_profile_sync_estimator_locks_ranks_for_offload_and_fsdp():
         (True, "profile_sync", False, True),
     ],
 )
-def test_offload_cache_syncs_whenever_inductor_issues_world_collectives(enable_fsdp, cost_mode, disable_graph_split, expected):
+def test_offload_cache_syncs_whenever_inductor_issues_world_collectives(
+    enable_overlap, cost_mode, disable_graph_split, expected
+):
     """A rank that replays its artifact skips Inductor, so the cache verdict must sync with every Inductor collective."""
     from magi_compiler.config import CudaGraphMode, FSDPConfig, OffloadConfig
     from magi_compiler.magi_backend.weight_transfer_pipeline import WeightTransferPipeline, build_transfer_overlap_passes
 
-    fsdp_config = FSDPConfig(enable_fsdp=enable_fsdp, cost_mode=cost_mode)
+    fsdp_config = FSDPConfig(enable_overlap=enable_overlap, cost_mode=cost_mode)
     offload_config = OffloadConfig(graph_weight_offload=True, offload_h2d_bandwidth_gbps=20.0)
     pipeline = WeightTransferPipeline(
         fsdp_config=fsdp_config,

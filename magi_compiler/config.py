@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import torch
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .utils import compute_hash
@@ -295,14 +295,17 @@ class FSDPConfig(BaseModel):
     compiled with ``disable_graph_split=True``).
     """
 
-    enable_fsdp: bool = Field(
+    # An unknown field, a MAGI_COMPILE_FSDP_CONFIG__ variable's included, fails instead of being ignored.
+    model_config = ConfigDict(extra="forbid")
+
+    enable_overlap: bool = Field(
         False,
         description=(
-            "Lower SimpleFSDP weight prim_redistribute to explicit collectives, bucket them during scheduling "
-            "(bucket_mode), "
-            "and install the latest-safe-launch reorder pass that hoists each all-gather launch just far "
-            "enough upstream for compute to hide it. Requires cudagraph_mode=NONE. Applies only to graphs compiled "
-            "with disable_graph_split=True; split-graph compiles that share this flag skip it."
+            "Bucket SimpleFSDP weight all-gathers during scheduling (bucket_mode) and install the "
+            "latest-safe-launch reorder pass that hoists each all-gather launch just far enough upstream for "
+            "compute to hide it. Requires cudagraph_mode=NONE. Applies only to graphs compiled with "
+            "disable_graph_split=True, which lower the gathers to explicit collectives whenever this or "
+            "graph weight offload is on; split-graph compiles that share this flag skip it."
         ),
     )
     bucket_mode: Literal["none", "auto"] = Field(
@@ -468,7 +471,7 @@ class CompileConfig(BaseSettings):
     fsdp_config: FSDPConfig = Field(
         FSDPConfig(),
         description=(
-            "Whole-graph FSDP weight all-gather / compute overlap (lowering + bucketing + reorder + cost "
+            "Whole-graph FSDP weight all-gather / compute overlap (bucketing + reorder + cost "
             "model). Fields reachable via MAGI_COMPILE_FSDP_CONFIG__<FIELD> env vars."
         ),
     )

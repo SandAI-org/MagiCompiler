@@ -131,6 +131,7 @@ def main() -> None:
     # real measurement, it moves with whatever else is on the machine, and the
     # placement pass sizes every overlap window from it.
     ap.add_argument("--h2d-gbps", type=float, default=0.0)
+    ap.add_argument("--no-overlap", action="store_true")
     args = ap.parse_args()
 
     dist.init_process_group("cpu:gloo,cuda:nccl")
@@ -158,7 +159,7 @@ def main() -> None:
         cfg.compile_mode = CompileMode.MAGI_COMPILE
         cfg.cudagraph_mode = CudaGraphMode.NONE
         cfg.disable_graph_split = True
-        cfg.fsdp_config.enable_fsdp = True
+        cfg.fsdp_config.enable_overlap = not args.no_overlap
         cfg.fsdp_config.bucket_mode = args.bucket_mode
         cfg.fsdp_config.bucket_size_mib = args.bucket_size_mib
         cfg.fsdp_config.cost_mode = args.cost_mode

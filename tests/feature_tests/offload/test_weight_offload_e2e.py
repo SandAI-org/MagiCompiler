@@ -189,6 +189,18 @@ def test_offload_multi_rank():
     assert "OFFLOAD_PASS" in process_result.stdout, combined_log[-4000:]
 
 
+@requires_cuda
+@requires_torchrun
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >=2 GPUs")
+def test_offload_streams_shards_without_fsdp_overlap():
+    """The gathers are lowered without enable_overlap, so the graph still loads every shard."""
+    process_result = _run_offload_e2e(2, "--no-overlap")
+    combined_log = _require_success_or_skip(process_result)
+    assert "OFFLOAD_PASS" in process_result.stdout, combined_log[-4000:]
+    assert _parse_marker_float(process_result.stdout, "OFFLOAD_FREED", "restored_unclaimed") == 0, combined_log[-4000:]
+    assert "FSDP overlap reorder" not in combined_log
+
+
 # ------------------------------------------------------- host-first loading
 
 

@@ -12,14 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""enable_fsdp is process-wide; split-graph models (VAE) must not enter fullgraph overlap."""
+"""enable_overlap is process-wide; split-graph models (VAE) must not enter fullgraph overlap."""
 
 from __future__ import annotations
 
+import pytest
 import torch
 import torch.nn as nn
 
-from magi_compiler.config import CompileConfig, FSDPConfig
+from magi_compiler.config import CompileConfig, CudaGraphMode, FSDPConfig, OffloadConfig
 from magi_compiler.magi_backend import weight_transfer_pipeline
 from magi_compiler.magi_backend.magi_backend import MagiBackend
 from magi_compiler.passes.fsdp_overlap import FsdpOverlapReorder
@@ -43,7 +44,7 @@ def _apply_weight_transfer_pipeline(cfg: CompileConfig, monkeypatch) -> tuple[li
 
 
 def test_split_graph_skips_fsdp_overlap_when_graph_split_enabled(monkeypatch) -> None:
-    cfg = CompileConfig(fsdp_config=FSDPConfig(enable_fsdp=True))
+    cfg = CompileConfig(fsdp_config=FSDPConfig(enable_overlap=True))
     assert cfg.disable_graph_split is False
 
     lowered, inductor_config = _apply_weight_transfer_pipeline(cfg, monkeypatch)
@@ -53,9 +54,30 @@ def test_split_graph_skips_fsdp_overlap_when_graph_split_enabled(monkeypatch) ->
 
 
 def test_fullgraph_still_applies_fsdp_overlap(monkeypatch) -> None:
-    cfg = CompileConfig(disable_graph_split=True, fsdp_config=FSDPConfig(enable_fsdp=True))
+    cfg = CompileConfig(disable_graph_split=True, fsdp_config=FSDPConfig(enable_overlap=True))
 
     lowered, inductor_config = _apply_weight_transfer_pipeline(cfg, monkeypatch)
 
     assert len(lowered) == 1
     assert any(isinstance(p, FsdpOverlapReorder) for p in inductor_config[_PASSES_KEY])
+
+
+@pytest.mark.parametrize("graph_weight_offload", [False, True])
+def test_fullgraph_lowers_gathers_for_offload_without_overlap(monkeypatch, graph_weight_offload) -> None:
+    cfg = CompileConfig(
+        disable_graph_split=True,
+        cudagraph_mode=CudaGraphMode.NONE,
+        offload_config=OffloadConfig(graph_weight_offload=graph_weight_offload),
+    )
+    lowered, inductor_config = _apply_weight_transfer_pipeline(cfg, monkeypatch)
+
+    assert len(lowered) == graph_weight_offload
+    assert not any(isinstance(p, FsdpOverlapReorder) for p in inductor_config.get(_PASSES_KEY) or ())
+
+
+def test_an_unknown_fsdp_field_raises(monkeypatch) -> None:
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        FSDPConfig(not_a_field=True)
+    monkeypatch.setenv("MAGI_COMPILE_FSDP_CONFIG__NOT_A_FIELD", "1")
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        CompileConfig()
