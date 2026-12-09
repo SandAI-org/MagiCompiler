@@ -19,6 +19,7 @@ from torch._dynamo.utils import counters
 
 from magi_compiler import magi_compile
 from magi_compiler.config import CudaGraphMode
+from magi_compiler.magi_backend.magi_compiler_base import MagiCompileState
 from magi_compiler.passes.weight_offload import get_global_host_weight_store
 from magi_compiler.utils import compilation_counter
 
@@ -37,7 +38,8 @@ class TinyOffloadNet(nn.Module):
         return self.fc(x)
 
 
-def _patch_offload(cfg, *, fsdp: bool, cost_mode: str):
+def _patch_offload(cfg, *, fsdp: bool, cost_mode: str, aot: bool):
+    cfg.aot = aot
     cfg.offload_config.graph_weight_offload = True
     cfg.offload_config.offload_min_shard_mib = 0
     cfg.offload_config.offload_max_device_weight_mib = 4
@@ -49,12 +51,26 @@ def _patch_offload(cfg, *, fsdp: bool, cost_mode: str):
     return cfg
 
 
+def _record_aot_loads() -> list[bool]:
+    """Whether each AOT artifact load hit, appended as the states try them."""
+    loaded = []
+    load = MagiCompileState.load_aot_compile_artifacts
+
+    def recording_load(state):
+        loaded.append(bool(load(state)))
+        return loaded[-1]
+
+    MagiCompileState.load_aot_compile_artifacts = recording_load
+    return loaded
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
     parser.add_argument("--fsdp", action="store_true")
     parser.add_argument("--distributed", action="store_true", help="join the torchrun WORLD with an unsharded model")
     parser.add_argument("--cost-mode", choices=["profile_sync", "analytical"], default=None)
+    parser.add_argument("--aot", action="store_true")
     args = parser.parse_args()
     is_distributed = args.fsdp or args.distributed
     cost_mode = args.cost_mode or ("profile_sync" if args.fsdp else "analytical")
@@ -66,6 +82,7 @@ def main() -> None:
         # A plain single-GPU model: offload scheduling must not need a process group.
         assert not dist.is_initialized()
 
+    aot_loaded = _record_aot_loads()
     torch._dynamo.reset()
     torch.manual_seed(2026)
     weight = torch.randn(HIDDEN, HIDDEN, dtype=DTYPE)
@@ -84,7 +101,7 @@ def main() -> None:
     model = magi_compile(
         model,
         dynamic_arg_dims={"x": 0},
-        config_patch=partial(_patch_offload, fsdp=args.fsdp, cost_mode=cost_mode),
+        config_patch=partial(_patch_offload, fsdp=args.fsdp, cost_mode=cost_mode, aot=args.aot),
         model_tag="offload_cache",
     )
     model.to_empty(device=DEVICE)
@@ -114,6 +131,7 @@ def main() -> None:
         "autograd_cache_hits": counters["aot_autograd"]["autograd_cache_hit"],
         "inductor_compiles": compilation_counter.num_inductor_compiles,
         "artifacts_saved": compilation_counter.num_compiled_artifacts_saved,
+        "aot_loaded": any(aot_loaded),
     }
     output_path = Path(args.output)
     if is_distributed:

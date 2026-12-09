@@ -47,8 +47,8 @@ class MagiSerializableFunction(SerializableCallable):
     disk. There's no need to wrap around the compiled function if we don't want
     to serialize them in particular cases.
     Right now serialization for the custom backend is done via
-    serializing the Dynamo fx graph; compile inputs are re-derived from the
-    graph placeholders' ``example_value`` metadata on rebuild.
+    serializing the Dynamo fx graph; a loaded one rebuilds its backend on its
+    first call, from that call's inputs as dynamo hands them to a fresh compile.
 
     Deliberately does NOT hold the example inputs dynamo hands the backend:
     those are the REAL first-call input tensors, and this object lives in the
@@ -72,6 +72,8 @@ class MagiSerializableFunction(SerializableCallable):
         self.optimized_call = optimized_call
 
     def __call__(self, *args, **kwargs):
+        if self.optimized_call is None:
+            self.rebuild_backend(args)
         return self.optimized_call(*args, **kwargs)
 
     # ───────────────────────────────────────────────────────────────
@@ -108,12 +110,7 @@ class MagiSerializableFunction(SerializableCallable):
 
     @classmethod
     def deserialize_compile_artifacts(cls, data: bytes) -> MagiSerializableFunction:
-        """Deserialize compile artifacts and rebuild the backend eagerly.
-
-        Unpickles the graph, inputs, and config, then calls
-        :meth:`rebuild_backend` to recompile the MagiBackend so the
-        returned ``MagiSerializableFunction`` is immediately callable.
-        """
+        """Deserialize compile artifacts; the backend is rebuilt on the first call."""
         from torch._subclasses import FakeTensorMode
         from torch.fx._graph_pickler import GraphPickler, _NodePickleData
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
@@ -147,35 +144,31 @@ class MagiSerializableFunction(SerializableCallable):
             compile_config = get_compile_config()
         state["compile_config"] = compile_config
 
-        fn = cls(**state, optimized_call=None)
-        fn.rebuild_backend()
-        return fn
+        return cls(**state, optimized_call=None)
 
-    def rebuild_backend(self) -> None:
-        """Recompile the MagiBackend from deserialized state.
+    def rebuild_backend(self, args: tuple) -> None:
+        """Recompile the MagiBackend from deserialized state on the first call's ``args``.
 
-        Reconstructs ``CompileContext`` and ``MagiBackend`` from this object's
-        attributes, runs graph splitting and inductor compilation, and
-        populates ``self.optimized_call``.
+        The backend sees the live inputs as in a fresh compile: graph weight offload finds a weight's host
+        slot by its live tensor, which the placeholders' FakeTensors are not. The placeholders' metadata still
+        gives the fake mode and which dims are dynamic.
         """
         from torch._guards import TracingContext, detect_fake_mode, tracing
 
         from magi_compiler.magi_backend import MagiBackend
         from magi_compiler.utils import OrderedSet
 
-        # Compile inputs come entirely from the graph placeholders' metadata:
-        # FakeTensors for tensor inputs, SymInts/scalars for the rest. Missing
-        # metadata would silently miscompile downstream, so fail loudly instead.
+        # Missing placeholder metadata would silently miscompile downstream, so fail loudly instead.
         placeholders = [node for node in self.graph_module.graph.nodes if node.op == "placeholder"]
-        compile_inputs = [node.meta.get("example_value") for node in placeholders]
-        missing = [node.name for node, val in zip(placeholders, compile_inputs) if val is None]
+        example_values = [node.meta.get("example_value") for node in placeholders]
+        missing = [node.name for node, val in zip(placeholders, example_values) if val is None]
         if missing:
             raise RuntimeError(
                 f"AOT rebuild: {len(missing)} graph placeholder(s) lack example_value metadata "
                 f"(e.g. {missing[:5]}); cannot reconstruct compile inputs for model_tag={self.model_tag}"
             )
 
-        fake_mode = detect_fake_mode(compile_inputs)
+        fake_mode = detect_fake_mode(example_values)
         magi_backend = MagiBackend(
             self.compile_config,
             model_tag=self.model_tag,
@@ -184,7 +177,7 @@ class MagiSerializableFunction(SerializableCallable):
         )
 
         with tracing(TracingContext(fake_mode)):
-            msf = magi_backend(self.graph_module, compile_inputs)
+            msf = magi_backend(self.graph_module, list(args))
 
         self.optimized_call = msf.optimized_call
         magi_logger.info("AOT deserialize: backend rebuilt for model_tag=%s", self.model_tag)

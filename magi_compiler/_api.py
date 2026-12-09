@@ -283,12 +283,6 @@ def _magi_compile_bound_method(
                 f"backend inserts magi::h2d_load. Got compile_mode={conf.compile_mode.value}. "
                 "TORCH_COMPILE and NONE skip that rewrite and would read the empty stand-in."
             )
-        if conf.aot:
-            raise ValueError(
-                "offload_config.graph_weight_offload does not support aot=True: AOT artifacts keep "
-                "magi::h2d_load's process-local host slot integers but not the weight identity needed "
-                "to remap them, so a replay could load another weight."
-            )
         if not conf.disable_graph_split:
             raise ValueError(
                 "offload_config.graph_weight_offload requires disable_graph_split=True: the residency "

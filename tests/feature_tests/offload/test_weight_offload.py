@@ -1738,24 +1738,6 @@ def test_a_meta_built_module_called_before_its_handoff_is_rejected():
         module(torch.randn(8, 64, device="cuda"))
 
 
-def test_graph_weight_offload_refuses_aot_before_parking_anything():
-    """AOT replay cannot remap baked host slots, so the combination must fail at compile setup."""
-    from magi_compiler import magi_compile
-    from magi_compiler.config import CompileMode
-    from magi_compiler.passes.weight_offload.weight_lifecycle import get_offload_state
-
-    def patch(cfg):
-        cfg.compile_mode = CompileMode.MAGI_COMPILE
-        cfg.aot = True
-        cfg.offload_config.graph_weight_offload = True
-        return cfg
-
-    module = _CompiledWeightModule(rows=256, cols=64)
-    with pytest.raises(ValueError, match="does not support aot=True"):
-        magi_compile(module, config_patch=patch, dynamic_arg_dims={"x": 0})
-    assert get_offload_state(module) is None
-
-
 def test_graph_weight_offload_refuses_split_graphs_before_parking_anything():
     """Each piecewise subgraph spends the residency budget again, so a split compile must fail at setup."""
     from magi_compiler import magi_compile

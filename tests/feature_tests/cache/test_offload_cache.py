@@ -425,6 +425,27 @@ def test_bind_miss_raises_when_assert_cache_hit(tmp_path: Path, baked_index: boo
 
 
 @requires_cuda
+def test_aot_replay_offloads_like_its_compile(tmp_path: Path):
+    """An AOT replay skips Dynamo, yet finds each weight's host slot from the live weights as its compile did."""
+    helper_path = Path(__file__).parent / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
+    env = {**os.environ, "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache")}
+    reports = []
+    for name in ("compile", "replay"):
+        report_path = tmp_path / f"{name}.json"
+        result = subprocess.run(
+            [sys.executable, str(helper_path), "--aot", "--output", str(report_path)], env=env, capture_output=True, text=True
+        )
+        assert result.returncode == 0, f"{name} failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        reports.append(json.loads(report_path.read_text()))
+
+    compiled, replayed = reports
+    assert not compiled["aot_loaded"] and replayed["aot_loaded"]
+    assert compiled["resident_bytes"] > 0
+    for key in ("sum", "weight_count", "resident_bytes"):
+        assert replayed[key] == compiled[key], key
+
+
+@requires_cuda
 @pytest.mark.parametrize("sidecar_failure", [None, "missing", "mismatch"])
 def test_offload_cache_reuse_across_processes(tmp_path: Path, sidecar_failure: str | None):
     """A sidecar miss must rebuild residency despite warm Torch caches, then allow artifact replay."""
