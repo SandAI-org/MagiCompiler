@@ -1,0 +1,91 @@
+# Copyright (c) 2026 SandAI. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Verify FX-order H2D load placement for the eager backend on synthetic layer chains."""
+
+import torch
+import torch.fx as fx
+
+from magi_compiler.passes.weight_offload import hoist_h2d_loads_in_fx
+from magi_compiler.passes.weight_offload.runtime.h2d_op import H2D_LOAD
+
+_WAIT = torch.ops._c10d_functional.wait_tensor.default
+_MM = torch.ops.aten.mm.default
+_T = torch.ops.aten.t.default
+_WEIGHT_BYTES = 4 * 4 * 4
+
+
+def _meta():
+    return torch.empty(4, 4, device="meta")
+
+
+def _call(graph: fx.Graph, target, args, example_value) -> fx.Node:
+    node = graph.call_function(target, args)
+    node.meta["example_value"] = example_value
+    return node
+
+
+def _layer_chain(num_layers: int, *, reread_first_weight_view: bool = False) -> fx.GraphModule:
+    """``x @ w0 @ w1 ...`` with each load right above its reader, as ``insert_h2d_loads`` leaves it."""
+    graph = fx.Graph()
+    hidden = graph.placeholder("x")
+    weights = [graph.placeholder(f"w{slot}") for slot in range(num_layers)]
+    first_weight_view = None
+    for slot, weight in enumerate(weights):
+        loaded = _meta()
+        wait = _call(graph, _WAIT, (_call(graph, H2D_LOAD, (weight, slot), loaded),), loaded)
+        if slot == 0 and reread_first_weight_view:
+            wait = first_weight_view = _call(graph, _T, (wait,), loaded.t())
+        hidden = _call(graph, _MM, (hidden, wait), _meta())
+    if first_weight_view is not None:
+        hidden = _call(graph, _MM, (hidden, first_weight_view), _meta())
+    graph.output(hidden)
+    return fx.GraphModule(torch.nn.Module(), graph)
+
+
+def _op_order(graph_module: fx.GraphModule) -> list[str]:
+    def label(node: fx.Node) -> str:
+        if node.target is H2D_LOAD:
+            return f"load{node.args[1]}"
+        if node.target is _WAIT:
+            return f"wait{node.args[0].args[1]}"
+        return "t" if node.target is _T else "mm"
+
+    return [label(node) for node in graph_module.graph.nodes if node.op == "call_function"]
+
+
+def test_loads_launch_at_the_top_in_fifo_order_and_waits_stay_put():
+    graph_module = _layer_chain(3)
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=2**20)
+    assert _op_order(graph_module) == ["load0", "load1", "load2", "wait0", "mm", "wait1", "mm", "wait2", "mm"]
+
+
+def test_default_budget_keeps_one_load_ahead():
+    graph_module = _layer_chain(3)
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=0)
+    assert _op_order(graph_module) == ["load0", "load1", "wait0", "mm", "load2", "wait1", "mm", "wait2", "mm"]
+
+
+def test_budget_at_the_unhoisted_peak_leaves_loads_in_place():
+    graph_module = _layer_chain(3)
+    expected_order = _op_order(graph_module)
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=_WEIGHT_BYTES)
+    assert _op_order(graph_module) == expected_order
+
+
+def test_a_view_read_later_keeps_its_weight_in_flight():
+    graph_module = _layer_chain(3, reread_first_weight_view=True)
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=2 * _WEIGHT_BYTES)
+    # w0 stays alive through its view until the last mm, so w2 must wait for w1's buffer.
+    assert _op_order(graph_module) == ["load0", "load1", "wait0", "t", "mm", "wait1", "mm", "load2", "wait2", "mm", "mm"]
