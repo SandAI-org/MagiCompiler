@@ -69,9 +69,9 @@ def test_fullgraph_lowers_gathers_without_overlap(monkeypatch) -> None:
     assert not any(isinstance(p, FsdpOverlapReorder) for p in inductor_config.get(_PASSES_KEY) or ())
 
 
-def test_renamed_enable_fsdp_raises(monkeypatch) -> None:
-    with pytest.raises(ValueError, match="renamed enable_overlap"):
-        FSDPConfig(enable_fsdp=True)
-    monkeypatch.setenv("MAGI_COMPILE_FSDP_CONFIG__ENABLE_FSDP", "1")
-    with pytest.raises(ValueError, match="renamed enable_overlap"):
+def test_an_unknown_fsdp_field_raises(monkeypatch) -> None:
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        FSDPConfig(not_a_field=True)
+    monkeypatch.setenv("MAGI_COMPILE_FSDP_CONFIG__NOT_A_FIELD", "1")
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
         CompileConfig()
