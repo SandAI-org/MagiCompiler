@@ -15,7 +15,7 @@
 """torchrun helper for test_dtensor_cache_save.py.
 
 Compiles a small SimpleFSDP-sharded MLP (torchtitan ``data_parallel(mode="fully_shard",
-ac_mode="full")``, the same call athena's SimpleFSDP builder makes) with ``magi_compile``
+ac_mode="full")``, the usual SimpleFSDP wrapping) with ``magi_compile``
 and runs one inference forward under ``torch.no_grad()``.
 
 Each rank writes ``<output-dir>/rank<r>.json``:

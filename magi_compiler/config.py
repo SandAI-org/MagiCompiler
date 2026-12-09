@@ -62,11 +62,12 @@ class PassConfig(BaseModel):
     # TODO: Add no-op elimination pass.
     # TODO: Add sequence parallelism pass and async TP pass.
     # TODO: Add Ulysses overlap pass.
-    enable_sage_attn: bool = Field(
-        False,
+    custom_op_replacements: dict[str, str] = Field(
+        default_factory=dict,
         description=(
-            "Whether to replace flash attention with sage attention. "
-            "Env var: MAGI_COMPILE_PASS_CONFIG__ENABLE_SAGE_ATTN (1/0/true/false)."
+            "Custom ops to retarget on the full graph before splitting, as {source: target} qualified op names, "
+            'e.g. {"mylib::flash_attn": "mylib::sage_attn"}. Each target must take the same arguments as its source. '
+            "Env var: MAGI_COMPILE_PASS_CONFIG__CUSTOM_OP_REPLACEMENTS (a JSON object)."
         ),
     )
     enable_conv_channels_last: bool = Field(
@@ -98,7 +99,7 @@ class PassConfig(BaseModel):
         description=(
             "max_tiles the ND-tiling workaround sets. 2 (default) is safe: Inductor's Grid2D "
             "folds a y-grid overflow into z. 3 is experimental -- Grid3D has no z-overflow "
-            "handling, so a conv-heavy dynamic-shape graph (turbo VAE at 1080p) can exceed "
+            "handling, so a conv-heavy dynamic-shape graph (e.g. 3D convolutions at 1080p) can exceed "
             "CUDA's 65535 z-grid limit. "
             "Env var: MAGI_COMPILE_PASS_CONFIG__ND_TILING_MAX_TILES."
         ),
@@ -301,7 +302,7 @@ class FSDPConfig(BaseModel):
             "(bucket_mode), "
             "and install the latest-safe-launch reorder pass that hoists each all-gather launch just far "
             "enough upstream for compute to hide it. Requires cudagraph_mode=NONE. Applies only to graphs compiled "
-            "with disable_graph_split=True; split-graph compiles that share this flag (e.g. a VAE) skip it."
+            "with disable_graph_split=True; split-graph compiles that share this flag skip it."
         ),
     )
     bucket_mode: Literal["none", "auto"] = Field(

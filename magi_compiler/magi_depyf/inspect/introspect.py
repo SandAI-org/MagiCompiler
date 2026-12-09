@@ -375,12 +375,12 @@ class Introspector:
         """Detect cudagraph wrapping mode from the split graph structure.
 
         - FULL:      split_gm itself is a cudagraph wrapper (not a GraphModule),
-                     with __qualname__ containing 'Athena_CUDAGraph_full'.
+                     with __qualname__ containing 'MagiCompiler_CUDAGraph_full'.
         - PIECEWISE: split_gm is a GraphModule, but its __dict__ submodules are
-                     cudagraph wrappers with __qualname__ 'Athena_CUDAGraph_piecewise'.
+                     cudagraph wrappers with __qualname__ 'MagiCompiler_CUDAGraph_piecewise'.
         - NONE:      no cudagraph wrapping detected.
         """
-        _CG_PREFIX = "Athena_CUDAGraph_"
+        from magi_compiler.magi_backend.cuda_graph_mgr import CUDAGRAPH_QUALNAME_PREFIX as _CG_PREFIX
 
         qualname = getattr(split_gm, "__qualname__", "") or ""
         if qualname.startswith(f"{_CG_PREFIX}full"):
