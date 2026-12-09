@@ -46,6 +46,7 @@ from magi_compiler.passes.weight_offload import (
     RouteCollectivesToLinkStream,
     bind_host_slots_to_graph,
     get_global_host_weight_store,
+    hoist_h2d_loads_in_fx,
     insert_h2d_loads,
 )
 from magi_compiler.profiling import ProfilingRuntimeEstimator
@@ -240,6 +241,7 @@ class WeightTransferPipeline:
         transfer_link_sharing: str,
         cudagraph_mode: CudaGraphMode,
         disable_graph_split: bool,
+        backend: str = "inductor",
     ) -> None:
         if fsdp_config.enable_fsdp and not disable_graph_split:
             # enable_fsdp is process-wide: split-graph models (e.g. a VAE beside an FSDP DiT)
@@ -249,6 +251,7 @@ class WeightTransferPipeline:
         self._fsdp_config = fsdp_config
         self._offload_config = offload_config
         self._transfer_link_sharing = transfer_link_sharing
+        self._backend = backend
         # The compile-cache verdict must be OR-ed over WORLD exactly when this holds.
         self.compiles_in_rank_lockstep = _compiles_in_rank_lockstep(fsdp_config=fsdp_config, offload_config=offload_config)
 
@@ -297,4 +300,7 @@ class WeightTransferPipeline:
         if bound_weight_count == 0:
             return False
         insert_h2d_loads(graph)
+        if self._backend == "eager":
+            # The eager backend runs this FX order as is; Inductor's H2dLoadReorder never sees it.
+            hoist_h2d_loads_in_fx(graph, _mib_to_bytes(self._offload_config.offload_max_device_weight_mib))
         return True
