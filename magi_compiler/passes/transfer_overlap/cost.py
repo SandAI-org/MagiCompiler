@@ -32,7 +32,7 @@ def default_runtime_ns_fn():
     return estimate_op_runtime
 
 
-class CostView:
+class SnodeCostView:
     """Nonnegative nanoseconds per snode; cost-query errors propagate."""
 
     def __init__(self, runtime_ns_fn) -> None:

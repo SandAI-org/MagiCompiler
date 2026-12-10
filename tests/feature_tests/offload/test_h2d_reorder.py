@@ -23,8 +23,9 @@ import pytest
 import torch
 from torch._inductor import ir
 
-from magi_compiler.passes.transfer_overlap import CostView, SnodeGraph, memory, scheduler
+from magi_compiler.passes.transfer_overlap import SnodeCostView, memory, scheduler
 from magi_compiler.passes.weight_offload.schedule.h2d_reorder import H2dLoadCallState, H2dLoadReorder, H2dLoadTask
+from magi_compiler.passes.weight_offload.schedule.h2d_snode import SnodeH2dLoadGraph
 
 BYTES_PER_MIB = 1 << 20
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="promotion moves real bytes")
@@ -134,7 +135,7 @@ def _reordered_node_names(
     max_resident_bytes=0,
     max_inflight_bytes=0,
     weight_budget_bytes=0,
-    bus_utilization=0.9,
+    link_utilization=0.9,
 ):
     """Run the pass; bandwidth is bytes/ns, i.e. GB/s.
 
@@ -149,7 +150,7 @@ def _reordered_node_names(
         max_resident_bytes=max_resident_bytes,
         max_inflight_bytes=max_inflight_bytes,
         weight_budget_bytes=weight_budget_bytes,
-        bus_utilization=bus_utilization,
+        link_utilization=link_utilization,
         runtime_ns_fn=lambda s: s.runtime_ns,
     )
     return [s.name for s in reorder_pass(order)]
@@ -193,19 +194,19 @@ def test_two_loads_do_not_spend_the_same_compute():
         _wait_node("w1", "ld1"),
         _compute_node("user", 1e6, deps=["w0", "w1"]),
     ]
-    graph = SnodeGraph(order)
-    p = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, max_inflight_bytes=12 * BYTES_PER_MIB)
-    cost = CostView(lambda s: s.runtime_ns)
+    graph = SnodeH2dLoadGraph(order)
+    reorder = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, max_inflight_bytes=12 * BYTES_PER_MIB)
+    cost = SnodeCostView(lambda s: s.runtime_ns)
     call_state = H2dLoadCallState()
-    tasks = p.build_transfer_tasks(graph=graph, cost=cost, call_state=call_state)
-    p.assign_launch_indices(graph=graph, cost=cost, tasks=tasks, call_state=call_state)
+    tasks = reorder.build_transfer_tasks(graph=graph, cost=cost, call_state=call_state)
+    reorder.assign_launch_indices(graph=graph, cost=cost, tasks=tasks, call_state=call_state)
     schedule_result = call_state.load_schedule.schedule_result
-    unhidden_ns_by_anchor = schedule_result.unhidden_ns_by_anchor
+    exposed_ns_by_anchor = schedule_result.exposed_ns_by_anchor
 
     assert len(tasks) == 2
     assert [task.required_overlap_ns for task in tasks] == pytest.approx([629145.6, 629145.6])
-    assert unhidden_ns_by_anchor[tasks[0].anchor] == 0
-    assert unhidden_ns_by_anchor[tasks[1].anchor] == pytest.approx(258291.2), "the shared bus cannot hide 1.258 ms in 1 ms"
+    assert exposed_ns_by_anchor[tasks[0].anchor] == 0
+    assert exposed_ns_by_anchor[tasks[1].anchor] == pytest.approx(258291.2), "the shared bus cannot hide 1.258 ms in 1 ms"
     assert not schedule_result.inflight_budget_limited_anchors, "both buffers fit; the shortage is on the bus"
 
     out = _reordered_node_names(order, max_inflight_bytes=12 * BYTES_PER_MIB)
@@ -295,11 +296,11 @@ def test_inflight_budget_preserves_the_unhoisted_floor(configured_mib, expected_
     All three budgets let both transfers use the nearest sufficient kernel.
     """
     order = _two_conflicting_loads()
-    p = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
-    tasks = p.build_transfer_tasks(
-        graph=SnodeGraph(order), cost=CostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState()
+    reorder = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
+    tasks = reorder.build_transfer_tasks(
+        graph=SnodeH2dLoadGraph(order), cost=SnodeCostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState()
     )
-    assert p._effective_inflight_budget_bytes(tasks) == expected_mib * BYTES_PER_MIB
+    assert reorder._effective_inflight_budget_bytes(tasks) == expected_mib * BYTES_PER_MIB
 
     out = _reordered_node_names(order, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
     assert out.index("ld0") < out.index("w0") and out.index("ld1") < out.index("w1")
@@ -446,10 +447,10 @@ def test_device_weight_budget_reserves_inflight_room_before_residency():
 def test_last_user_is_the_consumer_not_the_wait():
     """The wait is only the floor; last_user is whoever still reads the bytes."""
     order = [_compute_node("c0", 5e6), _load_node("ld", 4), _wait_node("w", "ld"), _compute_node("matmul", 1e6, deps=["w"])]
-    graph = SnodeGraph(order)
+    graph = SnodeH2dLoadGraph(order)
     tasks = H2dLoadReorder(
         bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, runtime_ns_fn=lambda s: s.runtime_ns
-    ).build_transfer_tasks(graph=graph, cost=CostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState())
+    ).build_transfer_tasks(graph=graph, cost=SnodeCostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState())
     assert len(tasks) == 1
     assert tasks[0].deadline_index == graph.original_index_by_node[order[2]]
     assert tasks[0].last_user_index == graph.original_index_by_node[order[3]]
@@ -901,8 +902,8 @@ def test_search_resident_weights_brackets_below_one_256th_on_compute_rich_graphs
         order.append(_load_node(f"l{i}", 8, slot=i))
         order.append(_wait_node(f"w{i}", f"l{i}"))
         order.append(_compute_node(f"u{i}", 0.0, deps=[f"w{i}"]))
-    graph = SnodeGraph(order)
-    cost = CostView(lambda s: s.runtime_ns)
+    graph = SnodeH2dLoadGraph(order)
+    cost = SnodeCostView(lambda s: s.runtime_ns)
     reorder = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, runtime_ns_fn=lambda s: s.runtime_ns)
     tasks = reorder.build_transfer_tasks(graph=graph, cost=cost, call_state=H2dLoadCallState())
     compute_prefix_ns = cost.compute_prefix_ns(graph.order)

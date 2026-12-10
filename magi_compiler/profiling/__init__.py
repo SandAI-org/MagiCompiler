@@ -19,10 +19,10 @@ from .materialize_inputs import (
     op_has_internal_collective,
     register_materialize_inputs,
 )
-from .runtime_estimator import ProfilingRuntimeEstimator
+from .runtime_estimator import SnodeProfilingRuntimeEstimator
 
 __all__ = [
-    "ProfilingRuntimeEstimator",
+    "SnodeProfilingRuntimeEstimator",
     "register_materialize_inputs",
     "get_materialize_inputs_hook",
     "op_has_internal_collective",

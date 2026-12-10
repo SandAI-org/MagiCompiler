@@ -42,7 +42,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 
 from magi_compiler.passes.snode_cost import SnodeCostTable
 from magi_compiler.passes.snode_utils import weight_gathers
-from magi_compiler.passes.transfer_overlap import CostView, SnodeGraph, rank_sync
+from magi_compiler.passes.transfer_overlap import SnodeCostView, SnodeGraph, rank_sync
 from magi_compiler.passes.transfer_overlap.cost import default_runtime_ns_fn
 from magi_compiler.passes.weight_offload.node_meta import is_host_offloaded
 from magi_compiler.utils import magi_logger
@@ -177,7 +177,7 @@ class FsdpAutoBucket:
         order = list(snodes)
         candidates = self._collect_candidates(order)
         world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-        cost = CostView(self._runtime_ns_fn)
+        cost = SnodeCostView(self._runtime_ns_fn)
         sync_group, skeleton_nodes = None, []
         if world_size > 1:
             # Every rank joins negotiation, including ranks with no candidates.
@@ -304,7 +304,7 @@ class FsdpAutoBucket:
         return (info.transport, info.group_name, info.world_size)
 
     def _fit_bucket_params(
-        self, candidates: list[GatherCandidate], cost: CostView
+        self, candidates: list[GatherCandidate], cost: SnodeCostView
     ) -> dict[tuple[str, str, int], BucketPlanParams]:
         # Fit each transport and process group separately; their costs differ.
         samples_by_cost_model: dict[tuple[str, str, int], list[tuple[float, float]]] = {}
@@ -329,7 +329,7 @@ class FsdpAutoBucket:
         return params_by_cost_model
 
     def _plan_local_buckets(
-        self, order: list[BaseSchedulerNode], candidates: list[GatherCandidate], cost: CostView
+        self, order: list[BaseSchedulerNode], candidates: list[GatherCandidate], cost: SnodeCostView
     ) -> tuple[list[list[GatherCandidate]], dict[tuple[str, str, int], BucketPlanParams]]:
         graph = SnodeGraph(order)
         params_by_cost_model = self._fit_bucket_params(candidates, cost)

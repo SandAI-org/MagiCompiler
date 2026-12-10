@@ -36,7 +36,7 @@ import torch._inductor.config as inductor_config
 import torch.distributed as dist
 from torch._inductor.utils import contains_collective
 
-from magi_compiler.profiling import ProfilingRuntimeEstimator
+from magi_compiler.profiling import SnodeProfilingRuntimeEstimator
 
 _ALL_TO_ALL_OP = torch.ops._c10d_functional.all_to_all_single.default
 _WAIT_TENSOR_OP = torch.ops._c10d_functional.wait_tensor.default
@@ -95,7 +95,7 @@ def main() -> None:
     collective_snodes = _capture_collective_snodes(two_exchanges, x)
     assert len(collective_snodes) == 2, f"expected two all-to-all snodes, got {len(collective_snodes)}"
 
-    estimator = ProfilingRuntimeEstimator(sync_across_ranks=True)
+    estimator = SnodeProfilingRuntimeEstimator(sync_across_ranks=True)
     for snode in collective_snodes:
         estimator(snode)
     exchange_index_by_key = {
