@@ -22,7 +22,7 @@ cross them (see ``SnodeGraph.earliest_legal_index``).
 
 ``TransferGraph`` is what ``OverlapPass.run`` asks: ``SnodeGraph`` answers it for
 Inductor's scheduler nodes, ``EagerGraph`` for an eager FX piece Inductor never lowers.
-Both derive the dependency walks from a few per-node primitives in ``NodeGraph``.
+Both derive the dependency walks from a few per-node primitives in ``DependencyGraph``.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ class TransferGraph(Protocol):
         """Make ``new_order`` the order the graph runs in."""
 
 
-class NodeGraph:
+class DependencyGraph:
     """What ``SnodeGraph`` and ``EagerGraph`` answer the same way, from a few per-node primitives.
 
     A subclass sets ``order``, ``original_index_by_node`` and ``first_movable_index``,
@@ -210,7 +210,7 @@ class NodeGraph:
         return classified_users
 
 
-class SnodeGraph(NodeGraph):
+class SnodeGraph(DependencyGraph):
     """``order`` plus the maps every overlap pass would otherwise rebuild."""
 
     def __init__(self, order: list[BaseSchedulerNode]) -> None:
@@ -256,7 +256,7 @@ class SnodeGraph(NodeGraph):
         return max(self.original_index_by_node[node] for node in readers.difference(moving_nodes) | set(waits))
 
 
-class EagerGraph(NodeGraph):
+class EagerGraph(DependencyGraph):
     """``SnodeGraph`` for an eager FX piece; committing an order relinks its nodes and recompiles it."""
 
     def __init__(self, graph_module: fx.GraphModule, order: list[fx.Node] | None = None) -> None:
