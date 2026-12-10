@@ -397,7 +397,6 @@ class InductorStandaloneAdaptor(CompilerInterface):
         from magi_compiler.config import CompileConfig
 
         self.compile_config: CompileConfig = compile_config
-        self._restart_analysis_counts: dict[str, int] = {}
         self._last_output_strides: list[tuple[int, ...] | None] | None = None
 
     @property
@@ -470,8 +469,6 @@ class InductorStandaloneAdaptor(CompilerInterface):
                     graph, example_inputs, dynamic_shapes=dynamic_shapes, options={"config_patches": current_config}
                 )
         except torch._dynamo.exc.RestartAnalysis as e:
-            if key is not None:
-                self._restart_analysis_counts[key] = self._restart_analysis_counts.get(key, 0) + 1
             magi_logger.info(
                 "standalone_compile raised RestartAnalysis: type=%s key=%s runtime_shape=%s "
                 "restart_reason=%s placeholder_count=%s example_input_count=%s",
@@ -493,13 +490,12 @@ class InductorStandaloneAdaptor(CompilerInterface):
         # _nonce_autograd_cache_key_on_keying_failure() does the same for graphs that still cannot
         # be keyed, e.g. those with SimpleFSDP DTensor params.
         assert key is not None
-        restart_analysis_count = self._restart_analysis_counts.get(key, 0)
         if hasattr(self, "cache_dir") and self.cache_dir is not None:
             try:
                 path: Path = self.cache_dir / key
                 compiled_graph.save(path=path.as_posix(), format="unpacked")
                 compilation_counter.num_compiled_artifacts_saved += 1
-                return compiled_graph, CacheHandle(key, path.as_posix(), restart_analysis_count)
+                return compiled_graph, CacheHandle(key, path.as_posix())
             except Exception as e:
                 magi_logger.warning("Failed to save compiled artifact for key '%s', skipping cache: %s", key, e)
 

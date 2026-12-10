@@ -19,7 +19,6 @@ import dataclasses
 class CacheHandle:
     key: str | None
     path: str
-    restart_analysis_count: int = 0
 
 
 @dataclasses.dataclass(frozen=True)

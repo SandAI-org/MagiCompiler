@@ -302,7 +302,7 @@ def test_bind_miss_drops_compile_indices(tmp_path: Path):
 
     slot, _ = _park_test_weight()
     compiler_manager = _make_offload_manager(tmp_path)
-    compiler_manager.cache[CacheEntry(None, 0, "inductor_standalone")] = CacheHandle("k", str(tmp_path), 0)
+    compiler_manager.cache[CacheEntry(None, 0, "inductor_standalone")] = CacheHandle("k", str(tmp_path))
     compiler_manager.bind_offload_cache(_make_slot_tagged_graph(slot), sync_across_ranks=False)
 
     assert compiler_manager.cache == {}
@@ -327,7 +327,7 @@ def test_bind_hit_keeps_compile_indices(tmp_path: Path):
     }
     compiler_manager = _make_offload_manager(tmp_path)
     entry = CacheEntry(None, 0, "inductor_standalone")
-    compiler_manager.cache[entry] = CacheHandle("k", str(tmp_path), 0)
+    compiler_manager.cache[entry] = CacheHandle("k", str(tmp_path))
     compiler_manager.offload_cache.host_slots_path.write_text(repr(sidecar))
     compiler_manager.bind_offload_cache(_make_slot_tagged_graph(slot), sync_across_ranks=False)
 
@@ -357,7 +357,7 @@ def test_replay_does_not_store_a_mixed_slot_artifact(tmp_path: Path):
     assert not compiler_manager.offload_cache.can_store_artifact()
 
     stored = compiler_manager._maybe_store_cache_entry(
-        CacheEntry(None, 0, "inductor_standalone"), CacheHandle("k", str(tmp_path), 0), None, "k"
+        CacheEntry(None, 0, "inductor_standalone"), CacheHandle("k", str(tmp_path)), None, "k"
     )
     assert stored is False
     assert compiler_manager.cache == {}

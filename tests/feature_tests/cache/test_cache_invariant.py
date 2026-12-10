@@ -134,8 +134,7 @@ def test_reinit_without_indices_clears_memory(tmp_path: Path) -> None:
     # Simulate a ghost handle left from a partial first compilation.
     bogus = cache_dir / "artifact_shape_None_subgraph_0"
     entry = CacheEntry(None, 0, "inductor_standalone")
-    cm.cache[entry] = CacheHandle("artifact_shape_None_subgraph_0", str(bogus), 1)
-    cm._remaining_restart_skips[0] = 1
+    cm.cache[entry] = CacheHandle("artifact_shape_None_subgraph_0", str(bogus))
 
     assert not (cache_dir / "subgraph_indices.py").exists(), "precondition: no index file"
 
@@ -143,4 +142,3 @@ def test_reinit_without_indices_clears_memory(tmp_path: Path) -> None:
     cm.initialize_cache(cache_dir)
 
     assert entry not in cm.cache, "ghost handle must be cleared on re-init"
-    assert 0 not in cm._remaining_restart_skips, "restart skips must be cleared when no index"

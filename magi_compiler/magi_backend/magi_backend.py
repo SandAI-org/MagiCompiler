@@ -110,10 +110,6 @@ class CompilerManager:
 
     def __init__(self, compile_config: CompileConfig):
         self.cache: dict[CacheEntry, CacheHandle] = dict()
-        self._remaining_restart_skips: dict[int, int] = {}
-        # A trace seeded with the floats its cache recorded is already the graph their restarts produce: its
-        # artifacts load directly instead of after replaying those restarts.
-        self.graph_is_final = False
         self.compile_config = compile_config
         self.compiler = make_compiler(compile_config)
         self.disable_cache = compile_config.disable_cache
@@ -124,9 +120,7 @@ class CompilerManager:
         return self.compiler.hash
 
     @contextmanager
-    def compile_context(
-        self, runtime_shape: int | None = None, graph_index: int | None = None, expect_restart_analysis: bool = False
-    ):
+    def compile_context(self, runtime_shape: int | None = None, graph_index: int | None = None):
         """Provide compilation context for the duration of compilation to set
         any torch global properties we want to scope to a single Inductor
         compilation (e.g. pass context)."""
@@ -142,7 +136,7 @@ class CompilerManager:
         with (
             torch_cache_context,
             observe_lifecycle_context("pass_context", runtime_shape=runtime_shape, subgraph_index=graph_index),
-            pass_context(runtime_shape, graph_index, expect_restart_analysis),
+            pass_context(runtime_shape, graph_index),
         ):
             yield
 
@@ -183,10 +177,6 @@ class CompilerManager:
                     cache_entry = CacheEntry(*entry)
                     cache_handle = CacheHandle(*handle)
                     self.cache[cache_entry] = cache_handle
-        else:
-            # No persisted cache on disk -- clear any ghost restart-skip state
-            # left by a prior (incomplete) compilation in the same process.
-            self._remaining_restart_skips = {}
 
         self.compiler.initialize_cache(cache_dir=self.cache_dir)
 
@@ -194,10 +184,7 @@ class CompilerManager:
         if self.disable_cache:
             return
         # serialize to a literal-friendly dict
-        serializable = {
-            (e.runtime_shape, e.graph_index, e.backend_name): (h.key, h.path, h.restart_analysis_count)
-            for e, h in self.cache.items()
-        }
+        serializable = {(e.runtime_shape, e.graph_index, e.backend_name): (h.key, h.path) for e, h in self.cache.items()}
         printer = pprint.PrettyPrinter(indent=4)
         data = printer.pformat(serializable)
         with self.cache_file_path.open("w") as f:
@@ -219,7 +206,6 @@ class CompilerManager:
         reason = self.offload_cache.prepare_graph_replay(graph, sync_across_ranks=sync_across_ranks)
         if reason is not None:
             self.cache.clear()
-            self._remaining_restart_skips = {}
             if self.compile_config.assert_cache_hit:
                 raise RuntimeError(
                     f"MAGI_COMPILE_ASSERT_CACHE_HIT: {self._unbaked_cache_dir() or reason}. Re-bake the compile cache."
@@ -250,18 +236,6 @@ class CompilerManager:
         if not artifact_dir.exists():
             magi_logger.warning("Stale cache entry removed (artifact dir missing): %s", cache_handle.path)
             del self.cache[cache_entry]
-            return None
-
-        if cache_entry.graph_index not in self._remaining_restart_skips:
-            self._remaining_restart_skips[cache_entry.graph_index] = cache_handle.restart_analysis_count
-        remaining = self._remaining_restart_skips[cache_entry.graph_index]
-        if remaining > 0 and not self.graph_is_final:
-            remaining_after = remaining - 1
-            self._remaining_restart_skips[cache_entry.graph_index] = remaining_after
-            magi_logger.info(
-                "skip artifact load due to prior RestartAnalysis: "
-                f"{cache_handle.key=} {cache_entry.runtime_shape=} {cache_entry.graph_index=} {remaining_after=}"
-            )
             return None
 
         _print_with_shape_and_time(
@@ -296,7 +270,6 @@ class CompilerManager:
         if compiled_graph is not None:
             return compiled_graph
 
-        expect_restart_analysis = False
         if self.compile_config.assert_cache_hit:
             if cache_entry not in self.cache:
                 if unbaked := self._unbaked_cache_dir():
@@ -305,33 +278,19 @@ class CompilerManager:
                     f"MAGI_COMPILE_ASSERT_CACHE_HIT: cache miss for runtime_shape={runtime_shape} "
                     f"graph_index={graph_index}. The pre-baked compile cache does not cover this subgraph."
                 )
-            cache_handle = self.cache[cache_entry]
-            if cache_handle.restart_analysis_count == 0 or self.graph_is_final:
-                raise RuntimeError(
-                    f"MAGI_COMPILE_ASSERT_CACHE_HIT: cache load failed for runtime_shape={runtime_shape} "
-                    f"graph_index={graph_index}. Cache entry exists but artifact could not be loaded "
-                    f"(restart_analysis_count=0)."
-                )
-            # restart_analysis_count > 0 — restart-analysis replay in progress.
-            # Fall through to normal compile path: standalone_compile will trigger
-            # TensorifyScalarRestartAnalysis (same as bake), dynamo re-traces, and
-            # on retry load() succeeds (graph shape matches cached artifact).
-            expect_restart_analysis = True
+            raise RuntimeError(
+                f"MAGI_COMPILE_ASSERT_CACHE_HIT: cache load failed for runtime_shape={runtime_shape} "
+                f"graph_index={graph_index}. Cache entry exists but artifact could not be loaded."
+            )
 
         # Step2: Compile the graph
         key = f"artifact_shape_{runtime_shape}_subgraph_{graph_index}"
 
-        with self.compile_context(runtime_shape, graph_index, expect_restart_analysis):
+        with self.compile_context(runtime_shape, graph_index):
             compiled_graph, cache_handle = self.compiler.compile(
                 graph, example_inputs, inductor_compile_config, runtime_shape, key
             )
             assert compiled_graph is not None, "Failed to compile the graph"
-        if expect_restart_analysis:
-            # An Inductor cache hit skips the post-grad passes, so the PostGradPassManager check never ran.
-            raise RuntimeError(
-                f"MAGI_COMPILE_ASSERT_CACHE_HIT: expected a restart-analysis replay for runtime_shape={runtime_shape} "
-                f"graph_index={graph_index} but the compile returned without restarting."
-            )
 
         # Step3: Store the artifact in the cache
         self._maybe_store_cache_entry(cache_entry, cache_handle, runtime_shape, key)
@@ -719,21 +678,19 @@ class MagiBackend:
 
     def _check_seeded_float_specializations(self, hash_key: str) -> None:
         """A first trace seeded with the floats recorded under this hash is the graph their restart produced, so its
-        artifacts load without replaying that restart. Floats recorded under another hash (other code or configs)
+        artifacts load as they are. Floats recorded under another hash (other code or configs)
         may be ones this graph keeps dynamic: it retraces without them."""
         seeded = SEEDED_FLOAT_SPECIALIZATIONS.get()
         if not seeded:
             return
         SEEDED_FLOAT_SPECIALIZATIONS.set(None)
         recorded = json.loads((self.local_magi_cache_path.parent / FLOAT_SPECIALIZATIONS_FILE).read_text())
-        if recorded["hash"] == hash_key:
-            self.compiler_manager.graph_is_final = True
-            return
-        TensorifyState.clear()
-        raise TensorifyScalarRestartAnalysis()
+        if recorded["hash"] != hash_key:
+            TensorifyState.clear()
+            raise TensorifyScalarRestartAnalysis()
 
     def _record_float_specializations(self) -> None:
-        if self.compiler_manager.disable_cache or self.compiler_manager.graph_is_final:
+        if self.compiler_manager.disable_cache:
             return
         record = {"hash": self.local_magi_cache_path.name, "names": sorted(TensorifyState.force_specializations)}
         (self.local_magi_cache_path.parent / FLOAT_SPECIALIZATIONS_FILE).write_text(json.dumps(record))

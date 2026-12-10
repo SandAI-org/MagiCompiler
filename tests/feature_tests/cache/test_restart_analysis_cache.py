@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import os
 import subprocess
@@ -41,19 +40,6 @@ def test_restart_analysis_cache_loads_without_restarting_again(tmp_path: Path):
     p2 = subprocess.run(cmd2, env=env, capture_output=True, text=True)
     assert p2.returncode == 0, f"worker2 failed\nstdout:\n{p2.stdout}\nstderr:\n{p2.stderr}"
     assert "too many values to unpack" not in p2.stderr
-
-    cache_files = list(cache_root.rglob("subgraph_indices.py"))
-    assert cache_files, "no cache file generated"
-    any_marked = False
-    for cache_file in cache_files:
-        raw = ast.literal_eval(cache_file.read_text())
-        for _, handle in raw.items():
-            if len(handle) >= 3 and int(handle[2]) > 0:
-                any_marked = True
-                break
-        if any_marked:
-            break
-    assert any_marked, "expected at least one cache handle with restart_analysis_count>0"
 
     payload1 = json.loads(out1.read_text())
     payload2 = json.loads(out2.read_text())

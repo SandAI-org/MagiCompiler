@@ -72,11 +72,6 @@ def resolve_attrs_for_cache_load(
 
     attrs["cache_key"] = cache_handle.key or ""
 
-    if len(call_args) >= 1 and hasattr(call_args[0], "_remaining_restart_skips"):
-        remaining = call_args[0]._remaining_restart_skips.get(cache_entry.graph_index)
-        if remaining is not None and remaining >= 0:
-            attrs["remaining_restart_skip_count"] = remaining
-
     if result is None:
         attrs.update({"load_result": "miss", "reason": "cache_entry_load_miss"})
         return attrs
@@ -145,9 +140,6 @@ def resolve_attrs_for_compiler_compile(
             restart_reason = getattr(error, "restart_reason", None)
             if restart_reason is not None:
                 attrs["restart_reason"] = str(restart_reason)
-            if key is not None and hasattr(call_args[0], "_restart_analysis_counts"):
-                restart_count = call_args[0]._restart_analysis_counts.get(key, 0)
-                attrs["restart_count"] = restart_count
         return attrs
 
     if phase == "after":

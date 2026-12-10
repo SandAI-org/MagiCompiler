@@ -506,7 +506,7 @@ def _compilation_context(state: MagiCompileState):
     its floats from "zf0" again, so another compile's entry would specialize
     them on the first attempt and skip the restart. Ranks whose compile
     histories differ would then take different compile paths
-    (skip-and-recompile vs restart-and-load) and pair the collectives inside
+    (one trace vs a restart and retrace) and pair the collectives inside
     compilation across those paths.
 
     Tracing hooks:
