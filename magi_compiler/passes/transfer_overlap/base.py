@@ -22,8 +22,9 @@ transfers exist and how to place them; this class owns the rest:
     has_transfer_candidates -> build_transfer_tasks -> assign_launch_indices
     -> rebuild_node_order + is_topological_order -> can_commit_order -> on_commit -> log_reorder_summary
 
-``run`` is that template on any ``TransferGraph``.  The eager backend never lowers
-its FX graph, so ``EagerAdaptor`` calls a pass with ``eager_graph_type`` on each FX piece.
+``run`` is that template on any ``TransferGraph``.  ``__call__`` wraps Inductor's snodes
+in the pass's ``snode_graph_type``, and the FX piece ``EagerAdaptor`` hands it (the
+eager backend never lowers its graph) in its ``eager_graph_type``.
 
 ``build_transfer_tasks`` returning ``None`` leaves the graph untouched.
 ``assign_launch_indices`` returns the placement, anchor -> launch index; the
@@ -63,8 +64,8 @@ class OverlapPass:
 
     log_prefix = "overlap reorder"
     call_state_type: type[OverlapCallState] = OverlapCallState
-    inductor_graph_type: type[SnodeGraph] = SnodeGraph  # what ``__call__`` wraps Inductor's snodes in
-    eager_graph_type: type | None = None  # what it wraps an eager FX piece in; None: Inductor's snodes only
+    snode_graph_type: type[SnodeGraph] = SnodeGraph  # the view ``__call__`` wraps Inductor's snodes in
+    eager_graph_type: type | None = None  # the view it wraps an eager FX piece in; None: snodes only
 
     def __init__(self, runtime_ns_fn=None) -> None:
         # node -> ns.  Normally the table the profile pass ahead of this one fills (SnodeCostProfile,
@@ -75,20 +76,20 @@ class OverlapPass:
     def __call__(self, nodes: list[BaseSchedulerNode] | fx.GraphModule):
         """Inductor's scheduler passes a piece's snodes and takes the order back;
         ``EagerAdaptor`` passes the FX piece, which a commit relinks in place."""
-        if isinstance(nodes, fx.GraphModule):
-            assert self.eager_graph_type is not None, f"{type(self).__name__} runs on Inductor's snodes only"
-            graph = self.eager_graph_type(nodes)
-            if self.has_transfer_candidates(graph.order):
-                self.run(graph, graph.cost_view_type(self._runtime_ns_fn))
-            return nodes
-        order = list(nodes)
-        if self.has_transfer_candidates(order):
-            graph = self.inductor_graph_type(order)
-            self.run(graph, graph.cost_view_type(self._runtime_ns_fn))
-        return order
+        graph = self._graph_view(nodes)
+        if self.has_transfer_candidates(graph.order):
+            self.run(graph)
+        return nodes if isinstance(nodes, fx.GraphModule) else graph.order
 
-    def run(self, graph: TransferGraph, cost) -> None:
-        """The template on any ``TransferGraph``; ``cost`` prices its nodes as ``SnodeCostView`` prices snodes."""
+    def _graph_view(self, nodes: list[BaseSchedulerNode] | fx.GraphModule) -> TransferGraph:
+        if not isinstance(nodes, fx.GraphModule):
+            return self.snode_graph_type(list(nodes))
+        assert self.eager_graph_type is not None, f"{type(self).__name__} runs on Inductor's snodes only"
+        return self.eager_graph_type(nodes)
+
+    def run(self, graph: TransferGraph) -> None:
+        """The template on any ``TransferGraph``."""
+        cost = graph.cost_view(self._runtime_ns_fn)
         call_state = self.call_state_type()
         tasks = self.build_transfer_tasks(graph, cost, call_state)
         if tasks is None:
