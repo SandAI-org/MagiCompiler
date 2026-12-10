@@ -195,11 +195,11 @@ def test_two_loads_do_not_spend_the_same_compute():
         _compute_node("user", 1e6, deps=["w0", "w1"]),
     ]
     graph = SnodeLoadGraph(order)
-    task = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, max_inflight_bytes=12 * BYTES_PER_MIB)
+    reorder = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, max_inflight_bytes=12 * BYTES_PER_MIB)
     cost = SnodeCostView(lambda s: s.runtime_ns)
     call_state = H2dLoadCallState()
-    tasks = task.build_transfer_tasks(graph=graph, cost=cost, call_state=call_state)
-    task.assign_launch_indices(graph=graph, cost=cost, tasks=tasks, call_state=call_state)
+    tasks = reorder.build_transfer_tasks(graph=graph, cost=cost, call_state=call_state)
+    reorder.assign_launch_indices(graph=graph, cost=cost, tasks=tasks, call_state=call_state)
     schedule_result = call_state.load_schedule.schedule_result
     exposed_ns_by_anchor = schedule_result.exposed_ns_by_anchor
 
@@ -296,11 +296,11 @@ def test_inflight_budget_preserves_the_unhoisted_floor(configured_mib, expected_
     All three budgets let both transfers use the nearest sufficient kernel.
     """
     order = _two_conflicting_loads()
-    task = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
-    tasks = task.build_transfer_tasks(
+    reorder = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
+    tasks = reorder.build_transfer_tasks(
         graph=SnodeLoadGraph(order), cost=SnodeCostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState()
     )
-    assert task._effective_inflight_budget_bytes(tasks) == expected_mib * BYTES_PER_MIB
+    assert reorder._effective_inflight_budget_bytes(tasks) == expected_mib * BYTES_PER_MIB
 
     out = _reordered_node_names(order, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
     assert out.index("ld0") < out.index("w0") and out.index("ld1") < out.index("w1")
