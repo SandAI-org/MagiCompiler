@@ -47,8 +47,8 @@ def _run_reorder_helper(nproc: int, *extra: str, port: str = "29631") -> subproc
     )
 
 
-def test_eager_backend_runs_the_fsdp_reorder_on_its_cost_table():
-    """Both backends place gathers with the same reorder; auto-bucketing stays with Inductor."""
+def test_eager_backend_runs_the_fsdp_passes_on_its_cost_table():
+    """Both backends bucket and place gathers with the same passes, reading one cost table."""
     from magi_compiler.config import FSDPConfig, OffloadConfig
     from magi_compiler.magi_backend.weight_transfer_pipeline import build_transfer_overlap_passes
 
@@ -60,8 +60,8 @@ def test_eager_backend_runs_the_fsdp_reorder_on_its_cost_table():
         default_passes=None,
         backend="eager",
     )
-    assert [type(p).__name__ for p in passes] == ["EagerCostProfile", "FsdpOverlapReorder"]
-    assert passes[1]._runtime_ns_fn is passes[0].table
+    assert [type(p).__name__ for p in passes] == ["EagerCostProfile", "FsdpAutoBucket", "FsdpOverlapReorder"]
+    assert all(p._runtime_ns_fn is passes[0].table for p in passes[1:])
 
 
 @requires_torchrun

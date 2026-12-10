@@ -117,8 +117,7 @@ def build_transfer_overlap_passes(
 
     Inductor's scheduler runs them as ``reorder_for_compute_comm_overlap_passes`` on its nodes,
     ``EagerAdaptor`` on the FX graph.  The cost profile runs first and fills the cost table every
-    later pass reads.  Both backends run the FSDP reorder; auto-bucketing merges gathers in
-    Inductor's IR and runs under Inductor only.
+    later pass reads.  Both backends run the same FSDP bucketing and reorder.
     """
     any_rank_inserted_loads = _any_rank_inserted_loads(offload_config=offload_config, loads_inserted=loads_inserted)
     if not (fsdp_config.enable_overlap or any_rank_inserted_loads):
@@ -134,8 +133,9 @@ def build_transfer_overlap_passes(
         )
         passes.append(EagerCostProfile(costs, estimator))
         if fsdp_config.enable_overlap:
-            _log_eager_fsdp_limits(fsdp_config)
-            passes.append(_fsdp_overlap_reorder(fsdp_config=fsdp_config, link_sharing=link_sharing, costs=costs))
+            if fsdp_config.cost_mode == "analytical":
+                magi_logger.info("FSDP overlap on the eager backend: no analytical estimate for FX nodes; profiling instead")
+            passes += _fsdp_overlap_passes(fsdp_config=fsdp_config, link_sharing=link_sharing, costs=costs)
     else:
         costs = SnodeCostTable()
         # Custom ops count as internal collectives and stay at an analytical 0 until
@@ -171,6 +171,11 @@ def _inductor_reorders(
     """
     if not fsdp_config.enable_overlap:
         return list(default_passes or ())
+    return _fsdp_overlap_passes(fsdp_config=fsdp_config, link_sharing=link_sharing, costs=costs)
+
+
+def _fsdp_overlap_passes(*, fsdp_config: FSDPConfig, link_sharing: LinkSharing, costs) -> list:
+    """The gather bucketing and placement both backends run: Inductor on its scheduler nodes, eager on its FX graph."""
     passes: list = []
     if fsdp_config.bucket_mode == "auto":
         # Ahead of the FSDP reorder, which places the merged gathers;
@@ -182,25 +187,15 @@ def _inductor_reorders(
                 overhead_ratio=fsdp_config.auto_bucket_overhead_ratio,
             )
         )
-    passes.append(_fsdp_overlap_reorder(fsdp_config=fsdp_config, link_sharing=link_sharing, costs=costs))
-    return passes
-
-
-def _fsdp_overlap_reorder(*, fsdp_config: FSDPConfig, link_sharing: LinkSharing, costs) -> FsdpOverlapReorder:
-    """The one gather placement both backends run: Inductor on its scheduler nodes, eager on its FX graph."""
-    return FsdpOverlapReorder(
-        comm_overlap_window_margin_ns=fsdp_config.comm_overlap_window_margin_ns,
-        runtime_ns_fn=costs,
-        comm_overlap_window_scale=fsdp_config.comm_overlap_window_scale,
-        link_sharing=link_sharing,
+    passes.append(
+        FsdpOverlapReorder(
+            comm_overlap_window_margin_ns=fsdp_config.comm_overlap_window_margin_ns,
+            runtime_ns_fn=costs,
+            comm_overlap_window_scale=fsdp_config.comm_overlap_window_scale,
+            link_sharing=link_sharing,
+        )
     )
-
-
-def _log_eager_fsdp_limits(fsdp_config: FSDPConfig) -> None:
-    if fsdp_config.bucket_mode == "auto":
-        magi_logger.info("FSDP overlap on the eager backend: bucket_mode='auto' needs Inductor; gathers stay one per weight")
-    if fsdp_config.cost_mode == "analytical":
-        magi_logger.info("FSDP overlap on the eager backend: no analytical estimate for FX nodes; profiling instead")
+    return passes
 
 
 def _h2d_bandwidth_bytes_per_ns(offload_config: OffloadConfig) -> float:

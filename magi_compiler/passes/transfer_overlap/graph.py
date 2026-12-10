@@ -261,9 +261,10 @@ class EagerGraph(NodeGraph):
 
     cost_view_type = EagerCostView  # how ``OverlapPass`` prices these nodes
 
-    def __init__(self, graph_module: fx.GraphModule) -> None:
+    def __init__(self, graph_module: fx.GraphModule, order: list[fx.Node] | None = None) -> None:
+        """``order`` defaults to the graph's own; a planner passes the order a merge would leave."""
         self.graph_module = graph_module
-        self.order = list(graph_module.graph.nodes)
+        self.order = list(graph_module.graph.nodes) if order is None else list(order)
         self.original_index_by_node = {node: index for index, node in enumerate(self.order)}
         self.first_movable_index = next(
             (index for index, node in enumerate(self.order) if node.op != "placeholder"), len(self.order)

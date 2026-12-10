@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Scheduler-stage weight all-gather bucketing, before ``FsdpOverlapReorder``.
+"""Weight all-gather bucketing, before ``FsdpOverlapReorder``.
+
+Inductor calls it with a graph's snodes and merges in its IR (``ir_coalesce``);
+``EagerAdaptor`` calls it with the FX graph and merges FX nodes (``fx_coalesce``).
+The plan below is the same for both.
 
 Fit ``T(S) = alpha + beta * S`` per transport and process group.
 The gathered-byte target is ``alpha * (1 - ratio) / (ratio * beta)``.
@@ -26,7 +30,7 @@ An eight-rank calibration sets default launch-cost ratios to 0.1 and 0.5, respec
 Every rank joins mode negotiation, including ranks with fewer than two candidates.
 Only matching collective skeletons (``slot`` mode) allow bucketing.
 All ranks adopt rank 0's plan and validate it against their local dependencies;
-IR changes require unanimous legality and matching post-merge collective order.
+Graph changes require unanimous legality and matching post-merge collective order.
 Local plans separate host-offloaded and resident gathers;
 an adopted plan may mix them on another rank.
 """
@@ -38,17 +42,22 @@ import logging
 from dataclasses import dataclass
 
 import torch.distributed as dist
+import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 
+from magi_compiler.passes.eager_cost import EagerCostTable
+from magi_compiler.passes.eager_utils import eager_weight_gathers
 from magi_compiler.passes.snode_cost import SnodeCostTable
 from magi_compiler.passes.snode_utils import weight_gathers
-from magi_compiler.passes.transfer_overlap import SnodeCostView, SnodeGraph, rank_sync
+from magi_compiler.passes.transfer_overlap import EagerCostView, EagerGraph, SnodeCostView, SnodeGraph, rank_sync
 from magi_compiler.passes.transfer_overlap.cost import default_runtime_ns_fn
 from magi_compiler.passes.weight_offload.node_meta import is_host_offloaded
 from magi_compiler.utils import magi_logger
 
-from . import ir_coalesce
-from .ir_coalesce import GatherInfo, parse_single_gather
+from . import fx_coalesce, ir_coalesce
+from .coalesce_order import GatherInfo, simulate_coalesced_order
+from .gather_eager import EagerGatherGraph
+from .ir_coalesce import parse_single_gather
 
 DEFAULT_LAUNCH_OVERHEAD_NS = 10_000.0
 DEFAULT_OVERHEAD_RATIOS = {"nccl": 0.1, "ce": 0.5}
@@ -57,8 +66,17 @@ DEFAULT_OVERHEAD_RATIOS = {"nccl": 0.1, "ce": 0.5}
 
 @dataclass(frozen=True)
 class GatherCandidate:
-    snode: BaseSchedulerNode
+    launch: BaseSchedulerNode | fx.Node
     info: GatherInfo
+
+
+def _is_fx(order: list) -> bool:
+    return bool(order) and isinstance(order[0], fx.Node)
+
+
+def _graph_over(order: list) -> SnodeGraph | EagerGraph:
+    """The graph view indexing ``order``, a merge's stand-in order included."""
+    return EagerGraph(order[0].graph.owning_module, order) if _is_fx(order) else SnodeGraph(order)
 
 
 # -- the pure planning problem ----------------------------------------------
@@ -173,15 +191,33 @@ class FsdpAutoBucket:
         # None: per transport, from DEFAULT_OVERHEAD_RATIOS.  FSDPConfig bounds it to (0, 1).
         self.overhead_ratio = None if overhead_ratio is None else float(overhead_ratio)
 
-    def __call__(self, snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
-        order = list(snodes)
+    def __call__(self, nodes: list[BaseSchedulerNode] | fx.GraphModule) -> list[BaseSchedulerNode] | fx.GraphModule:
+        if isinstance(nodes, fx.GraphModule):
+            merged_order = self._bucket(list(nodes.graph.nodes))
+            if merged_order is not None:
+                EagerGraph(nodes).commit_order(merged_order)
+            return nodes
+        merged_order = self._bucket(list(nodes))
+        if merged_order is not None:
+            nodes[:] = merged_order
+            ir_coalesce.refresh_memory_planning(nodes)
+        return nodes
+
+    def _bucket(self, order: list) -> list | None:
+        """``order`` with the agreed buckets merged into the graph, or None to leave it alone."""
         candidates = self._collect_candidates(order)
         world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
-        cost = SnodeCostView(self._runtime_ns_fn)
+        is_fx = _is_fx(order)
+        cost = (EagerCostView if is_fx else SnodeCostView)(self._runtime_ns_fn)
         sync_group, skeleton_nodes = None, []
         if world_size > 1:
             # Every rank joins negotiation, including ranks with no candidates.
-            collective_indices, collective_signatures = rank_sync.collective_skeleton(order)
+            if is_fx:
+                collective_indices, collective_signatures = EagerGatherGraph(
+                    order[0].graph.owning_module, order
+                ).collective_skeleton()
+            else:
+                collective_indices, collective_signatures = rank_sync.collective_skeleton(order)
             consensus = rank_sync.negotiate_placement_mode(
                 candidate_count=len(candidates),
                 collective_signatures=collective_signatures,
@@ -195,12 +231,12 @@ class FsdpAutoBucket:
                     self.log_prefix,
                     consensus.placement_mode,
                 )
-                return snodes
+                return None
             skeleton_nodes = [order[i] for i in collective_indices]
         if len(candidates) < 2:
-            return snodes
+            return None
 
-        is_local_plan_valid, buckets, params_by_cost_model = ir_coalesce.ir_coalesce_supported(), [], {}
+        is_local_plan_valid, buckets, params_by_cost_model = is_fx or ir_coalesce.ir_coalesce_supported(), [], {}
         if not is_local_plan_valid:
             magi_logger.warning(
                 "%s: this torch lacks the Inductor internals scheduler-level coalescing needs; "
@@ -228,37 +264,41 @@ class FsdpAutoBucket:
             skeleton_nodes=skeleton_nodes,
         )
         if buckets is None:
-            return snodes
+            return None
         if not buckets:
             self._log_bucket_summary(params_by_cost_model, buckets, candidate_count=len(candidates))
-            return snodes
+            return None
 
+        coalescer = fx_coalesce if is_fx else ir_coalesce
         for members in buckets:
             gathered_bytes = sum(member.info.shard_bytes * member.info.world_size for member in members)
             params = params_by_cost_model[self._cost_model_key(members[0].info)]
-            order, coalesced_snode, output_snodes = ir_coalesce.coalesce_all_gathers(
-                order=order, members=[member.snode for member in members]
+            order, coalesced_node, output_nodes = coalescer.coalesce_all_gathers(
+                order=order, members=[member.launch for member in members]
             )
-            self._record_coalesced_costs(coalesced_snode, output_snodes, gathered_bytes, params)
-        snodes[:] = order
-        ir_coalesce.refresh_memory_planning(snodes)
+            self._record_coalesced_costs(coalesced_node, output_nodes, gathered_bytes, params)
         self._log_bucket_summary(params_by_cost_model, buckets, candidate_count=len(candidates))
-        return snodes
+        return order
 
     # -- candidates -----------------------------------------------------------
     @staticmethod
-    def _collect_candidates(order: list[BaseSchedulerNode]) -> list[GatherCandidate]:
+    def _collect_candidates(order: list) -> list[GatherCandidate]:
         """The weight gathers (see ``snode_utils.weight_gathers``) in the single-weight form this pass can merge."""
+        if _is_fx(order):
+            gathers, parse = eager_weight_gathers(order), fx_coalesce.parse_single_gather
+        else:
+            gathers, parse = weight_gathers(order), parse_single_gather
         candidates = []
-        for snode in weight_gathers(order):
-            info = parse_single_gather(snode)
+        for launch in gathers:
+            info = parse(launch)
             if info is not None:
-                candidates.append(GatherCandidate(snode=snode, info=info))
+                candidates.append(GatherCandidate(launch=launch, info=info))
         return candidates
 
     @staticmethod
-    def _bucket_compatibility_key(snode: BaseSchedulerNode, info: GatherInfo) -> tuple:
-        is_offloaded = any(is_host_offloaded(o) for o in snode.node.origins or ())
+    def _bucket_compatibility_key(launch: BaseSchedulerNode | fx.Node, info: GatherInfo) -> tuple:
+        origins = [launch] if isinstance(launch, fx.Node) else launch.node.origins or ()
+        is_offloaded = any(is_host_offloaded(o) for o in origins)
         return (info.transport, info.dtype, is_offloaded)
 
     def _partition_compatible_gathers(self, candidates: list[GatherCandidate]) -> list[list[GatherCandidate]]:
@@ -279,20 +319,20 @@ class FsdpAutoBucket:
         for group_run in group_runs:
             gathers_by_compatibility: dict[tuple, list[GatherCandidate]] = {}
             for candidate in group_run:
-                compatibility_key = self._bucket_compatibility_key(snode=candidate.snode, info=candidate.info)
+                compatibility_key = self._bucket_compatibility_key(launch=candidate.launch, info=candidate.info)
                 gathers_by_compatibility.setdefault(compatibility_key, []).append(candidate)
             compatible_runs.extend(gathers_by_compatibility.values())
         return compatible_runs
 
     # -- planning -------------------------------------------------------------
-    def _build_gather_member(self, candidate: GatherCandidate, graph: SnodeGraph) -> GatherMember | None:
-        snode, info = candidate.snode, candidate.info
-        earliest_launch_index = graph.earliest_legal_index({snode, *graph.movable_prep_nodes([snode])})
-        waits = graph.waits_of(snode)
+    def _build_gather_member(self, candidate: GatherCandidate, graph: SnodeGraph | EagerGraph) -> GatherMember | None:
+        launch, info = candidate.launch, candidate.info
+        earliest_launch_index = graph.earliest_legal_index({launch, *graph.movable_prep_nodes([launch])})
+        waits = graph.waits_of(launch)
         if not waits:
             return None
         return GatherMember(
-            launch_index=graph.original_index_by_node[snode],
+            launch_index=graph.original_index_by_node[launch],
             earliest_launch_index=earliest_launch_index,
             first_wait_index=min(graph.original_index_by_node[w] for w in waits),
             shard_bytes=info.shard_bytes,
@@ -304,13 +344,13 @@ class FsdpAutoBucket:
         return (info.transport, info.group_name, info.world_size)
 
     def _fit_bucket_params(
-        self, candidates: list[GatherCandidate], cost: SnodeCostView
+        self, candidates: list[GatherCandidate], cost: SnodeCostView | EagerCostView
     ) -> dict[tuple[str, str, int], BucketPlanParams]:
         # Fit each transport and process group separately; their costs differ.
         samples_by_cost_model: dict[tuple[str, str, int], list[tuple[float, float]]] = {}
         for candidate in candidates:
             info = candidate.info
-            sample = (info.shard_bytes * info.world_size, cost(candidate.snode))
+            sample = (info.shard_bytes * info.world_size, cost(candidate.launch))
             samples_by_cost_model.setdefault(self._cost_model_key(info), []).append(sample)
         params_by_cost_model = {}
         for cost_model_key, fit_samples in samples_by_cost_model.items():
@@ -329,9 +369,9 @@ class FsdpAutoBucket:
         return params_by_cost_model
 
     def _plan_local_buckets(
-        self, order: list[BaseSchedulerNode], candidates: list[GatherCandidate], cost: SnodeCostView
+        self, order: list, candidates: list[GatherCandidate], cost: SnodeCostView | EagerCostView
     ) -> tuple[list[list[GatherCandidate]], dict[tuple[str, str, int], BucketPlanParams]]:
-        graph = SnodeGraph(order)
+        graph = _graph_over(order)
         params_by_cost_model = self._fit_bucket_params(candidates, cost)
         buckets: list[list[GatherCandidate]] = []
         for compatible_run in self._partition_compatible_gathers(candidates):
@@ -352,9 +392,7 @@ class FsdpAutoBucket:
         # and the next merge must still be legal after it.
         simulated_order, legal_buckets = order, []
         for members in buckets:
-            next_order = ir_coalesce.simulate_coalesced_order(
-                order=simulated_order, members=[member.snode for member in members]
-            )
+            next_order = simulate_coalesced_order(_graph_over(simulated_order), [member.launch for member in members])
             if next_order is None:
                 continue
             simulated_order = next_order
@@ -379,10 +417,10 @@ class FsdpAutoBucket:
         """
         if world_size <= 1:
             return buckets if is_local_plan_valid else None
-        candidate_index_by_node = {candidate.snode: index for index, candidate in enumerate(candidates)}
+        candidate_index_by_node = {candidate.launch: index for index, candidate in enumerate(candidates)}
         local_bucket_indices = None
         if is_local_plan_valid:
-            local_bucket_indices = [[candidate_index_by_node[candidate.snode] for candidate in bucket] for bucket in buckets]
+            local_bucket_indices = [[candidate_index_by_node[candidate.launch] for candidate in bucket] for bucket in buckets]
         rank_plans = rank_sync.gather_rank_objects((is_local_plan_valid, local_bucket_indices), sync_group, world_size)
         failed_ranks = [rank for rank, (is_valid, _) in enumerate(rank_plans) if not is_valid]
         if failed_ranks:
@@ -415,7 +453,7 @@ class FsdpAutoBucket:
     ) -> bool:
         """Rank-identical go / no-go: every rank found the plan legal and merges into one collective order.
 
-        Only exchanges verdicts; the IR is rewritten by the caller afterwards.
+        Only exchanges verdicts; the caller rewrites the graph afterwards.
         """
         rank_votes = rank_sync.gather_rank_objects((bool(is_plan_legal), collective_order_digest), sync_group, world_size)
         illegal_ranks = [rank for rank, (is_legal, _) in enumerate(rank_votes) if not is_legal]
@@ -447,33 +485,29 @@ class FsdpAutoBucket:
         return hashlib.sha256(repr(merged_collective_indices).encode()).hexdigest()
 
     @staticmethod
-    def _simulate_bucket_merges(
-        order: list[BaseSchedulerNode], buckets: list[list[GatherCandidate]]
-    ) -> list[BaseSchedulerNode] | None:
+    def _simulate_bucket_merges(order: list, buckets: list[list[GatherCandidate]]) -> list | None:
         """``order`` with ``buckets`` merged in sequence (members as stand-ins, see
-        ``_plan_local_buckets``); None if not legal here.  Touches no IR."""
+        ``_plan_local_buckets``); None if not legal here.  Touches no graph."""
         simulated_order = order
         for members in buckets:
             gather_infos = [member.info for member in members]
             if len({(i.transport, i.group_name, i.world_size, i.dtype) for i in gather_infos}) != 1:
                 return None
-            simulated_order = ir_coalesce.simulate_coalesced_order(
-                order=simulated_order, members=[member.snode for member in members]
-            )
+            simulated_order = simulate_coalesced_order(_graph_over(simulated_order), [member.launch for member in members])
             if simulated_order is None:
                 return None
-        return simulated_order if SnodeGraph(order).is_topological_order(simulated_order) else None
+        return simulated_order if _graph_over(order).is_topological_order(simulated_order) else None
 
     # -- after the merge ----------------------------------------------------------
-    def _record_coalesced_costs(self, coalesced_snode, output_snodes, gathered_bytes: int, params: BucketPlanParams) -> None:
-        """Price the new snodes, so the table does not report them as misses."""
-        if not isinstance(self._runtime_ns_fn, SnodeCostTable):
-            return
-        self._runtime_ns_fn.record_runtime_ns(
-            snode=coalesced_snode, runtime_ns=params.alpha_ns + params.beta_ns_per_byte * gathered_bytes
-        )
-        for output_snode in output_snodes:
-            self._runtime_ns_fn.record_runtime_ns(snode=output_snode, runtime_ns=0.0)
+    def _record_coalesced_costs(self, coalesced_node, output_nodes, gathered_bytes: int, params: BucketPlanParams) -> None:
+        """Price the new nodes, so the table does not report them as misses."""
+        coalesced_ns = params.alpha_ns + params.beta_ns_per_byte * gathered_bytes
+        if isinstance(self._runtime_ns_fn, SnodeCostTable):
+            self._runtime_ns_fn.record_runtime_ns(snode=coalesced_node, runtime_ns=coalesced_ns)
+            for output_node in output_nodes:
+                self._runtime_ns_fn.record_runtime_ns(snode=output_node, runtime_ns=0.0)
+        elif isinstance(self._runtime_ns_fn, EagerCostTable):
+            self._runtime_ns_fn.record_runtime_ns({coalesced_node: coalesced_ns, **dict.fromkeys(output_nodes, 0.0)})
 
     def _log_bucket_summary(
         self, params_by_cost_model: dict, buckets: list[list[GatherCandidate]], candidate_count: int
