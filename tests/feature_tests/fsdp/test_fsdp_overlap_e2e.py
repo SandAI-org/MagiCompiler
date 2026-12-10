@@ -109,12 +109,14 @@ def test_e2e_multi_rank_profile_sync():
 @requires_torchrun
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >=2 GPUs")
 def test_e2e_multi_rank_eager_backend():
-    """world=2 on the eager backend: the FX piece is priced in rank lockstep and the
-    same reorder moves real weight all-gathers ahead of the compute before them."""
+    """world=2 on the eager backend: the FX piece is priced in rank lockstep, the same
+    bucketing merges gathers, and the same reorder moves them ahead of the compute before them."""
     process_result = _run_fsdp_e2e(2, "profile_sync", "29644", backend="eager")
     combined_log = process_result.stdout + process_result.stderr
     assert process_result.returncode == 0, f"helper failed:\n{combined_log[-4000:]}"
     assert "E2E_PASS" in process_result.stdout, combined_log[-4000:]
     assert "shared ops measured in rank lockstep" in combined_log, combined_log[-4000:]
+    buckets = re.search(r"FSDP auto bucket: (\d+) bucket\(s\) from (\d+) weight gather", combined_log)
+    assert buckets is not None and int(buckets.group(1)) > 0, combined_log[-4000:]
     moved = re.search(r"FSDP overlap reorder: repositioned (\d+)/(\d+)", combined_log)
     assert moved is not None and int(moved.group(1)) > 0, combined_log[-4000:]

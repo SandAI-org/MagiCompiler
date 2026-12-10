@@ -26,7 +26,7 @@ from .snode_utils import ALL_GATHER_OP, COALESCED_ALL_GATHER_OP, LINK_COLLECTIVE
 WAIT_TENSOR = torch.ops._c10d_functional.wait_tensor.default
 
 
-def _called_op(node: fx.Node):
+def eager_called_op(node: fx.Node):
     """The op an FX ``call_function`` node calls, as AOT traced it; Dynamo's overload packets resolve to ``default``."""
     if node.op != "call_function":
         return None
@@ -49,13 +49,13 @@ def is_eager_h2d_load(node: fx.Node) -> bool:
 
 def eager_link_collective_op(node: fx.Node) -> torch._ops.OpOverload | None:
     """The collective in ``LINK_COLLECTIVE_OPS`` this FX node calls, as Dynamo (overload packet) or AOT traced it."""
-    op = _called_op(node)
+    op = eager_called_op(node)
     return op if op is not None and op in LINK_COLLECTIVE_OPS else None
 
 
 def issues_eager_collective(node: fx.Node) -> bool:
     """True if this node talks to peer GPUs: NCCL, or a copy-engine gather; ``snode_issues_collective`` or ``issues_comm`` for FX."""
-    op = _called_op(node)
+    op = eager_called_op(node)
     return issues_nccl(node) or (op is not None and op in ce_ag_ops())
 
 
@@ -69,7 +69,7 @@ def eager_weight_gathers(order: list[fx.Node]) -> list[fx.Node]:
 
 
 def _is_all_gather_launch(node: fx.Node) -> bool:
-    op = _called_op(node)
+    op = eager_called_op(node)
     return op is not None and (op in (ALL_GATHER_OP, COALESCED_ALL_GATHER_OP) or op in ce_ag_ops())
 
 
