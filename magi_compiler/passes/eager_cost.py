@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Price an eager FX piece once before ``H2dLoadReorder``, as ``snode_cost`` prices Inductor's snodes.
+"""Price an eager FX piece once before the overlap reorder passes, as ``snode_cost`` prices Inductor's snodes.
 
 ``EagerCostProfile`` fills a shared ``EagerCostTable`` keyed by FX nodes.  Waits and
 loads take no time here; ``H2dLoadReorder`` prices loads from bytes and bandwidth.
@@ -25,8 +25,9 @@ from typing import Mapping
 import torch.fx as fx
 
 from magi_compiler.profiling import EagerProfilingRuntimeEstimator
+from magi_compiler.utils import magi_logger
 
-from .eager_utils import is_eager_h2d_load
+from .eager_utils import eager_weight_gathers, is_eager_h2d_load
 from .transfer_overlap import rank_sync
 
 
@@ -35,9 +36,13 @@ class EagerCostTable:
 
     def __init__(self) -> None:
         self._runtime_ns_by_node: dict[fx.Node, float] = {}
+        # False: pricing failed on this rank.  The FSDP reorder reduces it across
+        # ranks before trusting any placement built on these numbers.
+        self.is_profiling_valid = True
 
     def reset(self) -> None:
         self._runtime_ns_by_node = {}
+        self.is_profiling_valid = True
 
     def record_runtime_ns(self, runtime_ns_by_node: Mapping[fx.Node, float]) -> None:
         self._runtime_ns_by_node.update(runtime_ns_by_node)
@@ -55,18 +60,25 @@ class EagerCostProfile:
 
     def __call__(self, graph: fx.GraphModule) -> fx.GraphModule:
         self.table.reset()
-        if self._needs_cost_profile(graph):
-            self.table.record_runtime_ns(self.estimator.runtime_ns_by_node(list(graph.graph.nodes)))
+        nodes = list(graph.graph.nodes)
+        if not self._needs_cost_profile(nodes):
+            return graph
+        try:
+            self.table.record_runtime_ns(self.estimator.runtime_ns_by_node(nodes))
+        except Exception as exc:  # noqa: BLE001
+            # Unpriced nodes cost 0; the FSDP reorder aborts on every rank rather than trust that.
+            self.table.is_profiling_valid = False
+            magi_logger.warning("eager cost profile: pricing failed: %r", exc, rank="all")
         return graph
 
-    def _needs_cost_profile(self, graph: fx.GraphModule) -> bool:
-        """Whether the load reorder will read the table for this piece.
+    def _needs_cost_profile(self, nodes: list[fx.Node]) -> bool:
+        """Whether a reorder pass will read the table for this piece: it has a weight gather or a load.
 
         When the estimator syncs, the answer is reduced across ranks, as in
-        ``SnodeCostProfile``: a rank without loads here still joins the
-        lockstep measurement if any peer has them.
+        ``SnodeCostProfile``: a rank with neither still joins the lockstep
+        measurement if any peer has one.
         """
-        needs_local_profile = any(is_eager_h2d_load(node) for node in graph.graph.nodes)
+        needs_local_profile = bool(eager_weight_gathers(nodes)) or any(is_eager_h2d_load(node) for node in nodes)
         if self.estimator.sync_across_ranks:
             return rank_sync.any_rank_has_flag(needs_local_profile)
         return needs_local_profile

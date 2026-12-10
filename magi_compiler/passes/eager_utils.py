@@ -21,7 +21,7 @@ import torch.fx as fx
 
 from magi_compiler.profiling.eager_runtime_estimator import issues_fx_collective, issues_nccl
 
-from .snode_utils import LINK_COLLECTIVE_OPS, ce_ag_ops
+from .snode_utils import ALL_GATHER_OP, COALESCED_ALL_GATHER_OP, LINK_COLLECTIVE_OPS, ce_ag_ops
 
 WAIT_TENSOR = torch.ops._c10d_functional.wait_tensor.default
 
@@ -57,6 +57,20 @@ def issues_eager_collective(node: fx.Node) -> bool:
     """True if this node talks to peer GPUs: NCCL, or a copy-engine gather; ``snode_issues_collective`` or ``issues_comm`` for FX."""
     op = _called_op(node)
     return issues_nccl(node) or (op is not None and op in ce_ag_ops())
+
+
+def eager_weight_gathers(order: list[fx.Node]) -> list[fx.Node]:
+    """``snode_utils.weight_gathers`` for FX: the gathers lowering tagged as weights, or every all-gather launch without a tag."""
+    # Deferred like snode_utils._tagged_as_weight: fsdp_overlap imports the overlap core, which imports this.
+    from .fsdp_overlap.node_meta import is_weight_ag
+
+    gathers = [node for node in order if _is_all_gather_launch(node)]
+    return [node for node in gathers if is_weight_ag(node)] or gathers
+
+
+def _is_all_gather_launch(node: fx.Node) -> bool:
+    op = _called_op(node)
+    return op is not None and (op in (ALL_GATHER_OP, COALESCED_ALL_GATHER_OP) or op in ce_ag_ops())
 
 
 def is_eager_compute(node: fx.Node) -> bool:
