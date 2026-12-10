@@ -53,8 +53,8 @@ def eager_link_collective_op(node: fx.Node) -> torch._ops.OpOverload | None:
     return op if op is not None and op in LINK_COLLECTIVE_OPS else None
 
 
-def issues_eager_collective(node: fx.Node) -> bool:
-    """True if this node talks to peer GPUs: NCCL, or a copy-engine gather; ``snode_issues_collective`` or ``issues_comm`` for FX."""
+def issues_eager_comm(node: fx.Node) -> bool:
+    """``snode_utils.issues_comm`` for FX: True if this node talks to peer GPUs, through NCCL or a copy-engine gather."""
     op = eager_called_op(node)
     return issues_nccl(node) or (op is not None and op in ce_ag_ops())
 
