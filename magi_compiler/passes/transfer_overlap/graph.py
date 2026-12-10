@@ -40,7 +40,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 from magi_compiler.utils import magi_logger
 
 from .. import eager_utils
-from ..eager_utils import WAIT_TENSOR, traced_tensor
+from ..eager_utils import traced_tensor
 from ..snode_utils import is_multi_output
 from ..snode_utils import issues_comm as snode_issues_comm
 from ..snode_utils import link_collective_node
@@ -269,7 +269,7 @@ class EagerGraph(DependencyGraph):
         return node.users
 
     def is_wait(self, node: fx.Node) -> bool:
-        return node.target is WAIT_TENSOR
+        return eager_utils.is_wait(node)
 
     def is_unpack(self, node: fx.Node) -> bool:
         return node.target is operator.getitem
