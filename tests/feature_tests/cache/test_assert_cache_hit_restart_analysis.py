@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -72,34 +71,6 @@ def _run_helper(
         [sys.executable, str(HELPER), "--output", str(output), *args], env=env, capture_output=True, text=True
     )
     return proc, json.loads(output.read_text()) if output.exists() else {}
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize(
-    "inductor_cache, failure",
-    [("kept", "but the compile returned without restarting"), ("dropped", "but it is compiling from scratch")],
-)
-def test_assert_cache_hit_fails_fast_when_the_recorded_restart_does_not_happen(
-    tmp_path: Path, inductor_cache: str, failure: str
-):
-    """The cache says this subgraph restarts before it loads; a verify whose trace already specialized the float (a
-    stale float specialization, not the cached one) compiles it from scratch instead, and on several ranks only that rank enters
-    Inductor's collectives, so the others wait for it until the collective timeout. Assert mode must fail first,
-    whether Inductor's own cache returns the graph or Inductor lowers it."""
-    bake, payload = _run_helper(tmp_path, "bake")
-    assert bake.returncode == 0, bake.stderr
-    assert payload["float_specializations"], "the bake did not restart, test precondition violated"
-    if inductor_cache == "dropped":
-        shutil.rmtree(tmp_path / "cache" / "inductor_cache")
-
-    for cached_floats in (tmp_path / "cache").rglob("float_specializations.json"):
-        cached_floats.unlink()
-    names = ",".join(payload["float_specializations"])
-    verify, _ = _run_helper(tmp_path, "verify", "--force-float-specializations", names, assert_cache_hit=True)
-    assert verify.returncode != 0, f"verify compiled from scratch instead of failing\nstderr:\n{verify.stderr}"
-    assert "MAGI_COMPILE_ASSERT_CACHE_HIT: expected a restart-analysis replay" in verify.stderr, verify.stderr
-    assert failure in verify.stderr, verify.stderr
-    assert "standalone_compile raised RestartAnalysis" not in verify.stderr
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

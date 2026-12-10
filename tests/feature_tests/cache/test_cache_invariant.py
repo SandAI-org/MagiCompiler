@@ -63,7 +63,7 @@ def test_load_rejects_missing_artifact_dir(tmp_path: Path) -> None:
     bogus = cache_dir / "artifact_shape_None_subgraph_0"
     assert not bogus.exists()
 
-    data = {(None, 0, "inductor_standalone"): ("artifact_shape_None_subgraph_0", str(bogus), 0)}
+    data = {(None, 0, "inductor_standalone"): ("artifact_shape_None_subgraph_0", str(bogus))}
     _write_index(cache_dir, data)
 
     cm = _make_cm(tmp_path)
@@ -97,7 +97,7 @@ def test_store_none_handle_removes_stale_entry(tmp_path: Path) -> None:
     cache_dir.mkdir(parents=True)
     bogus = cache_dir / "artifact_shape_None_subgraph_0"
 
-    data = {(None, 0, "inductor_standalone"): ("artifact_shape_None_subgraph_0", str(bogus), 1)}
+    data = {(None, 0, "inductor_standalone"): ("artifact_shape_None_subgraph_0", str(bogus))}
     _write_index(cache_dir, data)
 
     cm = _make_cm(tmp_path)
