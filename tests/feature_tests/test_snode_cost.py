@@ -32,7 +32,7 @@ from torch._inductor import ir
 
 from magi_compiler.passes import snode_cost, snode_utils
 from magi_compiler.passes.snode_cost import SnodeCostProfile, SnodeCostTable
-from magi_compiler.profiling import ProfilingRuntimeEstimator, runtime_estimator
+from magi_compiler.profiling import SnodeProfilingRuntimeEstimator, runtime_estimator
 from magi_compiler.profiling.runtime_estimator import ProfileEntry
 
 
@@ -65,7 +65,7 @@ def stub_predicates(monkeypatch):
 
 
 class FakeRuntimeEstimator:
-    """The surface of ``ProfilingRuntimeEstimator`` the profile pass drives."""
+    """The surface of ``SnodeProfilingRuntimeEstimator`` the profile pass drives."""
 
     def __init__(self, sync=True, fail_sync=False):
         self.sync_across_ranks = sync
@@ -199,7 +199,7 @@ def test_pass_list_copies_share_one_empty_table_and_pickle():
     s = FakeSnode("c", "compute")
     table.record_runtime_ns(s, 5.0)
     passes = [
-        SnodeCostProfile(table, ProfilingRuntimeEstimator(sync_across_ranks=True)),
+        SnodeCostProfile(table, SnodeProfilingRuntimeEstimator(sync_across_ranks=True)),
         FsdpAutoBucket(runtime_ns_fn=table),
         FsdpOverlapReorder(runtime_ns_fn=table),
         H2dLoadReorder(bandwidth_bytes_per_ns=1.0, runtime_ns_fn=table),
@@ -214,10 +214,10 @@ def test_pass_list_copies_share_one_empty_table_and_pickle():
 
 
 # ---------------------------------------------------------------------------
-# ProfilingRuntimeEstimator changes the profile pass relies on
+# SnodeProfilingRuntimeEstimator changes the profile pass relies on
 # ---------------------------------------------------------------------------
 def test_estimator_never_prices_a_load():
-    estimator = ProfilingRuntimeEstimator(sync_across_ranks=True)
+    estimator = SnodeProfilingRuntimeEstimator(sync_across_ranks=True)
     assert estimator(FakeSnode("ld", "load")) == 0.0
     assert estimator.table == {} and estimator._key_snode == {}
 
@@ -225,7 +225,7 @@ def test_estimator_never_prices_a_load():
 def test_single_rank_sync_measures_the_deferred_entries(monkeypatch):
     """Without peers there is nobody to desync: a deferred entry is measured in
     place rather than keeping its analytical seed for good."""
-    estimator = ProfilingRuntimeEstimator(sync_across_ranks=True)
+    estimator = SnodeProfilingRuntimeEstimator(sync_across_ranks=True)
     estimator._table[("k",)] = ProfileEntry(ns=1.0, kind="extern", label="x", measured=False)
     estimator._key_snode[("k",)] = object()
     monkeypatch.setattr(estimator, "_measure_one", lambda snode: (42.0, True))
@@ -236,7 +236,7 @@ def test_single_rank_sync_measures_the_deferred_entries(monkeypatch):
 
 
 def test_requery_is_not_counted_as_a_reuse(monkeypatch):
-    estimator = ProfilingRuntimeEstimator()
+    estimator = SnodeProfilingRuntimeEstimator()
     estimator._table[("k",)] = ProfileEntry(ns=7.0, kind="compute", label="x", measured=True)
     monkeypatch.setattr(runtime_estimator, "_structural_key", lambda snode: ("k",))
     s = FakeSnode("c", "compute")

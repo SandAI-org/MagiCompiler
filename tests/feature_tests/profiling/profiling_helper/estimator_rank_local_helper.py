@@ -32,7 +32,7 @@ import torch.distributed as dist
 import torch.fx as fx
 from torch._inductor.scheduler import ExternKernelSchedulerNode
 
-from magi_compiler.profiling import ProfilingRuntimeEstimator, register_materialize_inputs
+from magi_compiler.profiling import SnodeProfilingRuntimeEstimator, register_materialize_inputs
 
 _ANALYTICAL_NS = 123.0
 _ROWS, _COLS = 4096, 1024
@@ -96,7 +96,7 @@ def _snode(op, rows: int, splits: list[int], dev) -> _Extern:
 
 def _entry_after_sync(op, rank: int, dev):
     splits = [_ROWS + 1, _ROWS]
-    est = ProfilingRuntimeEstimator(sync_across_ranks=True)
+    est = SnodeProfilingRuntimeEstimator(sync_across_ranks=True)
     est(_snode(op, rows=splits[rank], splits=splits, dev=dev))
     est.warm_and_sync()
     [entry] = est.table.values()

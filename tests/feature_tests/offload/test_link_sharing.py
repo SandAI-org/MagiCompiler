@@ -26,8 +26,8 @@ from torch._inductor import ir
 
 from magi_compiler.passes.fsdp_overlap.reorder import FsdpOverlapCallState, FsdpOverlapReorder
 from magi_compiler.passes.transfer_overlap import (
-    CostView,
     LinkSharing,
+    SnodeCostView,
     SnodeGraph,
     TransferTask,
     free_time_axis,
@@ -158,7 +158,7 @@ def test_a_collective_occupies_the_link_only_until_compute_stalls_on_its_wait():
         _compute("c1", 2e6),
         _wait("wg", "ag"),
     ]
-    graph, cost = SnodeGraph(order), CostView(_runtime_ns)
+    graph, cost = SnodeGraph(order), SnodeCostView(_runtime_ns)
 
     busy_spans = link_busy_spans_ns(graph, cost, cost.compute_prefix_ns(order))
 
@@ -366,7 +366,7 @@ def _place_gather_across_an_all_to_all(link_sharing: LinkSharing) -> int:
     )
     reorder = FsdpOverlapReorder(comm_overlap_window_margin_ns=0.0, runtime_ns_fn=_runtime_ns, link_sharing=link_sharing)
     graph = SnodeGraph(order)
-    launch_index_by_anchor = reorder.assign_launch_indices(graph, CostView(_runtime_ns), [task], FsdpOverlapCallState())
+    launch_index_by_anchor = reorder.assign_launch_indices(graph, SnodeCostView(_runtime_ns), [task], FsdpOverlapCallState())
     return launch_index_by_anchor[gather]
 
 

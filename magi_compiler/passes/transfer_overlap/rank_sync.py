@@ -52,7 +52,7 @@ compiles turn it off.
 |               | miss OR                               |            | ``_compiles_in_rank_lockstep`` |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
 | Inductor      | ``SnodeCostProfile`` and              | WORLD      | enable_overlap or              | cache-miss ranks |
-|               | ``ProfilingRuntimeEstimator.          |            | graph_weight_offload, with     |                  |
+|               | ``SnodeProfilingRuntimeEstimator.          |            | graph_weight_offload, with     |                  |
 |               | warm_and_sync``                       |            | cost_mode='profile_sync'       |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
 | Inductor      | FSDP reorder and auto-bucket          | WORLD      | enable_overlap, any cost_mode  | cache-miss ranks |

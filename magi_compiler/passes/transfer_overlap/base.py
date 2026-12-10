@@ -38,7 +38,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 
 from magi_compiler.utils import magi_logger
 
-from .cost import CostView, default_runtime_ns_fn
+from .cost import SnodeCostView, default_runtime_ns_fn
 from .graph import SnodeGraph
 from .task import TransferTask
 
@@ -71,7 +71,7 @@ class OverlapPass:
         if not self.has_transfer_candidates(order):
             return order
         graph = SnodeGraph(order)
-        cost = CostView(self._runtime_ns_fn)
+        cost = SnodeCostView(self._runtime_ns_fn)
         call_state = self.call_state_type()
         tasks = self.build_transfer_tasks(graph, cost, call_state)
         if tasks is None:
@@ -95,13 +95,13 @@ class OverlapPass:
         raise NotImplementedError
 
     def build_transfer_tasks(
-        self, graph: SnodeGraph, cost: CostView, call_state: OverlapCallState
+        self, graph: SnodeGraph, cost: SnodeCostView, call_state: OverlapCallState
     ) -> list[TransferTask] | None:
         """One task per transfer, in program order; ``None`` to leave the graph alone."""
         raise NotImplementedError
 
     def assign_launch_indices(
-        self, graph: SnodeGraph, cost: CostView, tasks: list[TransferTask], call_state: OverlapCallState
+        self, graph: SnodeGraph, cost: SnodeCostView, tasks: list[TransferTask], call_state: OverlapCallState
     ) -> Mapping[BaseSchedulerNode, int]:
         """Each moving task's launch index, keyed by anchor; a task without one stays put."""
         raise NotImplementedError
@@ -116,7 +116,7 @@ class OverlapPass:
     def log_reorder_summary(
         self,
         graph: SnodeGraph,
-        cost: CostView,
+        cost: SnodeCostView,
         tasks: list[TransferTask],
         launch_index_by_anchor: Mapping[BaseSchedulerNode, int],
         committed: bool,

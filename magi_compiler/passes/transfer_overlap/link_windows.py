@@ -33,7 +33,7 @@ from typing import Collection, Sequence
 from torch._inductor.scheduler import BaseSchedulerNode
 
 from ..snode_utils import link_collective_node
-from .cost import CostView
+from .cost import SnodeCostView
 from .graph import SnodeGraph
 
 
@@ -55,7 +55,7 @@ class LinkSharing(enum.Enum):
 
 def link_busy_spans_ns(
     graph: SnodeGraph,
-    cost: CostView,
+    cost: SnodeCostView,
     compute_prefix_ns: Sequence[float],
     *,
     excluded_snodes: Collection[BaseSchedulerNode] = (),

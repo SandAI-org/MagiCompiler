@@ -47,10 +47,10 @@ from magi_compiler.utils import magi_logger
 from ...snode_utils import is_h2d_load
 from ...transfer_overlap import (
     DEFAULT_WINDOW_MARGIN_NS,
-    CostView,
     OverlapCallState,
     OverlapPass,
     ScheduleResult,
+    SnodeCostView,
     SnodeGraph,
     TransferTask,
     free_time_axis,
@@ -149,7 +149,7 @@ class H2dLoadReorder(OverlapPass):
         return False
 
     def build_transfer_tasks(
-        self, graph: SnodeGraph, cost: CostView, call_state: H2dLoadCallState
+        self, graph: SnodeGraph, cost: SnodeCostView, call_state: H2dLoadCallState
     ) -> list[H2dLoadTask] | None:
         tasks: list[H2dLoadTask] = []
         for load in (s for s in graph.order if is_h2d_load(s)):
@@ -159,7 +159,7 @@ class H2dLoadReorder(OverlapPass):
         return tasks or None
 
     def assign_launch_indices(
-        self, graph: SnodeGraph, cost: CostView, tasks: list[H2dLoadTask], call_state: H2dLoadCallState
+        self, graph: SnodeGraph, cost: SnodeCostView, tasks: list[H2dLoadTask], call_state: H2dLoadCallState
     ) -> dict:
         placement_prefix_ns, blocked_windows_ns = self._placement_time_axis(graph, cost, call_state)
         call_state.placement_prefix_ns = placement_prefix_ns
@@ -175,7 +175,7 @@ class H2dLoadReorder(OverlapPass):
     def log_reorder_summary(
         self,
         graph: SnodeGraph,
-        cost: CostView,
+        cost: SnodeCostView,
         tasks: list[H2dLoadTask],
         launch_index_by_anchor: dict,
         committed: bool,
@@ -224,7 +224,7 @@ class H2dLoadReorder(OverlapPass):
         return [load, *graph.unpacks_of(load)], graph.waits_of(load)
 
     def _placement_time_axis(
-        self, graph: SnodeGraph, cost: CostView, call_state: H2dLoadCallState
+        self, graph: SnodeGraph, cost: SnodeCostView, call_state: H2dLoadCallState
     ) -> tuple[list[float], list[tuple[float, float]]]:
         """The compute time loads can hide behind, and the windows the link is taken by collectives."""
         compute_prefix_ns = cost.compute_prefix_ns(graph.order)
