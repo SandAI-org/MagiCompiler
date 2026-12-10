@@ -60,10 +60,10 @@ class SnodeGatherGraph(SnodeGraph):
         """The transparent, non-wait readers of a copy-engine gather that read nothing but its buffers."""
         produced = set(launch.get_buffer_names())
         return [
-            reader
-            for reader in self._sort_by_graph_order(self.readers_of(launch))
-            if reader not in moving_nodes
-            and not self.is_wait(reader)
-            and cost.is_transparent(reader)
-            and all(d.name in produced for d in reader.unmet_dependencies if not _is_fake_dep(d))
+            user
+            for user in self._sort_by_graph_order(self.users_of(launch))
+            if user not in moving_nodes
+            and not self.is_wait(user)
+            and cost.is_transparent(user)
+            and all(d.name in produced for d in user.unmet_dependencies if not _is_fake_dep(d))
         ]

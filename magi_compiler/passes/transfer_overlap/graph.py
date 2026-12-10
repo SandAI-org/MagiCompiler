@@ -28,7 +28,7 @@ primitives in ``DependencyGraph``.
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Callable, Iterable, Iterator, Mapping, Protocol
+from typing import Callable, Iterable, Mapping, Protocol
 
 from torch._inductor.comms import _is_fake_dep
 from torch._inductor.scheduler import BaseSchedulerNode
@@ -80,9 +80,9 @@ class DependencyGraph:
     """The dependency walks a graph view answers the same way whatever its nodes, from a few per-node primitives.
 
     A subclass sets ``order``, ``original_index_by_node`` and ``first_movable_index``,
-    and says which node produces each value a node reads (``data_producers``), which
-    nodes read a node's result (``readers_of``), and which nodes are waits, unpacks
-    or communication.
+    and says which nodes produce what a node reads (``producers_of``), which nodes
+    read a node's result (``users_of``), and which nodes are waits, unpacks or
+    communication.
     """
 
     order: list
@@ -90,19 +90,20 @@ class DependencyGraph:
     first_movable_index = 0  # no node moves above this index
 
     # -- primitives -------------------------------------------------------------
-    def data_producers(self, node) -> Iterator:
-        """The producer of each value ``node`` really reads; None for a graph input."""
+    def producers_of(self, node) -> Iterable:
+        """The nodes in this graph whose results ``node`` really reads; graph inputs are left out."""
         raise NotImplementedError
 
-    def readers_of(self, node) -> Iterable:
+    def users_of(self, node) -> Iterable:
         """The nodes that really read ``node``'s result."""
         raise NotImplementedError
 
     def is_wait(self, node) -> bool:
+        """Whether ``node`` waits for an earlier asynchronous launch to finish."""
         raise NotImplementedError
 
     def is_unpack(self, node) -> bool:
-        """Whether ``node`` picks one result out of a multi-output node."""
+        """Whether ``node`` picks one result out of a multi-output node: an FX ``getitem``, an Inductor ``MultiOutput``."""
         raise NotImplementedError
 
     def issues_comm(self, node) -> bool:
@@ -118,12 +119,12 @@ class DependencyGraph:
 
     def unpacks_of(self, node) -> list:
         """The unpacks ``node``'s result reaches its readers through, in program order."""
-        return self._sort_by_graph_order(u for u in self.readers_of(node) if self.is_unpack(u))
+        return self._sort_by_graph_order(u for u in self.users_of(node) if self.is_unpack(u))
 
     def waits_of(self, node) -> list:
         """The waits on ``node``'s result, directly or through its unpacks, in program order."""
-        readers = {u for source in (node, *self.unpacks_of(node)) for u in self.readers_of(source)}
-        return self._sort_by_graph_order(u for u in readers if self.is_wait(u))
+        users = {u for source in (node, *self.unpacks_of(node)) for u in self.users_of(source)}
+        return self._sort_by_graph_order(u for u in users if self.is_wait(u))
 
     def movable_prep_nodes(self, moving_nodes: Iterable) -> list:
         """Upstream shard prep that may move with a transfer, in program order.
@@ -136,20 +137,16 @@ class DependencyGraph:
         pending_nodes = list(members)
         reachable_producers: set = set()
         while pending_nodes:
-            for producer in self.data_producers(pending_nodes.pop()):
-                if producer is None or producer in members or producer in reachable_producers:
-                    continue
-                if self.issues_comm(producer):
-                    continue
-                reachable_producers.add(producer)
-                pending_nodes.append(producer)
+            producers = set(self.producers_of(pending_nodes.pop())) - members - reachable_producers
+            prep_candidates = {producer for producer in producers if not self.issues_comm(producer)}
+            reachable_producers |= prep_candidates
+            pending_nodes.extend(prep_candidates)
 
         # Program order, so every producer is classified before its consumers and
         # one pass settles the cascade of a dropped node's dependents.
         movable_prep_nodes: set = set()
         for node in self._sort_by_graph_order(reachable_producers):
-            producers = self.data_producers(node)
-            if all(producer is None or producer is node or producer in movable_prep_nodes for producer in producers):
+            if all(producer is node or producer in movable_prep_nodes for producer in self.producers_of(node)):
                 movable_prep_nodes.add(node)
         return self._sort_by_graph_order(movable_prep_nodes)
 
@@ -157,13 +154,13 @@ class DependencyGraph:
         """First boundary after external data producers, excluding ``ignored_producers``."""
         moving_nodes = list(moving_nodes)
         excluded_nodes = set(moving_nodes) | set(ignored_producers)
-        earliest_index = self.first_movable_index
-        for node in moving_nodes:
-            for producer in self.data_producers(node):
-                if producer is None or producer in excluded_nodes:
-                    continue
-                earliest_index = max(earliest_index, self.original_index_by_node[producer] + 1)
-        return earliest_index
+        indices_after_producers = [
+            self.original_index_by_node[producer] + 1
+            for node in moving_nodes
+            for producer in self.producers_of(node)
+            if producer not in excluded_nodes
+        ]
+        return max([self.first_movable_index, *indices_after_producers])
 
     def is_topological_order(self, new_order: list) -> bool:
         """Whether every real producer still precedes its readers in ``new_order``."""
@@ -172,10 +169,8 @@ class DependencyGraph:
             # A fused snode may name its own internal buffers, so a node is never its own late producer.
             late_producers = [
                 producer
-                for producer in self.data_producers(node)
-                if producer is not None
-                and producer is not node
-                and new_index_by_node.get(producer, -1) >= new_index_by_node[node]
+                for producer in self.producers_of(node)
+                if producer is not node and new_index_by_node.get(producer, -1) >= new_index_by_node[node]
             ]
             if late_producers:
                 magi_logger.debug("validate fail: %r@%d reads %r", node, new_index_by_node[node], late_producers)
@@ -194,10 +189,9 @@ class DependencyGraph:
         classified_users: list[tuple[str, object]] = []
         visited_users: set = set()
         while pending_nodes:
-            for user in self.readers_of(pending_nodes.pop()):
-                if user in visited_users:
-                    continue
-                visited_users.add(user)
+            new_users = [user for user in self.users_of(pending_nodes.pop()) if user not in visited_users]
+            visited_users.update(new_users)
+            for user in new_users:
                 classification, should_descend = classify(user)
                 if classification is not None:
                     classified_users.append((classification, user))
@@ -220,12 +214,11 @@ class SnodeGraph(DependencyGraph):
                 if not _is_fake_dep(d):
                     self.users_by_buffer[d.name].add(s)
 
-    def data_producers(self, snode: BaseSchedulerNode) -> Iterator[BaseSchedulerNode | None]:
-        for d in snode.unmet_dependencies:
-            if not _is_fake_dep(d):
-                yield self.producer_by_buffer.get(d.name)
+    def producers_of(self, snode: BaseSchedulerNode) -> list[BaseSchedulerNode]:
+        buffer_names = (d.name for d in snode.unmet_dependencies if not _is_fake_dep(d))
+        return [self.producer_by_buffer[name] for name in buffer_names if name in self.producer_by_buffer]
 
-    def readers_of(self, snode: BaseSchedulerNode) -> set[BaseSchedulerNode]:
+    def users_of(self, snode: BaseSchedulerNode) -> set[BaseSchedulerNode]:
         return {u for name in snode.get_buffer_names() for u in self.users_by_buffer.get(name, ())}
 
     def is_wait(self, snode: BaseSchedulerNode) -> bool:
@@ -248,8 +241,8 @@ class SnodeGraph(DependencyGraph):
 
     def last_user_index(self, moving_nodes: list[BaseSchedulerNode], waits: list[BaseSchedulerNode]) -> int:
         """The last snode still reading what the moving nodes or their waits produce."""
-        readers = {user for source in (*moving_nodes, *waits) for user in self.readers_of(source)}
-        return max(self.original_index_by_node[node] for node in readers.difference(moving_nodes) | set(waits))
+        users = {user for source in (*moving_nodes, *waits) for user in self.users_of(source)}
+        return max(self.original_index_by_node[node] for node in users.difference(moving_nodes) | set(waits))
 
 
 def rebuild_node_order(order: list, original_index_by_node: Mapping, tasks, launch_index_by_anchor: Mapping) -> list:
