@@ -40,6 +40,11 @@ def traced_tensor(node: fx.Node) -> torch.Tensor | None:
     return value if isinstance(value, torch.Tensor) else None
 
 
+def is_wait(node: fx.Node) -> bool:
+    """Whether this node waits on a functional collective, as Dynamo (overload packet) or AOT traced it."""
+    return _called_op(node) is WAIT_TENSOR
+
+
 def is_h2d_load(node: fx.Node) -> bool:
     # Deferred like snode_utils.is_h2d_load: weight_offload imports the overlap core, which imports this.
     from .weight_offload.runtime.h2d_op import H2D_LOAD
@@ -61,4 +66,4 @@ def issues_comm(node: fx.Node) -> bool:
 
 def is_compute(node: fx.Node) -> bool:
     """True if this node's runtime is compute a transfer can hide behind; ``snode_utils.is_compute`` for FX."""
-    return node.target is not WAIT_TENSOR and not is_h2d_load(node) and not issues_fx_collective(node)
+    return not is_wait(node) and not is_h2d_load(node) and not issues_fx_collective(node)

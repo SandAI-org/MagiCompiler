@@ -144,9 +144,10 @@ class EagerProfilingRuntimeEstimator:
 
 def _is_priced(node: fx.Node) -> bool:
     """An op on tensors, other than a wait (its collective carries the time) or an H2D load (priced from bytes)."""
+    from magi_compiler.passes.eager_utils import is_wait
     from magi_compiler.passes.weight_offload.runtime.h2d_op import H2D_LOAD
 
-    if node.op not in ("call_function", "call_method") or node.target in (_WAIT_TENSOR, H2D_LOAD):
+    if node.op not in ("call_function", "call_method") or is_wait(node) or node.target is H2D_LOAD:
         return False
     return any(True for _ in _iter_tensor_metas((*node.args, *node.kwargs.values())))
 
