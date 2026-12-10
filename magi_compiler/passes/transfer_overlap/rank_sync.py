@@ -60,6 +60,12 @@ compiles turn it off.
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
 | Inductor      | H2D load placement                    | none       | --                             | rank-local       |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
+| eager piece   | ``EagerCostProfile`` and              | WORLD      | ``_compiles_in_rank_lockstep`` | compiling ranks  |
+|               | ``measure_shared_keys_in_lockstep``   |            |                                |                  |
++---------------+---------------------------------------+------------+--------------------------------+------------------+
+| eager piece   | FSDP reorder                          | WORLD      | enable_overlap, any cost_mode  | compiling ranks  |
+|               | (negotiate / align / agree)           |            |                                |                  |
++---------------+---------------------------------------+------------+--------------------------------+------------------+
 
 What follows from it:
 
@@ -69,7 +75,8 @@ What follows from it:
 * Once graph_weight_offload or enable_overlap is on, every rank compiles the same
   graphs in the same order, including ranks that offload or gather nothing.
 * Inductor rows reach only cache-miss ranks, so ranks must agree on the cache
-  verdict whenever one of them can fire.  ``_compiles_in_rank_lockstep`` in
+  verdict whenever one of them can fire.  The eager backend caches nothing: its
+  rows reach every compiling rank.  ``_compiles_in_rank_lockstep`` in
   weight_transfer_pipeline is the one predicate for that sync and for the
   estimator's lockstep mode.
 * The verdict is OR-ed only for offload graphs, whose host-slot sidecar can miss
@@ -83,7 +90,7 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass
-from typing import Literal, Mapping
+from typing import Callable, Literal, Mapping
 
 import torch
 import torch.distributed as dist
@@ -272,13 +279,13 @@ def align_collective_slots(
     return aligned_launch_index_by_anchor
 
 
-def launch_floor_after_collectives(earliest_launch_index: int, anchor_index: int, order: list) -> int:
-    """Raise ``earliest_launch_index`` so a transfer cannot hop any NCCL-issuing
-    snode that originally precedes it."""
-    from magi_compiler.profiling.runtime_estimator import snode_issues_collective
-
+def launch_floor_after_collectives(
+    earliest_launch_index: int, anchor_index: int, order: list, issues_collective: Callable[[object], bool]
+) -> int:
+    """Raise ``earliest_launch_index`` so a transfer cannot hop any node that
+    ``issues_collective`` and originally precedes it."""
     floor_index = earliest_launch_index
     for index in range(earliest_launch_index, anchor_index):
-        if snode_issues_collective(order[index]):
+        if issues_collective(order[index]):
             floor_index = index + 1
     return floor_index

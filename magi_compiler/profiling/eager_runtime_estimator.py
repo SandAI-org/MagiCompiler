@@ -20,12 +20,13 @@ shapes/dtypes, dynamic dims at their size hints) is replayed on random inputs
 and timed once, and isomorphic ops across layers share that measurement.  The
 eager backend runs each op as its own kernel, so the replay times what runs.
 
-An op that issues NCCL -- a graph collective, or a custom op registered with an
-internal collective -- would hang replayed on one rank.  With
-``sync_across_ranks`` every rank replays the ones all ranks share, in one order,
-under barriers and with fixed iteration counts, and keeps the slowest rank's
-time.  Otherwise a link collective is priced as its bytes over
-``link_bandwidth_bytes_per_ns``, and any other such op as 0, which is what
+With ``sync_across_ranks`` every rank measures the ops all ranks share through
+``measure_shared_keys_in_lockstep``, as ``SnodeProfilingRuntimeEstimator.warm_and_sync``
+does: in one order, under barriers, keeping the slowest rank's time.  An op that
+issues NCCL -- a graph collective, or a custom op registered with an internal
+collective -- runs fixed iteration counts there, and is never replayed on one rank
+alone: it would hang.  Such an op is priced instead, a link collective as its
+bytes over ``link_bandwidth_bytes_per_ns`` and any other as 0, which is what
 Inductor's analytical estimate gives a custom op.
 
 ``magi::h2d_load`` is never replayed: it would move real bytes over PCIe, and
@@ -33,6 +34,8 @@ Inductor's analytical estimate gives a custom op.
 """
 
 from __future__ import annotations
+
+import functools
 
 import torch
 import torch.distributed as dist
@@ -51,6 +54,7 @@ from .runtime_estimator import (
     _time_fixed,
     eager_replay_fn,
     fx_replay_inputs,
+    measure_shared_keys_in_lockstep,
 )
 
 _WAIT_TENSOR = torch.ops._c10d_functional.wait_tensor.default
@@ -76,81 +80,59 @@ class EagerProfilingRuntimeEstimator:
         for node, key in key_by_node.items():
             if key not in self._ns_by_key:
                 new_node_by_key.setdefault(key, node)
-        local_nodes, nccl_nodes = {}, {}
-        for key, node in new_node_by_key.items():
-            if _issues_nccl(node):
-                nccl_nodes[key] = node
-            else:
-                local_nodes[key] = node
 
         self._unmeasured_ops = []
-        self._ns_by_key.update({key: self._measure_locally(node) for key, node in local_nodes.items()})
-        self._ns_by_key.update(self._price_nccl_ops(nccl_nodes))
+        in_lockstep = self.sync_across_ranks and dist.is_initialized() and dist.get_world_size() > 1
+        if in_lockstep:
+            self._ns_by_key.update(self._measure_in_lockstep(new_node_by_key))
+        else:
+            self._ns_by_key.update({key: self._measure_alone(node) for key, node in new_node_by_key.items()})
         magi_logger.info(
-            "fx profiling: %d op node(s), %d new distinct op(s), %d issuing NCCL (%s); %d unmeasured, priced 0: %s",
+            "fx profiling: %d op node(s), %d new distinct op(s), %d issuing NCCL (%s); %d unmeasured: %s",
             len(key_by_node),
             len(new_node_by_key),
-            len(nccl_nodes),
-            "measured in rank lockstep" if self.sync_across_ranks else "priced without replay",
+            sum(1 for node in new_node_by_key.values() if issues_nccl(node)),
+            "shared ops measured in rank lockstep" if in_lockstep else "measured alone",
             len(self._unmeasured_ops),
             ", ".join(self._unmeasured_ops[:8]),
         )
         return {node: self._ns_by_key[key] for node, key in key_by_node.items()}
 
-    def _measure_locally(self, node: fx.Node) -> float:
-        try:
-            replay = _replay_fn(node)
-            replay()  # warmup / correctness
-            return benchmarker.benchmark_gpu(replay) * 1e6  # ms -> ns
-        except Exception as exc:  # noqa: BLE001
-            magi_logger.debug("fx profiling: %s not replayable: %r", node.format_node(), exc)
-            self._unmeasured_ops.append(_fx_target_name(node, None))
-            return 0.0
-
-    def _price_nccl_ops(self, node_by_key: dict) -> dict:
-        if not node_by_key:
-            return {}
-        if not self.sync_across_ranks:
-            return {key: self._price_without_replay(node) for key, node in node_by_key.items()}
-        if not dist.is_initialized() or dist.get_world_size() <= 1:
-            return {key: self._measure_nccl_op(node) for key, node in node_by_key.items()}
-        return self._measure_nccl_ops_in_lockstep(node_by_key)
-
-    def _measure_nccl_ops_in_lockstep(self, node_by_key: dict) -> dict:
-        """Replay the keys every rank holds in one rank-identical order; keep each one's slowest rank."""
-        group = get_cpu_gloo_group()
-        world_size = dist.get_world_size()
+    def _measure_in_lockstep(self, node_by_key: dict) -> dict:
+        """The keys every rank holds, measured together; a rank-local one is measured alone."""
         key_by_repr = {repr(key): key for key in node_by_key}
-        key_reprs_by_rank: list = [None] * world_size
-        dist.all_gather_object(key_reprs_by_rank, sorted(key_by_repr), group=group)
-        shared_reprs = sorted(set(key_reprs_by_rank[0]).intersection(*key_reprs_by_rank[1:]))
+        slowest_ns_by_repr, _ = measure_shared_keys_in_lockstep(
+            {key_repr: functools.partial(self._measure, node_by_key[key]) for key_repr, key in key_by_repr.items()},
+            get_cpu_gloo_group(),
+            dist.get_world_size(),
+        )
+        return {
+            key: slowest_ns_by_repr[key_repr] if key_repr in slowest_ns_by_repr else self._measure_alone(node_by_key[key])
+            for key_repr, key in key_by_repr.items()
+        }
 
-        local_ns_by_repr = {}
-        for key_repr in shared_reprs:
-            dist.barrier(group=group)
-            local_ns_by_repr[key_repr] = self._measure_nccl_op(node_by_key[key_by_repr[key_repr]])
-            dist.barrier(group=group)
-        ns_by_repr_by_rank: list = [None] * world_size
-        dist.all_gather_object(ns_by_repr_by_rank, local_ns_by_repr, group=group)
+    def _measure_alone(self, node: fx.Node) -> float:
+        """Replaying an op that issues NCCL on this rank alone would hang its peers, so it is
+        priced instead, unless ``sync_across_ranks`` holds on a single rank."""
+        if issues_nccl(node) and (not self.sync_across_ranks or _has_peers()):
+            return self._price_without_replay(node)
+        return self._measure(node)[0]
 
-        ns_by_key = {}
-        for key_repr, key in key_by_repr.items():
-            if key_repr in local_ns_by_repr:
-                ns_by_key[key] = max(ns_by_repr[key_repr] for ns_by_repr in ns_by_repr_by_rank)
-            else:  # rank-local: replaying it alone would hang
-                ns_by_key[key] = self._price_without_replay(node_by_key[key])
-        return ns_by_key
-
-    def _measure_nccl_op(self, node: fx.Node) -> float:
-        """Fixed iterations, so every rank issues the same NCCL calls; never raises."""
+    def _measure(self, node: fx.Node) -> tuple[float, bool]:
+        """``(ns, measured)``; never raises.  An op issuing NCCL runs fixed iterations, so every rank issues the same calls."""
         try:
             replay = _replay_fn(node)
             if issues_fx_collective(node):
-                return _time_fixed(lambda: _wait_all(replay()))
-            return _time_fixed(replay)
+                return _time_fixed(lambda: _wait_all(replay())), True
+            if issues_nccl(node):
+                return _time_fixed(replay), True
+            replay()  # warmup / correctness
+            return benchmarker.benchmark_gpu(replay) * 1e6, True  # ms -> ns
         except Exception as exc:  # noqa: BLE001
-            magi_logger.warning("fx profiling: %s fell back to an estimate: %r", node.format_node(), exc, rank="all")
-            return self._price_without_replay(node)
+            log = magi_logger.warning if issues_nccl(node) else magi_logger.debug
+            log("fx profiling: %s fell back to an estimate: %r", node.format_node(), exc, rank="all")
+            self._unmeasured_ops.append(_fx_target_name(node, None))
+            return self._price_without_replay(node), False
 
     def _price_without_replay(self, node: fx.Node) -> float:
         if not issues_fx_collective(node):
@@ -169,11 +151,18 @@ def _is_priced(node: fx.Node) -> bool:
     return any(True for _ in _iter_tensor_metas((*node.args, *node.kwargs.values())))
 
 
-def _issues_nccl(node: fx.Node) -> bool:
+def issues_nccl(node: fx.Node) -> bool:
+    """Whether ``node`` issues NCCL: a functional collective, a custom op with an internal one, or a raw ``torch.distributed`` call."""
+    if node.op != "call_function":
+        return False
     if issues_fx_collective(node) or op_has_internal_collective(_qualified_op_name(node.target)):
         return True
     # A torch.distributed call Dynamo left as a Python function: never replay it on one rank.
     return getattr(node.target, "__module__", "").startswith("torch.distributed")
+
+
+def _has_peers() -> bool:
+    return dist.is_initialized() and dist.get_world_size() > 1
 
 
 def _replay_fn(node: fx.Node):

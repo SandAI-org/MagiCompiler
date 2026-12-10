@@ -47,6 +47,23 @@ def _run_reorder_helper(nproc: int, *extra: str, port: str = "29631") -> subproc
     )
 
 
+def test_eager_backend_runs_the_fsdp_reorder_on_its_cost_table():
+    """Both backends place gathers with the same reorder; auto-bucketing stays with Inductor."""
+    from magi_compiler.config import FSDPConfig, OffloadConfig
+    from magi_compiler.magi_backend.weight_transfer_pipeline import build_transfer_overlap_passes
+
+    passes = build_transfer_overlap_passes(
+        fsdp_config=FSDPConfig(enable_overlap=True, bucket_mode="auto"),
+        offload_config=OffloadConfig(),
+        transfer_link_sharing="off",
+        loads_inserted=False,
+        default_passes=None,
+        backend="eager",
+    )
+    assert [type(p).__name__ for p in passes] == ["EagerCostProfile", "FsdpOverlapReorder"]
+    assert passes[1]._runtime_ns_fn is passes[0].table
+
+
 @requires_torchrun
 def test_reorder_negotiates_on_a_rank_without_weight_gathers():
     """Two gloo ranks, only one with a weight gather: both join the negotiation and abort, neither hangs."""

@@ -32,7 +32,7 @@ os.environ.setdefault("MAGI_LOGGING_LEVEL", "info")
 import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
 
-from magi_compiler.passes.fsdp_overlap import reorder  # noqa: E402
+from magi_compiler.passes.fsdp_overlap import gather_snode, reorder  # noqa: E402
 from magi_compiler.passes.transfer_overlap import rank_sync  # noqa: E402
 
 
@@ -79,7 +79,11 @@ def _check_rank_without_gathers_negotiates() -> bool:
 
     snodes = [FakeSnode("buf0", is_gather=rank == 0), FakeSnode("buf1", is_gather=False)]
     gathers = lambda order: [s for s in order if s.is_gather]  # noqa: E731
-    with patch.object(reorder, "weight_gathers", gathers), patch.object(rank_sync, "negotiate_placement_mode", negotiate):
+    with (
+        patch.object(reorder, "weight_gathers", gathers),
+        patch.object(gather_snode, "weight_gathers", gathers),
+        patch.object(rank_sync, "negotiate_placement_mode", negotiate),
+    ):
         out = reorder.FsdpOverlapReorder(runtime_ns_fn=lambda s: 0.0)(list(snodes))
 
     unchanged = out == snodes

@@ -26,6 +26,7 @@ Inductor's scheduler nodes, ``EagerGraph`` for an eager FX piece Inductor never 
 
 from __future__ import annotations
 
+import operator
 from collections import defaultdict
 from typing import Callable, Iterable, Iterator, Mapping, Protocol
 
@@ -37,7 +38,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from magi_compiler.utils import magi_logger
 
-from ..eager_utils import WAIT_TENSOR, eager_link_collective_op, traced_tensor
+from ..eager_utils import WAIT_TENSOR, eager_link_collective_op, issues_eager_collective, traced_tensor
 from ..snode_utils import is_multi_output, issues_comm, link_collective_node
 from .cost import EagerCostView, SnodeCostView
 
@@ -235,12 +236,64 @@ class EagerGraph:
             (index for index, node in enumerate(self.order) if node.op != "placeholder"), len(self.order)
         )
 
+    def _sort_by_graph_order(self, nodes: Iterable[fx.Node]) -> list[fx.Node]:
+        return sorted(nodes, key=self.original_index_by_node.__getitem__)
+
+    def _data_producers(self, node: fx.Node) -> Iterator[fx.Node | None]:
+        """The node behind each value ``node`` reads; None for a graph input."""
+        for producer in node.all_input_nodes:
+            yield None if producer.op in ("placeholder", "get_attr") else producer
+
+    def unpacks_of(self, node: fx.Node) -> list[fx.Node]:
+        """The ``getitem`` nodes a multi-output result reaches its readers through, in program order."""
+        return self._sort_by_graph_order(user for user in node.users if user.target is operator.getitem)
+
     def waits_of(self, node: fx.Node) -> list[fx.Node]:
-        waits = [user for user in node.users if user.target is WAIT_TENSOR]
-        return sorted(waits, key=self.original_index_by_node.__getitem__)
+        """The waits on ``node``'s result, directly or through its unpacks, in program order."""
+        readers = {user for source in (node, *self.unpacks_of(node)) for user in source.users}
+        return self._sort_by_graph_order(user for user in readers if user.target is WAIT_TENSOR)
 
     def is_link_collective(self, node: fx.Node) -> bool:
         return eager_link_collective_op(node) is not None
+
+    def movable_prep_nodes(self, moving_nodes: Iterable[fx.Node]) -> list[fx.Node]:
+        """``SnodeGraph.movable_prep_nodes`` for FX: upstream nodes that read only graph inputs or other prep."""
+        members = set(moving_nodes)
+        pending_nodes = list(members)
+        reachable_producers: set[fx.Node] = set()
+        while pending_nodes:
+            for producer in self._data_producers(pending_nodes.pop()):
+                if producer is None or producer in members or producer in reachable_producers:
+                    continue
+                if issues_eager_collective(producer):
+                    continue
+                reachable_producers.add(producer)
+                pending_nodes.append(producer)
+
+        movable_prep_nodes: set[fx.Node] = set()
+        for node in self._sort_by_graph_order(reachable_producers):
+            if all(producer is None or producer in movable_prep_nodes for producer in self._data_producers(node)):
+                movable_prep_nodes.add(node)
+        return self._sort_by_graph_order(movable_prep_nodes)
+
+    def collect_classified_users(
+        self, start: Iterable[fx.Node], classify: Callable[[fx.Node], "tuple[str | None, bool]"]
+    ) -> list[tuple[str, fx.Node]]:
+        """``SnodeGraph.collect_classified_users`` for FX: the readers reachable from ``start``."""
+        pending_nodes = list(start)
+        classified_users: list[tuple[str, fx.Node]] = []
+        visited_users: set = set()
+        while pending_nodes:
+            for user in pending_nodes.pop().users:
+                if user in visited_users:
+                    continue
+                visited_users.add(user)
+                classification, should_descend = classify(user)
+                if classification is not None:
+                    classified_users.append((classification, user))
+                if should_descend:
+                    pending_nodes.append(user)
+        return classified_users
 
     def earliest_legal_index(self, moving_nodes: list[fx.Node]) -> int:
         members = set(moving_nodes)

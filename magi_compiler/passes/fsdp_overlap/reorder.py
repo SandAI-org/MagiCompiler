@@ -22,30 +22,27 @@ Single and coalesced gathers share dependency validation and rank agreement.
 When collectives take turns on a shared link (``LinkSharing``), the gathers queue on
 one stream with the graph's other link collectives (all-to-alls above all), so they
 are placed on the compute time those leave free and never straddle one.
+
+Inductor calls it with a graph's snodes, ``EagerAdaptor`` with the FX piece; each
+wraps its nodes in a ``GatherGraph``, the only place either kind is read.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Callable, Protocol
 
-from torch._inductor.comms import _is_fake_dep
-from torch._inductor.scheduler import BaseSchedulerNode
-from torch._inductor.utils import contains_wait
+import torch.fx as fx
 
-from magi_compiler.passes.snode_utils import (
-    COALESCED_ALL_GATHER_OP,
-    is_ce_ag_coalesced_ir,
-    is_ce_ag_ir,
-    leaf_comm_node,
-    weight_gathers,
-)
+from magi_compiler.passes.eager_utils import eager_weight_gathers
+from magi_compiler.passes.snode_utils import weight_gathers
 from magi_compiler.passes.transfer_overlap import (
     DEFAULT_WINDOW_MARGIN_NS,
     LinkSharing,
     OverlapCallState,
     OverlapPass,
     SnodeCostView,
-    SnodeGraph,
+    TransferGraph,
     TransferTask,
     enforce_launch_order,
     free_time_axis,
@@ -55,13 +52,42 @@ from magi_compiler.passes.transfer_overlap import (
 )
 from magi_compiler.utils import magi_logger
 
+from .gather_eager import EagerGatherGraph
+from .gather_snode import SnodeGatherGraph
+
+
+class GatherGraph(TransferGraph, Protocol):
+    """A ``TransferGraph`` and the weight gathers in it: ``SnodeGatherGraph`` under Inductor, ``EagerGatherGraph`` under eager."""
+
+    def weight_gathers(self) -> list:
+        """The FSDP weight-gather launches in program order."""
+
+    def collective_skeleton(self) -> tuple[list[int], list[tuple]]:
+        """Indices (ascending) and rank-comparable signatures of every node that talks to peer GPUs."""
+
+    def issues_collective(self, node) -> bool:
+        """Whether ``node`` issues a collective a pinned gather must not hop."""
+
+    def is_wait(self, node) -> bool:
+        """Whether ``node`` waits on a collective's result."""
+
+    def moving_nodes_of(self, launch, cost) -> list:
+        """The launch and the nodes that move with it, its shard prep included."""
+
+    def collect_classified_users(self, start, classify: Callable) -> list:
+        """The readers reachable from ``start``, classified (see ``SnodeGraph.collect_classified_users``)."""
+
+
+def _has_weight_gather(order: list) -> bool:
+    return bool(eager_weight_gathers(order) if order and isinstance(order[0], fx.Node) else weight_gathers(order))
+
 
 @dataclass
 class FsdpOverlapCallState(OverlapCallState):
     """What ``build_transfer_tasks`` negotiates across ranks, for the later hooks."""
 
     # Every weight-gather launch in program order, planned or not: ranks align slots on this list.
-    launches: list[BaseSchedulerNode] = field(default_factory=list)
+    launches: list = field(default_factory=list)
     collective_indices: list[int] = field(default_factory=list)  # the collective skeleton, ascending
     placement_mode: str = "abort"  # "slot", "pinned" or "abort"; identical on every rank
     sync_group: object = None
@@ -76,6 +102,8 @@ class FsdpOverlapReorder(OverlapPass):
 
     log_prefix = "FSDP overlap reorder"
     call_state_type = FsdpOverlapCallState
+    inductor_graph_type = SnodeGatherGraph
+    eager_graph_type = EagerGatherGraph
 
     def __init__(
         self,
@@ -92,17 +120,17 @@ class FsdpOverlapReorder(OverlapPass):
         self.link_sharing = link_sharing
 
     # -- OverlapPass hooks ------------------------------------------------
-    def has_transfer_candidates(self, order: list[BaseSchedulerNode]) -> bool:
+    def has_transfer_candidates(self, order: list) -> bool:
         # build_transfer_tasks() negotiates with a collective, so a rank without a
         # weight gather of its own still enters it whenever a peer has one.
-        return rank_sync.any_rank_has_flag(bool(weight_gathers(order)))
+        return rank_sync.any_rank_has_flag(_has_weight_gather(order))
 
     def build_transfer_tasks(
-        self, graph: SnodeGraph, cost: SnodeCostView, call_state: FsdpOverlapCallState
+        self, graph: GatherGraph, cost: SnodeCostView, call_state: FsdpOverlapCallState
     ) -> list[TransferTask] | None:
         order, original_index_by_node = graph.order, graph.original_index_by_node
-        launches = weight_gathers(order)
-        collective_indices, collective_signatures = rank_sync.collective_skeleton(order)
+        launches = graph.weight_gathers()
+        collective_indices, collective_signatures = graph.collective_skeleton()
         consensus = rank_sync.negotiate_placement_mode(
             candidate_count=len(launches),
             collective_signatures=collective_signatures,
@@ -118,16 +146,16 @@ class FsdpOverlapReorder(OverlapPass):
 
         tasks: list[TransferTask] = []
         for launch in launches:
-            moving_nodes = self._collect_moving_nodes(launch, graph, cost)
+            moving_nodes = graph.moving_nodes_of(launch, cost)
             if not self._has_nontransparent_consumer(moving_nodes, graph, cost):
                 continue
             transfer_duration_ns = cost(launch)
             earliest_launch_index = graph.earliest_legal_index(moving_nodes)
             if consensus.placement_mode == "pinned":
                 # No skeleton to negotiate against: keep the AG between the same two
-                # NCCL-issuing snodes it already sat between.
+                # NCCL-issuing nodes it already sat between.
                 earliest_launch_index = rank_sync.launch_floor_after_collectives(
-                    earliest_launch_index, original_index_by_node[launch], order
+                    earliest_launch_index, original_index_by_node[launch], order, graph.issues_collective
                 )
             # A gather is never delayed past where it already sits: its own
             # position is the unhoisted one, so the deadline is the next index.
@@ -144,13 +172,13 @@ class FsdpOverlapReorder(OverlapPass):
         return tasks
 
     def assign_launch_indices(
-        self, graph: SnodeGraph, cost: SnodeCostView, tasks: list[TransferTask], call_state: FsdpOverlapCallState
+        self, graph: GatherGraph, cost: SnodeCostView, tasks: list[TransferTask], call_state: FsdpOverlapCallState
     ) -> dict:
         # A moving node (the shard prep above all) is rebuilt ahead of its own
         # launch, out of every window it sits in now: it hides no gather.
         moving_nodes = {m for t in tasks for m in t.moving_nodes}
         original_cost_view = cost
-        overlap_cost_view = SnodeCostView(lambda s: 0.0 if s in moving_nodes else original_cost_view(s))
+        overlap_cost_view = type(cost)(lambda s: 0.0 if s in moving_nodes else original_cost_view(s))
         placement_prefix_ns = overlap_cost_view.compute_prefix_ns(graph.order)
         blocked_windows_ns: list[tuple[float, float]] = []
         if self.link_sharing.collectives_take_turns:
@@ -189,7 +217,7 @@ class FsdpOverlapReorder(OverlapPass):
 
     def log_reorder_summary(
         self,
-        graph: SnodeGraph,
+        graph: GatherGraph,
         cost: SnodeCostView,
         tasks: list[TransferTask],
         launch_index_by_anchor: dict,
@@ -211,33 +239,9 @@ class FsdpOverlapReorder(OverlapPass):
                 call_state.link_collective_busy_ns / 1e6,
             )
 
-    # -- moving-node detection --------------------------------------------
-    def _collect_moving_nodes(self, launch, graph: SnodeGraph, cost: SnodeCostView) -> list[BaseSchedulerNode]:
-        """The snodes that must move together with the launch.
-
-        Coalesced: packed collective + its MultiOutput members (they depend on the
-        packed buffer and must stay immediately after it, before any wait).
-        no-bucket: just the launch (the wait stays put).
-        Always plus the upstream shard prep (see ``SnodeGraph.movable_prep_nodes``).
-        """
-        moving_nodes = [launch]
-        node = leaf_comm_node(launch)
-        if node is not None and (node.op_overload is COALESCED_ALL_GATHER_OP or is_ce_ag_coalesced_ir(node)):
-            moving_nodes.extend(graph.unpacks_of(launch))
-        if is_ce_ag_ir(node):
-            produced = set(launch.get_buffer_names())
-            readers = {u for name in produced for u in graph.users_by_buffer.get(name, ())}
-            for s in sorted(readers, key=graph.original_index_by_node.__getitem__):
-                if s in moving_nodes or contains_wait(s) or not cost.is_transparent(s):
-                    continue
-                if all(name in produced for name in (d.name for d in s.unmet_dependencies if not _is_fake_dep(d))):
-                    moving_nodes.append(s)
-        moving_nodes.extend(graph.movable_prep_nodes(moving_nodes))
-        return moving_nodes
-
     # -- consumer discovery ----------------------------------------------
     @staticmethod
-    def _has_nontransparent_consumer(moving_nodes, graph: SnodeGraph, cost: SnodeCostView) -> bool:
+    def _has_nontransparent_consumer(moving_nodes, graph: GatherGraph, cost: SnodeCostView) -> bool:
         """Whether the gather's result reaches a use that ``SnodeCostView.is_transparent``
         does not treat as a forwarder (waits, unpacks, ~zero-cost views).
         Skip waits among the moving nodes, including upstream H2D waits;
@@ -247,7 +251,7 @@ class FsdpOverlapReorder(OverlapPass):
         members = set(moving_nodes)
 
         def classify_wait(u):
-            if contains_wait(u) and u not in members:
+            if graph.is_wait(u) and u not in members:
                 return "wait", False
             return None, u in members or cost.is_transparent(u)
 
