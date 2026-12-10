@@ -26,21 +26,28 @@ from __future__ import annotations
 from bisect import insort
 
 
+def _live_range_events(start_index: int, free_after_index: int, transfer_bytes: int) -> tuple[tuple[int, int], ...]:
+    """A closed live range as byte deltas: ``+bytes`` at its start, ``-bytes`` just after its last reader.
+
+    Sorted with others, a range's ``-bytes`` lands before the ``+bytes`` of one starting right after it.
+    """
+    return (start_index, transfer_bytes), (free_after_index + 1, -transfer_bytes)
+
+
 class InflightMemoryBudget:
     """Occupancy of an in-flight byte budget by closed live ranges."""
 
     def __init__(self, budget_bytes: int) -> None:
         self.budget_bytes = budget_bytes
-        # (index, +bytes) where a range starts, (free_after_index + 1, -bytes) where it ends; kept sorted.
-        self._byte_delta_events: list[tuple[int, int]] = []
+        self._byte_delta_events: list[tuple[int, int]] = []  # ``_live_range_events`` of every reserved range, sorted
 
     def reserve_live_range(self, start_index: int, free_after_index: int, transfer_bytes: int) -> None:
-        insort(self._byte_delta_events, (start_index, transfer_bytes))
-        insort(self._byte_delta_events, (free_after_index + 1, -transfer_bytes))
+        for event in _live_range_events(start_index, free_after_index, transfer_bytes):
+            insort(self._byte_delta_events, event)
 
     def release_live_range(self, start_index: int, free_after_index: int, transfer_bytes: int) -> None:
-        self._byte_delta_events.remove((start_index, transfer_bytes))
-        self._byte_delta_events.remove((free_after_index + 1, -transfer_bytes))
+        for event in _live_range_events(start_index, free_after_index, transfer_bytes):
+            self._byte_delta_events.remove(event)
 
     def earliest_start_index(self, free_after_index: int, transfer_bytes: int) -> int:
         """Earliest index ``i`` where ``[i, free_after_index]`` still fits ``transfer_bytes`` in the budget."""
@@ -68,10 +75,8 @@ def inflight_peak_bytes(tasks, start_index_by_anchor) -> int:
     for task in tasks:
         start_index = start_index_by_anchor.get(task.anchor)
         if start_index is not None:
-            byte_delta_events.append((start_index, task.transfer_bytes))
-            byte_delta_events.append((task.free_after_index, -task.transfer_bytes))
-    # At one index, starts count before ends: the ranges are closed.
-    byte_delta_events.sort(key=lambda event: (event[0], event[1] < 0))
+            byte_delta_events.extend(_live_range_events(start_index, task.free_after_index, task.transfer_bytes))
+    byte_delta_events.sort()
     peak_bytes = live_bytes = 0
     for _, delta_bytes in byte_delta_events:
         live_bytes += delta_bytes
