@@ -134,7 +134,7 @@ def _reordered_node_names(
     max_resident_bytes=0,
     max_inflight_bytes=0,
     weight_budget_bytes=0,
-    bus_utilization=0.9,
+    link_utilization=0.9,
 ):
     """Run the pass; bandwidth is bytes/ns, i.e. GB/s.
 
@@ -149,7 +149,7 @@ def _reordered_node_names(
         max_resident_bytes=max_resident_bytes,
         max_inflight_bytes=max_inflight_bytes,
         weight_budget_bytes=weight_budget_bytes,
-        bus_utilization=bus_utilization,
+        link_utilization=link_utilization,
         runtime_ns_fn=lambda s: s.runtime_ns,
     )
     return [s.name for s in reorder_pass(order)]
@@ -194,18 +194,18 @@ def test_two_loads_do_not_spend_the_same_compute():
         _compute_node("user", 1e6, deps=["w0", "w1"]),
     ]
     graph = SnodeGraph(order)
-    p = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, max_inflight_bytes=12 * BYTES_PER_MIB)
+    task = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, max_inflight_bytes=12 * BYTES_PER_MIB)
     cost = CostView(lambda s: s.runtime_ns)
     call_state = H2dLoadCallState()
-    tasks = p.build_transfer_tasks(graph=graph, cost=cost, call_state=call_state)
-    p.assign_launch_indices(graph=graph, cost=cost, tasks=tasks, call_state=call_state)
+    tasks = task.build_transfer_tasks(graph=graph, cost=cost, call_state=call_state)
+    task.assign_launch_indices(graph=graph, cost=cost, tasks=tasks, call_state=call_state)
     schedule_result = call_state.load_schedule.schedule_result
-    unhidden_ns_by_anchor = schedule_result.unhidden_ns_by_anchor
+    exposed_ns_by_anchor = schedule_result.exposed_ns_by_anchor
 
     assert len(tasks) == 2
     assert [task.required_overlap_ns for task in tasks] == pytest.approx([629145.6, 629145.6])
-    assert unhidden_ns_by_anchor[tasks[0].anchor] == 0
-    assert unhidden_ns_by_anchor[tasks[1].anchor] == pytest.approx(258291.2), "the shared bus cannot hide 1.258 ms in 1 ms"
+    assert exposed_ns_by_anchor[tasks[0].anchor] == 0
+    assert exposed_ns_by_anchor[tasks[1].anchor] == pytest.approx(258291.2), "the shared bus cannot hide 1.258 ms in 1 ms"
     assert not schedule_result.inflight_budget_limited_anchors, "both buffers fit; the shortage is on the bus"
 
     out = _reordered_node_names(order, max_inflight_bytes=12 * BYTES_PER_MIB)
@@ -295,11 +295,11 @@ def test_inflight_budget_preserves_the_unhoisted_floor(configured_mib, expected_
     All three budgets let both transfers use the nearest sufficient kernel.
     """
     order = _two_conflicting_loads()
-    p = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
-    tasks = p.build_transfer_tasks(
+    task = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
+    tasks = task.build_transfer_tasks(
         graph=SnodeGraph(order), cost=CostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState()
     )
-    assert p._effective_inflight_budget_bytes(tasks) == expected_mib * BYTES_PER_MIB
+    assert task._effective_inflight_budget_bytes(tasks) == expected_mib * BYTES_PER_MIB
 
     out = _reordered_node_names(order, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
     assert out.index("ld0") < out.index("w0") and out.index("ld1") < out.index("w1")
