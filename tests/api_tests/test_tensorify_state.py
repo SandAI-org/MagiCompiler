@@ -26,7 +26,7 @@ def test_compilation_context_neither_reads_nor_leaves_float_specializations(tmp_
     """A float specialization another compile left set must not reach this one, and this one's must not outlive it:
     Dynamo names every frame's floats from "zf0", so a stale entry specializes the next frame's on its first attempt."""
     state = SimpleNamespace(
-        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path)),
+        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path), debug_dump=False),
         model_tag="tensorify_state",
         traced_files=set(),
         original_code_for_hook=test_compilation_context_neither_reads_nor_leaves_float_specializations.__code__,
@@ -44,7 +44,7 @@ def test_compilation_context_neither_reads_nor_leaves_float_specializations(tmp_
 def test_compilation_context_seeds_the_floats_its_cache_recorded(tmp_path):
     """A compile starts from the floats the last one under its model's cache directory restarted for."""
     state = SimpleNamespace(
-        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path)),
+        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path), debug_dump=False),
         model_tag="tensorify_seed",
         traced_files=set(),
         original_code_for_hook=test_compilation_context_seeds_the_floats_its_cache_recorded.__code__,
@@ -64,7 +64,7 @@ def test_compilation_context_preserves_unrelated_env_vars_set_inside(tmp_path, m
     monkeypatch.delenv(sentinel_key, raising=False)
     monkeypatch.delenv("TRITON_CACHE_AUTOTUNING", raising=False)
     state = SimpleNamespace(
-        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path)),
+        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path), debug_dump=False),
         model_tag="env_isolation",
         traced_files=set(),
         original_code_for_hook=test_compilation_context_preserves_unrelated_env_vars_set_inside.__code__,
