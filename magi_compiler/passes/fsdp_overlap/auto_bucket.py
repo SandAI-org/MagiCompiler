@@ -359,7 +359,7 @@ class FsdpAutoBucket:
                 continue
             simulated_order = next_order
             legal_buckets.append(members)
-        if not graph.is_dependency_safe(simulated_order):
+        if not graph.is_topological_order(simulated_order):
             raise RuntimeError("the merged order is not topological")
         return legal_buckets, params_by_cost_model
 
@@ -462,7 +462,7 @@ class FsdpAutoBucket:
             )
             if simulated_order is None:
                 return None
-        return simulated_order if SnodeGraph(order).is_dependency_safe(simulated_order) else None
+        return simulated_order if SnodeGraph(order).is_topological_order(simulated_order) else None
 
     # -- after the merge ----------------------------------------------------------
     def _record_coalesced_costs(self, coalesced_snode, output_snodes, gathered_bytes: int, params: BucketPlanParams) -> None:

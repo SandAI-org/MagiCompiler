@@ -452,8 +452,8 @@ def test_last_user_is_the_consumer_not_the_wait():
         bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, runtime_ns_fn=lambda s: s.runtime_ns
     ).build_transfer_tasks(graph=graph, cost=CostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState())
     assert len(tasks) == 1
-    assert tasks[0].ready_by_index == graph.original_index_by_node[order[2]]
-    assert tasks[0].free_after_index == graph.original_index_by_node[order[3]]
+    assert tasks[0].deadline_index == graph.original_index_by_node[order[2]]
+    assert tasks[0].last_user_index == graph.original_index_by_node[order[3]]
 
 
 def test_load_without_a_wait_is_left_alone():
@@ -615,7 +615,7 @@ def test_a_weight_without_host_copy_spends_the_residency_budget_first():
 
 
 def _equal_boundary_order():
-    """``ld0.free_after_index`` lands exactly on where ld1 wants to start."""
+    """``ld0.last_user_index`` lands exactly on where ld1 wants to start."""
     return [
         _compute_node("c0", 5e6),
         _load_node("ld0", 4),
@@ -660,14 +660,14 @@ def test_adjacent_closed_ranges_both_stay_offloaded():
     assert out.index("user0") < out.index("ld1"), "closed ranges may touch, not overlap"
 
 
-def _make_load_task(name, *, ready_by_index, free_after_index, transfer_bytes, required_overlap_ns=0.0):
+def _make_load_task(name, *, deadline_index, last_user_index, transfer_bytes, required_overlap_ns=0.0):
     """A ``H2dLoadTask`` carrying only the fields the memory and pricing helpers read."""
     return H2dLoadTask(
         anchor=FakeSnode(name, "load"),
         moving_nodes=(),
         host_slot=0,
-        ready_by_index=ready_by_index,
-        free_after_index=free_after_index,
+        deadline_index=deadline_index,
+        last_user_index=last_user_index,
         required_overlap_ns=required_overlap_ns,
         earliest_launch_index=0,
         transfer_bytes=transfer_bytes,
@@ -678,10 +678,10 @@ def test_latest_finish_chains_the_deadlines_backwards():
     """A transfer may not end after its own wait, nor after the next one starts."""
     compute_prefix_ns = [0.0, 100.0, 300.0, 600.0, 1000.0]
     early = _make_load_task(
-        "early", ready_by_index=2, free_after_index=4, transfer_bytes=BYTES_PER_MIB, required_overlap_ns=100.0
+        "early", deadline_index=2, last_user_index=4, transfer_bytes=BYTES_PER_MIB, required_overlap_ns=100.0
     )
     late = _make_load_task(
-        "late", ready_by_index=4, free_after_index=5, transfer_bytes=BYTES_PER_MIB, required_overlap_ns=250.0
+        "late", deadline_index=4, last_user_index=5, transfer_bytes=BYTES_PER_MIB, required_overlap_ns=250.0
     )
 
     limits = scheduler.latest_finish_times_ns([early, late], compute_prefix_ns)
@@ -713,8 +713,8 @@ def test_peak_counts_a_promoted_weight_twice_where_its_copy_runs():
     ``h2d_load`` copies even a resident slot into a fresh buffer, so a promoted
     weight costs its bytes for the whole graph AND again where its load runs.
     """
-    kept = _make_load_task("kept", ready_by_index=4, free_after_index=3, transfer_bytes=4 * BYTES_PER_MIB)
-    resident = _make_load_task("resident", ready_by_index=11, free_after_index=11, transfer_bytes=8 * BYTES_PER_MIB)
+    kept = _make_load_task("kept", deadline_index=4, last_user_index=3, transfer_bytes=4 * BYTES_PER_MIB)
+    resident = _make_load_task("resident", deadline_index=11, last_user_index=11, transfer_bytes=8 * BYTES_PER_MIB)
     original_index_by_node = {kept.anchor: 0, resident.anchor: 10}
     launch_index_by_anchor = {kept.anchor: 0}
     resident_anchors = {resident.anchor}
@@ -724,7 +724,7 @@ def test_peak_counts_a_promoted_weight_twice_where_its_copy_runs():
     )
     assert peak_bytes == 8 * BYTES_PER_MIB + 8 * BYTES_PER_MIB
 
-    resident = dataclasses.replace(resident, free_after_index=3)  # its buffer now overlaps the kept load's
+    resident = dataclasses.replace(resident, last_user_index=3)  # its buffer now overlaps the kept load's
     original_index_by_node[resident.anchor] = 1
     peak_bytes = memory.weight_storage_peak_bytes(
         [kept, resident], launch_index_by_anchor, original_index_by_node, resident_anchors
@@ -753,17 +753,17 @@ def test_inflight_peak_counts_closed_interval_touch():
     """Same-index start/end is overlap under a closed interval; peak is the sum."""
 
     class _Fake:
-        def __init__(self, free_after_index, transfer_bytes):
+        def __init__(self, last_user_index, transfer_bytes):
             self.anchor = object()
-            self.free_after_index = free_after_index
+            self.last_user_index = last_user_index
             self.transfer_bytes = transfer_bytes
 
-    earlier = _Fake(free_after_index=4, transfer_bytes=100)
-    later = _Fake(free_after_index=7, transfer_bytes=50)
+    earlier = _Fake(last_user_index=4, transfer_bytes=100)
+    later = _Fake(last_user_index=7, transfer_bytes=50)
     peak = memory.inflight_peak_bytes([earlier, later], {earlier.anchor: 0, later.anchor: 4})
     assert peak == 150
 
-    later_after = _Fake(free_after_index=7, transfer_bytes=50)
+    later_after = _Fake(last_user_index=7, transfer_bytes=50)
     peak_adjacent = memory.inflight_peak_bytes([earlier, later_after], {earlier.anchor: 0, later_after.anchor: 5})
     assert peak_adjacent == 100
 
@@ -833,8 +833,8 @@ def test_pick_weight_for_deficit_prefers_rank_private_over_host_shared():
         moving_nodes=(),
         host_slot=0,
         host_sharing_group_size=8,
-        ready_by_index=1,
-        free_after_index=2,
+        deadline_index=1,
+        last_user_index=2,
         required_overlap_ns=0.0,
         earliest_launch_index=0,
         transfer_bytes=2 * BYTES_PER_MIB,
@@ -844,8 +844,8 @@ def test_pick_weight_for_deficit_prefers_rank_private_over_host_shared():
         moving_nodes=(),
         host_slot=1,
         host_sharing_group_size=1,
-        ready_by_index=1,
-        free_after_index=2,
+        deadline_index=1,
+        last_user_index=2,
         required_overlap_ns=0.0,
         earliest_launch_index=0,
         transfer_bytes=4 * BYTES_PER_MIB,

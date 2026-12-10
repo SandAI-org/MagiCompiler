@@ -20,8 +20,8 @@ and a task should start as LATE as that allows so its buffer lives briefly.
 ``schedule_transfers_alap`` solves that on the time axis (the compute prefix sum), where
 a long kernel's leftover time is simply there for the next task.
 
-A task's ``ready_by_index`` is the first index its transfer has to be done by,
-so ``ready_by_index - 1`` is where it sits unhoisted: a load in front of its
+A task's ``deadline_index`` is the first index its transfer has to be done by,
+so ``deadline_index - 1`` is where it sits unhoisted: a load in front of its
 wait, a gather at its own position.
 
 ``blocked_windows_ns`` are sorted, disjoint spans of that axis taken by collectives
@@ -44,7 +44,7 @@ from .task import ScheduleResult, TransferTask
 
 def unhoisted_index(task: TransferTask) -> int:
     """Where a task sits when it is not hoisted at all: against its own deadline."""
-    return max(task.earliest_launch_index, task.ready_by_index - 1)
+    return max(task.earliest_launch_index, task.deadline_index - 1)
 
 
 def _idle_link_cost_per_ns(tasks: Sequence[TransferTask], compute_prefix_ns: Sequence[float]) -> float:
@@ -158,7 +158,7 @@ def latest_finish_times_ns(
     finish_limit_ns = float("inf")
     finish_ns_by_anchor: dict = {}
     for task in reversed(active_tasks):
-        deadline_ns = compute_prefix_ns[task.ready_by_index]
+        deadline_ns = compute_prefix_ns[task.deadline_index]
         finish_limit_ns = min(deadline_ns, finish_limit_ns)
         if blocked_windows_ns:
             start_ns = _plan_start_between_windows(
@@ -180,18 +180,18 @@ def latest_legal_launch_index(
     compute_prefix_ns: list[float],
     transfer_start_ns: float,
     earliest_index: int,
-    ready_by_index: int,
+    deadline_index: int,
     previous_launch_index: int,
 ) -> int:
     """Latest snode whose compute prefix still reaches ``transfer_start_ns``.
 
-    Clamped into ``[earliest_index, ready_by_index)`` -- a transfer must follow
+    Clamped into ``[earliest_index, deadline_index)`` -- a transfer must follow
     its producers and precede its own deadline -- and never before the task
     placed ahead of it, which holds an earlier slot, so the stream issues the
     transfers in the order the resource was scheduled to run them.
     """
-    latest_index = max(earliest_index, ready_by_index - 1)
-    search_end = max(earliest_index + 1, ready_by_index)
+    latest_index = max(earliest_index, deadline_index - 1)
+    search_end = max(earliest_index + 1, deadline_index)
     launch_index = bisect_right(compute_prefix_ns, transfer_start_ns, earliest_index, search_end) - 1
     return min(latest_index, max(earliest_index, previous_launch_index, launch_index))
 
@@ -223,9 +223,9 @@ def schedule_transfers_alap(
     tasks_on_link = [t for t in tasks if t.anchor not in resident_anchors]
     inflight_memory = InflightMemoryBudget(inflight_budget_bytes)
     for task in tasks_on_link:
-        inflight_memory.reserve_live_range(unhoisted_index(task), task.free_after_index, task.transfer_bytes)
+        inflight_memory.reserve_live_range(unhoisted_index(task), task.last_user_index, task.transfer_bytes)
 
-    tasks_by_deadline = sorted(tasks_on_link, key=lambda t: (t.ready_by_index, original_index_by_node[t.anchor]))
+    tasks_by_deadline = sorted(tasks_on_link, key=lambda t: (t.deadline_index, original_index_by_node[t.anchor]))
     finish_ns_by_anchor = latest_finish_times_ns(tasks_by_deadline, compute_prefix_ns, blocked_windows_ns)
     window_starts_ns = [window_start_ns for window_start_ns, _ in blocked_windows_ns]
 
@@ -236,8 +236,8 @@ def schedule_transfers_alap(
     link_free_ns = 0.0
     previous_launch_index = -1
     for task in tasks_by_deadline:
-        inflight_memory.release_live_range(unhoisted_index(task), task.free_after_index, task.transfer_bytes)
-        memory_lower_index = inflight_memory.earliest_start_index(task.free_after_index, task.transfer_bytes)
+        inflight_memory.release_live_range(unhoisted_index(task), task.last_user_index, task.transfer_bytes)
+        memory_lower_index = inflight_memory.earliest_start_index(task.last_user_index, task.transfer_bytes)
         earliest_launch_index = max(task.earliest_launch_index, memory_lower_index)
 
         # As late as the deadlines allow, but never before the task is legal to
@@ -246,7 +246,7 @@ def schedule_transfers_alap(
         requested_start_ns = max(release_ns, finish_ns_by_anchor[task.anchor] - task.required_overlap_ns)
         placement = _place_from(
             max(requested_start_ns, link_free_ns),
-            compute_prefix_ns[task.ready_by_index],
+            compute_prefix_ns[task.deadline_index],
             task.required_overlap_ns,
             blocked_windows_ns,
             window_starts_ns,
@@ -259,11 +259,11 @@ def schedule_transfers_alap(
             inflight_budget_limited_anchors.add(task.anchor)
 
         launch_index = latest_legal_launch_index(
-            compute_prefix_ns, placement.start_ns, earliest_launch_index, task.ready_by_index, previous_launch_index
+            compute_prefix_ns, placement.start_ns, earliest_launch_index, task.deadline_index, previous_launch_index
         )
         launch_index_by_anchor[task.anchor] = launch_index
         previous_launch_index = launch_index
-        inflight_memory.reserve_live_range(launch_index, task.free_after_index, task.transfer_bytes)
+        inflight_memory.reserve_live_range(launch_index, task.last_user_index, task.transfer_bytes)
     return ScheduleResult(
         launch_index_by_anchor=launch_index_by_anchor,
         exposed_ns_by_anchor=exposed_ns_by_anchor,
