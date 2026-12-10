@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import torch.fx as fx
 
-from ..eager_utils import WAIT_TENSOR, eager_weight_gathers, issues_eager_collective, traced_tensor
+from ..eager_utils import eager_weight_gathers, issues_eager_collective, traced_tensor
 from ..transfer_overlap import EagerCostView, EagerGraph
 
 
@@ -39,9 +39,6 @@ class EagerGatherGraph(EagerGraph):
 
     def issues_collective(self, node: fx.Node) -> bool:
         return issues_eager_collective(node)
-
-    def is_wait(self, node: fx.Node) -> bool:
-        return node.target is WAIT_TENSOR
 
     def moving_nodes_of(self, launch: fx.Node, cost: EagerCostView) -> list[fx.Node]:
         """The launch, a coalesced one's ``getitem`` unpacks, and the upstream shard prep.

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from torch._inductor.comms import _is_fake_dep
 from torch._inductor.scheduler import BaseSchedulerNode
-from torch._inductor.utils import contains_wait
 
 from magi_compiler.profiling.runtime_estimator import snode_issues_collective
 
@@ -38,9 +37,6 @@ class SnodeGatherGraph(SnodeGraph):
     def issues_collective(self, snode: BaseSchedulerNode) -> bool:
         return snode_issues_collective(snode)
 
-    def is_wait(self, snode: BaseSchedulerNode) -> bool:
-        return contains_wait(snode)
-
     def moving_nodes_of(self, launch: BaseSchedulerNode, cost: SnodeCostView) -> list[BaseSchedulerNode]:
         """The snodes that must move together with the launch.
 
@@ -55,9 +51,8 @@ class SnodeGatherGraph(SnodeGraph):
             moving_nodes.extend(self.unpacks_of(launch))
         if is_ce_ag_ir(node):
             produced = set(launch.get_buffer_names())
-            readers = {u for name in produced for u in self.users_by_buffer.get(name, ())}
-            for s in self._sort_by_graph_order(readers):
-                if s in moving_nodes or contains_wait(s) or not cost.is_transparent(s):
+            for s in self._sort_by_graph_order(self.readers_of(launch)):
+                if s in moving_nodes or self.is_wait(s) or not cost.is_transparent(s):
                     continue
                 if all(name in produced for name in (d.name for d in s.unmet_dependencies if not _is_fake_dep(d))):
                     moving_nodes.append(s)
