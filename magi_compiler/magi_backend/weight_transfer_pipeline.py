@@ -158,9 +158,7 @@ def build_transfer_overlap_passes(
         # Rank-local: placing loads issues no collective.
         passes.append(
             H2dLoadReorder(
-                bandwidth_bytes_per_ns=get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(
-                    offload_config.offload_h2d_bandwidth_gbps
-                ),
+                bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(offload_config),
                 weight_budget_bytes=_mib_to_bytes(offload_config.offload_max_device_weight_mib),
                 runtime_ns_fn=costs,
                 share_link_with_collectives=link_sharing.loads_take_turns_with_collectives,
@@ -170,6 +168,10 @@ def build_transfer_overlap_passes(
         # After every placement: it rewrites only the kernel name the wrapper emits.
         passes.append(RouteCollectivesToLinkStream(link_sharing))
     return passes
+
+
+def _h2d_bandwidth_bytes_per_ns(offload_config: OffloadConfig) -> float:
+    return get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(offload_config.offload_h2d_bandwidth_gbps)
 
 
 def _resolve_link_sharing(transfer_link_sharing: str) -> LinkSharing:
@@ -321,13 +323,14 @@ class WeightTransferPipeline:
             return False
         insert_h2d_loads(graph)
         if self._backend == "eager":
-            # The eager backend runs this FX order as is; Inductor's H2dLoadReorder never sees it.
-            hoist_h2d_loads_in_fx(
-                graph,
-                _mib_to_bytes(self._offload_config.offload_max_device_weight_mib),
-                share_link_with_collectives=self._link_sharing.loads_take_turns_with_collectives,
-                bandwidth_bytes_per_ns=get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(
-                    self._offload_config.offload_h2d_bandwidth_gbps
-                ),
-            )
+            self._hoist_loads_in_fx(graph)
         return True
+
+    def _hoist_loads_in_fx(self, graph: fx.GraphModule) -> None:
+        # Inductor places them in H2dLoadReorder; eager runs this FX order as is.
+        hoist_h2d_loads_in_fx(
+            graph,
+            _mib_to_bytes(self._offload_config.offload_max_device_weight_mib),
+            share_link_with_collectives=self._link_sharing.loads_take_turns_with_collectives,
+            bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(self._offload_config),
+        )

@@ -19,6 +19,7 @@ import torch
 import torch.fx as fx
 
 from magi_compiler.passes.weight_offload import hoist_h2d_loads_in_fx, time_and_place_h2d_loads_again
+from magi_compiler.passes.weight_offload.runtime import host_weights
 from magi_compiler.passes.weight_offload.runtime.h2d_op import H2D_LOAD
 from magi_compiler.passes.weight_offload.schedule import fx_hoist
 
@@ -50,6 +51,7 @@ class _FakeHostWeightStore:
 def store(monkeypatch) -> _FakeHostWeightStore:
     fake_store = _FakeHostWeightStore()
     monkeypatch.setattr(fx_hoist, "get_global_host_weight_store", lambda: fake_store)
+    monkeypatch.setattr(host_weights, "get_global_host_weight_store", lambda: fake_store)
     return fake_store
 
 
@@ -156,10 +158,11 @@ def test_without_link_sharing_a_load_launches_ahead_of_the_collective():
 
 def _place_on_measured_costs(graph_module: fx.GraphModule, mm_ns: list[float], all_to_all_ns: float = 0.0) -> None:
     nodes = list(graph_module.graph.nodes)
-    placement = next(node.meta[key] for node in nodes if (key := fx_hoist._MEASURED_PLACEMENT_META_KEY) in node.meta)
-    compute_ns_by_node = dict(zip((node for node in nodes if node.target is _MM), mm_ns))
-    link_ns_by_collective = {node: all_to_all_ns for node in nodes if node.target is _ALL_TO_ALL}
-    fx_hoist._place_by_measured_time(graph_module, placement, compute_ns_by_node, link_ns_by_collective)
+    costs = fx_hoist._MeasuredCosts(
+        compute_ns_by_node=dict(zip((node for node in nodes if node.target is _MM), mm_ns)),
+        link_ns_by_collective={node: all_to_all_ns for node in nodes if node.target is _ALL_TO_ALL},
+    )
+    fx_hoist._place_by_measured_time(graph_module, fx_hoist._measured_placement_of(graph_module), costs)
 
 
 def test_measured_costs_launch_a_load_just_in_time_behind_a_long_kernel():

@@ -61,7 +61,7 @@ from ...transfer_overlap import (
 from .h2d_snode import host_slot_of_load, load_bytes
 
 _MAX_BUDGET_SPLIT_ROUNDS = 5
-"""Times ``assign_launch_indices`` may grow the in-flight budget out of the residency one."""
+"""Times ``plan_load_schedule`` may grow the in-flight budget out of the residency one."""
 
 _DENSITY_SEARCH_STEPS = 8
 """Bisection steps for the target bus density; 8 lands within 0.4% of it."""
@@ -153,7 +153,6 @@ class H2dLoadReorder(OverlapPass):
                 magi_logger.debug("h2d load reorder: %s has no wait; leaving it in place", load.get_name())
                 continue
             transfer_bytes = load_bytes(moving_nodes)
-            required_overlap_ns = transfer_bytes / self.bandwidth_bytes_per_ns * self.window_scale + self.window_margin_ns
             host_slot = host_slot_of_load(load)
             tasks.append(
                 H2dLoadTask(
@@ -163,7 +162,7 @@ class H2dLoadReorder(OverlapPass):
                     host_sharing_group_size=store.host_sharing_group_size(host_slot),
                     deadline_index=min(original_index_by_node[w] for w in waits),
                     last_user_index=graph.last_user_index(moving_nodes, waits),
-                    required_overlap_ns=required_overlap_ns,
+                    required_overlap_ns=self.required_overlap_ns(transfer_bytes),
                     earliest_launch_index=graph.earliest_legal_index(moving_nodes),
                     transfer_bytes=transfer_bytes,
                 )
@@ -173,7 +172,6 @@ class H2dLoadReorder(OverlapPass):
     def assign_launch_indices(
         self, graph: SnodeGraph, cost: CostView, tasks: list[H2dLoadTask], call_state: H2dLoadCallState
     ) -> dict:
-        original_index_by_node = graph.original_index_by_node
         placement_prefix_ns = cost.compute_prefix_ns(graph.order)
         blocked_windows_ns: list[tuple[float, float]] = []
         if self.share_link_with_collectives:
@@ -182,44 +180,10 @@ class H2dLoadReorder(OverlapPass):
             call_state.link_collective_count = len(busy_spans)
             call_state.link_collective_busy_ns = sum(end_ns - start_ns for start_ns, end_ns in busy_spans)
         call_state.placement_prefix_ns = placement_prefix_ns
-        device_only_tasks = self._tasks_without_host_copy(tasks)
-        device_only_anchors = frozenset(task.anchor for task in device_only_tasks)
-        device_only_bytes = sum(task.transfer_bytes for task in device_only_tasks)
-        promotable_tasks = [task for task in tasks if task.anchor not in device_only_anchors]
-        best_schedule: LoadSchedule | None = None
-        # TODO: take device_only_bytes out of weight_budget_bytes before _iter_budget_splits divides it, and leave
-        # device-only tasks out of its unhoisted in-flight floor. A split whose resident share is below
-        # device_only_bytes clamps the residency search to zero yet still hands the scheduler its full in-flight
-        # share, so on a later compile device-only plus in-flight can exceed the budget (12 MiB budget, 4 MiB
-        # device-only, two 6 MiB loads whose buffers never overlap: 4 + 12 = 16 MiB instead of 4 + 6).
-        for resident_budget_bytes, inflight_budget_bytes in self._iter_budget_splits(tasks):
-            resident_anchors = device_only_anchors | self.search_resident_weights(
-                tasks=promotable_tasks,
-                compute_prefix_ns=placement_prefix_ns,
-                resident_budget_bytes=max(0, resident_budget_bytes - device_only_bytes),
-            )
-            schedule_result = schedule_transfers_alap(
-                tasks,
-                placement_prefix_ns,
-                original_index_by_node,
-                inflight_budget_bytes,
-                off_bus_anchors=resident_anchors,
-                blocked_windows_ns=blocked_windows_ns,
-            )
-            total_unhidden_ns = schedule_result.total_unhidden_ns
-            if best_schedule is None or total_unhidden_ns < best_schedule.schedule_result.total_unhidden_ns - 1e-9:
-                best_schedule = LoadSchedule(
-                    resident_anchors=resident_anchors,
-                    inflight_budget_bytes=inflight_budget_bytes,
-                    schedule_result=schedule_result,
-                )
-            # Only an in-flight shortage is worth buying more in-flight room for;
-            # if the bus itself is full, taking bytes off residency makes it worse.
-            if total_unhidden_ns <= 0 or not schedule_result.inflight_budget_limited_anchors:
-                break
-        assert best_schedule is not None  # _iter_budget_splits always yields at least once
-        call_state.load_schedule = best_schedule
-        return best_schedule.schedule_result.launch_index_by_anchor
+        call_state.load_schedule = self.plan_load_schedule(
+            tasks, placement_prefix_ns, graph.original_index_by_node, blocked_windows_ns
+        )
+        return call_state.load_schedule.schedule_result.launch_index_by_anchor
 
     def on_commit(self, graph: SnodeGraph, tasks: list[H2dLoadTask], call_state: H2dLoadCallState) -> None:
         resident_anchors = call_state.load_schedule.resident_anchors
@@ -304,7 +268,53 @@ class H2dLoadReorder(OverlapPass):
             f"the {inflight_budget_bytes} B budget it was placed under"
         )
 
-    # -- planning ---------------------------------------------------------
+    # -- planning on a time axis: also what the eager backend's fx_hoist places with ----
+    def required_overlap_ns(self, transfer_bytes: int) -> float:
+        """Compute time that hides a load of ``transfer_bytes``."""
+        return transfer_bytes / self.bandwidth_bytes_per_ns * self.window_scale + self.window_margin_ns
+
+    def plan_load_schedule(
+        self, tasks: list[H2dLoadTask], compute_prefix_ns, original_index_by_node: dict, blocked_windows_ns=()
+    ) -> LoadSchedule:
+        """Of the residency / in-flight budget splits tried, the one leaving the least transfer unhidden."""
+        best_schedule: LoadSchedule | None = None
+        # TODO: take device_only_bytes out of weight_budget_bytes before iter_budget_splits divides it, and leave
+        # device-only tasks out of its unhoisted in-flight floor. A split whose resident share is below
+        # device_only_bytes clamps the residency search to zero yet still hands the scheduler its full in-flight
+        # share, so on a later compile device-only plus in-flight can exceed the budget (12 MiB budget, 4 MiB
+        # device-only, two 6 MiB loads whose buffers never overlap: 4 + 12 = 16 MiB instead of 4 + 6).
+        for resident_budget_bytes, inflight_budget_bytes in self.iter_budget_splits(tasks):
+            resident_anchors = self.choose_resident_anchors(tasks, compute_prefix_ns, resident_budget_bytes)
+            schedule_result = schedule_transfers_alap(
+                tasks,
+                compute_prefix_ns,
+                original_index_by_node,
+                inflight_budget_bytes,
+                off_bus_anchors=resident_anchors,
+                blocked_windows_ns=blocked_windows_ns,
+            )
+            total_unhidden_ns = schedule_result.total_unhidden_ns
+            if best_schedule is None or total_unhidden_ns < best_schedule.schedule_result.total_unhidden_ns - 1e-9:
+                best_schedule = LoadSchedule(resident_anchors, inflight_budget_bytes, schedule_result)
+            # Only an in-flight shortage is worth buying more in-flight room for;
+            # if the bus itself is full, taking bytes off residency makes it worse.
+            if total_unhidden_ns <= 0 or not schedule_result.inflight_budget_limited_anchors:
+                break
+        assert best_schedule is not None  # iter_budget_splits always yields at least once
+        return best_schedule
+
+    def choose_resident_anchors(self, tasks, compute_prefix_ns, resident_budget_bytes: int) -> frozenset:
+        """Every load without a host copy, plus what ``search_resident_weights`` buys with the rest of the budget."""
+        device_only_tasks = self._tasks_without_host_copy(tasks)
+        device_only_anchors = frozenset(task.anchor for task in device_only_tasks)
+        device_only_bytes = sum(task.transfer_bytes for task in device_only_tasks)
+        return device_only_anchors | self.search_resident_weights(
+            tasks=[task for task in tasks if task.anchor not in device_only_anchors],
+            compute_prefix_ns=compute_prefix_ns,
+            resident_budget_bytes=max(0, resident_budget_bytes - device_only_bytes),
+        )
+
+    # -- task inputs ------------------------------------------------------
     @staticmethod
     def _load_nodes_and_waits(load, graph: SnodeGraph) -> tuple[list, list]:
         """The load plus the ``MultiOutput`` unpack its result reaches readers through, and the waits guarding it."""
@@ -343,7 +353,7 @@ class H2dLoadReorder(OverlapPass):
             * self.bandwidth_bytes_per_ns
         )
 
-    def _iter_budget_splits(self, tasks):
+    def iter_budget_splits(self, tasks):
         """Try residency-first splits, starting at the unhoisted floor or twice the largest load.
         Further splits trade one load's worth of residency for in-flight room."""
         minimum_inflight_bytes = inflight_peak_bytes(tasks, {p.anchor: unhoisted_index(p) for p in tasks})

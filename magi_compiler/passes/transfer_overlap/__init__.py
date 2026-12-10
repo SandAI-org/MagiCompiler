@@ -31,8 +31,8 @@ accounting and cross-rank agreement are written once, here.
 
 from .base import DEFAULT_WINDOW_MARGIN_NS, OverlapCallState, OverlapPass
 from .cost import CostView
-from .graph import SnodeGraph
-from .link_windows import LinkSharing, free_time_axis, link_busy_spans_ns
+from .graph import SnodeGraph, order_by_launch_index
+from .link_windows import LinkCollective, LinkSharing, busy_spans_ns, free_time_axis, link_busy_spans_ns
 from .memory import (
     InflightMemoryBudget,
     inflight_peak_bytes,
@@ -55,6 +55,7 @@ __all__ = [
     "OverlapPass",
     "CostView",
     "SnodeGraph",
+    "order_by_launch_index",
     "ScheduleResult",
     "TransferTask",
     "InflightMemoryBudget",
@@ -67,7 +68,9 @@ __all__ = [
     "latest_legal_launch_index",
     "latest_finish_times_ns",
     "unhoisted_index",
+    "LinkCollective",
     "LinkSharing",
+    "busy_spans_ns",
     "free_time_axis",
     "link_busy_spans_ns",
 ]

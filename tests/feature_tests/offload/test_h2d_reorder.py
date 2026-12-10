@@ -907,7 +907,7 @@ def test_search_resident_weights_brackets_below_one_256th_on_compute_rich_graphs
     tasks = reorder.build_transfer_tasks(graph=graph, cost=cost, call_state=H2dLoadCallState())
     compute_prefix_ns = cost.compute_prefix_ns(graph.order)
 
-    resident_anchors = reorder._search_resident_weights(
+    resident_anchors = reorder.search_resident_weights(
         tasks=tasks, compute_prefix_ns=compute_prefix_ns, resident_budget_bytes=40 * BYTES_PER_MIB
     )
     resident_bytes = sum(t.transfer_bytes for t in tasks if t.anchor in resident_anchors)

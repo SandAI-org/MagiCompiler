@@ -194,13 +194,18 @@ class SnodeGraph:
                 continue
             for member in task.moving_nodes:
                 launch_index_by_member[member] = launch_index
+        return order_by_launch_index(self.order, self.original_index_by_node, launch_index_by_member)
 
-        def _sort_key(node):
-            original_index = self.original_index_by_node[node]
-            launch_index = launch_index_by_member.get(node)
-            if launch_index is None:
-                return (original_index, 0.0)
-            # Members keep their internal order through the original index.
-            return (launch_index - 0.5, original_index)
 
-        return sorted(self.order, key=_sort_key)
+def order_by_launch_index(order: list, original_index_by_node: Mapping, launch_index_by_node: Mapping) -> list:
+    """``order`` with each node in ``launch_index_by_node`` just before the node originally at its launch index.
+
+    Nodes sharing a launch index keep their original order; every other node keeps its original index.
+    """
+
+    def sort_key(node) -> tuple:
+        original_index = original_index_by_node[node]
+        launch_index = launch_index_by_node.get(node)
+        return (original_index, 0.0) if launch_index is None else (launch_index - 0.5, original_index)
+
+    return sorted(order, key=sort_key)
