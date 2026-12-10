@@ -587,7 +587,19 @@ def triton_cache_dump_path(cache_root_dir: str) -> Path:
 
 
 def inductor_cache_dump_path(cache_root_dir: str) -> Path:
-    return Path(cache_root_dir) / "inductor_cache"
+    """Inductor's cache, one directory per device index.
+
+    Inductor writes the index of the device it generated for into the module itself --
+    ``_DeviceGuard(N)``, ``set_device(N)``, ``streamN`` -- so an entry only runs on the device that
+    produced it, and the key it is filed under carries that index only as far as the example inputs'
+    metadata carries it. Where it does not, ranks on different devices of one host share a key, and a
+    rank whose lookup falls after another rank's write runs that rank's module: it allocates its
+    outputs on the other device and hands the kernel pointers from its own. Ranks that compile in
+    step miss together and never read each other's entries, which is what has made one shared
+    directory look safe.
+    """
+    device = torch.cuda.current_device() if torch.cuda.is_available() else 0
+    return Path(cache_root_dir) / "inductor_cache" / f"device{device}"
 
 
 def inductor_compile_config_hash(inductor_compile_config: dict[str, Any]) -> str:
