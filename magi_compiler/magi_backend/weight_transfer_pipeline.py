@@ -166,9 +166,10 @@ def build_transfer_overlap_passes(
 
 def _h2d_load_reorder(*, offload_config: OffloadConfig, link_sharing: LinkSharing, runtime_ns_fn=None) -> H2dLoadReorder:
     """The one load placement both backends run: Inductor on its scheduler nodes, eager on its FX graph."""
-    store = get_global_host_weight_store()
     return H2dLoadReorder(
-        bandwidth_bytes_per_ns=store.h2d_bandwidth_bytes_per_ns(offload_config.offload_h2d_bandwidth_gbps),
+        bandwidth_bytes_per_ns=get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(
+            offload_config.offload_h2d_bandwidth_gbps
+        ),
         weight_budget_bytes=_mib_to_bytes(offload_config.offload_max_device_weight_mib),
         runtime_ns_fn=runtime_ns_fn,
         share_link_with_collectives=link_sharing.loads_take_turns_with_collectives,
