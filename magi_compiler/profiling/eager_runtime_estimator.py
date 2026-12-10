@@ -68,7 +68,7 @@ class EagerProfilingRuntimeEstimator:
         self.sync_across_ranks = sync_across_ranks
         self._link_bandwidth_bytes_per_ns = max(1e-6, link_bandwidth_bytes_per_ns)
         self._unmeasured_ops: list[str] = []
-        self._ns_by_key: dict = {}  # across calls: graph pieces share most of their ops
+        self._ns_by_key: dict = {}  # by ``_op_key``: a repeated layer's ops are timed once
 
     def runtime_ns_by_node(self, nodes: list[fx.Node]) -> dict[fx.Node, float]:
         key_by_node = {node: _op_key(node) for node in nodes if _is_priced(node)}

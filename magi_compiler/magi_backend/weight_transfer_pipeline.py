@@ -16,9 +16,10 @@
 
 FSDP lowers weight redistributes to explicit gathers; graph weight offload binds
 weights to host slots and splices in ``magi::h2d_load``.  Either way the
-transfers are then placed behind compute on each split piece, when the backend
-compiles it: Inductor's scheduler runs the passes on its nodes, ``EagerAdaptor``
-on the FX piece.
+transfers are then placed behind compute when the backend compiles the graph,
+which stays one piece: graph weight offload requires ``disable_graph_split`` and
+FSDP overlap turns off without it.  Inductor's scheduler runs the passes on its
+nodes, ``EagerAdaptor`` on the FX graph.
 """
 
 from __future__ import annotations
@@ -181,7 +182,6 @@ def build_eager_transfer_overlap_passes(
     if any_rank_inserted_loads:
         costs = EagerCostTable()
         reorder = _h2d_load_reorder(offload_config=offload_config, link_sharing=link_sharing, runtime_ns_fn=costs)
-        # One estimator for every piece of the graph, so an op the pieces share is profiled once.
         estimator = EagerProfilingRuntimeEstimator(
             sync_across_ranks=_compiles_in_rank_lockstep(fsdp_config=fsdp_config, offload_config=offload_config),
             link_bandwidth_bytes_per_ns=reorder.bandwidth_bytes_per_ns,
