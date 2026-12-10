@@ -30,7 +30,7 @@ from torch import distributed as dist
 from torch import nn
 from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
-from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, magi_cache_dump_path, triton_cache_dump_path
+from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, triton_cache_dump_path
 from magi_compiler.cuda.cudart import pin_memory_in_place
 from magi_compiler.magi_backend.magi_compiler_base import MagiCompileState
 from magi_compiler.utils import compilation_counter, envs, magi_logger
@@ -518,7 +518,6 @@ def _compilation_context(state: MagiCompileState):
       managed cache tree.
     - explain_compilation: capture compilation debug artifacts, unless ``debug_dump`` is off.
     """
-    from .magi_backend.magi_backend import SEEDED_FLOAT_SPECIALIZATIONS, seed_float_specializations
     from .magi_depyf.inspect import explain_compilation
 
     _debug_dump_path = debug_dump_path(state.compile_config.cache_root_dir, state.model_tag)
@@ -547,12 +546,10 @@ def _compilation_context(state: MagiCompileState):
         explain_compilation(_debug_dump_path.as_posix()) if state.compile_config.debug_dump else nullcontext(),
     ):
         TensorifyState.clear()
-        model_cache_dir = magi_cache_dump_path(state.compile_config.cache_root_dir, state.model_tag)
-        seeded = SEEDED_FLOAT_SPECIALIZATIONS.set(seed_float_specializations(model_cache_dir))
+        state.float_specializations.seed()
         try:
             yield
         finally:
-            SEEDED_FLOAT_SPECIALIZATIONS.reset(seeded)
             TensorifyState.clear()
 
 

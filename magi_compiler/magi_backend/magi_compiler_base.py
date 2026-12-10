@@ -26,8 +26,9 @@ from typing import Callable, Literal
 
 import torch
 
-from magi_compiler.config import CompileConfig, model_rank_dir_name
+from magi_compiler.config import CompileConfig, magi_cache_dump_path, model_rank_dir_name
 from magi_compiler.magi_backend._aot_compat import extract_aot_artifacts_from_fn, load_aot_artifacts, save_aot_artifacts
+from magi_compiler.magi_backend.float_specializations import FloatSpecializations
 from magi_compiler.magi_backend.magi_backend import init_backend
 from magi_compiler.magi_depyf.timeline import emit_after_dynamo_bytecode_transform, observe_lifecycle
 from magi_compiler.utils import OrderedSet, compute_code_hash, compute_hash, compute_module_state_hash, magi_logger
@@ -94,6 +95,7 @@ class MagiCompileState:
         self.model_tag = model_tag
         self.dynamic_arg_dims = dynamic_arg_dims
         self.traced_files: OrderedSet = OrderedSet()
+        self.float_specializations = FloatSpecializations(magi_cache_dump_path(compile_config.cache_root_dir, model_tag))
         self.inductor_compile_config: dict = {}
         self.target_method_name: str | None = None
         self.target_function: Callable | None = None
@@ -122,7 +124,12 @@ class MagiCompileState:
         if self.compiled_entry is not None:
             return
         backend = init_backend(
-            self.compile_config, self.model_tag, self.traced_files, self.inductor_compile_config, compile_obj=self.obj
+            self.compile_config,
+            self.model_tag,
+            self.traced_files,
+            self.inductor_compile_config,
+            compile_obj=self.obj,
+            float_specializations=self.float_specializations,
         )
         options = None
         if isinstance(backend, str) and backend == "inductor":

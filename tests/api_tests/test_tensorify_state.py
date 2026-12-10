@@ -19,7 +19,7 @@ from torch._dynamo.symbolic_convert import TensorifyState
 
 from magi_compiler._api import _compilation_context
 from magi_compiler.config import magi_cache_dump_path
-from magi_compiler.magi_backend.magi_backend import FLOAT_SPECIALIZATIONS_FILE
+from magi_compiler.magi_backend.float_specializations import FloatSpecializations
 
 
 def test_compilation_context_neither_reads_nor_leaves_float_specializations(tmp_path):
@@ -28,6 +28,7 @@ def test_compilation_context_neither_reads_nor_leaves_float_specializations(tmp_
     state = SimpleNamespace(
         compile_config=SimpleNamespace(cache_root_dir=str(tmp_path), debug_dump=False),
         model_tag="tensorify_state",
+        float_specializations=FloatSpecializations(magi_cache_dump_path(str(tmp_path), "tensorify_state")),
         traced_files=set(),
         original_code_for_hook=test_compilation_context_neither_reads_nor_leaves_float_specializations.__code__,
     )
@@ -46,12 +47,13 @@ def test_compilation_context_seeds_the_floats_its_cache_recorded(tmp_path):
     state = SimpleNamespace(
         compile_config=SimpleNamespace(cache_root_dir=str(tmp_path), debug_dump=False),
         model_tag="tensorify_seed",
+        float_specializations=FloatSpecializations(magi_cache_dump_path(str(tmp_path), "tensorify_seed")),
         traced_files=set(),
         original_code_for_hook=test_compilation_context_seeds_the_floats_its_cache_recorded.__code__,
     )
     model_cache_dir = magi_cache_dump_path(str(tmp_path), state.model_tag)
     model_cache_dir.mkdir(parents=True)
-    (model_cache_dir / FLOAT_SPECIALIZATIONS_FILE).write_text('{"hash": "h", "names": ["zf3"]}')
+    (model_cache_dir / FloatSpecializations.FILE_NAME).write_text('{"hash": "h", "names": ["zf3"]}')
     with _compilation_context(state):
         assert TensorifyState.force_specializations == {"zf3"}
     assert TensorifyState.empty()
@@ -66,6 +68,7 @@ def test_compilation_context_preserves_unrelated_env_vars_set_inside(tmp_path, m
     state = SimpleNamespace(
         compile_config=SimpleNamespace(cache_root_dir=str(tmp_path), debug_dump=False),
         model_tag="env_isolation",
+        float_specializations=FloatSpecializations(magi_cache_dump_path(str(tmp_path), "env_isolation")),
         traced_files=set(),
         original_code_for_hook=test_compilation_context_preserves_unrelated_env_vars_set_inside.__code__,
     )

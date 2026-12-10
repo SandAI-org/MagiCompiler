@@ -14,13 +14,11 @@
 
 import ast
 import dataclasses
-import json
 import pprint
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
-from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,8 +28,6 @@ if TYPE_CHECKING:
 import torch
 import torch.fx as fx
 from torch._dispatch.python import enable_python_dispatcher
-from torch._dynamo.exc import TensorifyScalarRestartAnalysis
-from torch._dynamo.symbolic_convert import TensorifyState
 from torch._guards import detect_fake_mode
 
 import magi_compiler.utils.envs as envs
@@ -46,6 +42,7 @@ from magi_compiler.utils.visualize import save_fx_graph_visualization
 from ._cache_data_cls import CacheEntry, CacheHandle
 from .compile_artifacts import MagiSerializableFunction
 from .cuda_graph_mgr import gen_wrap_func_for_cudagraph
+from .float_specializations import FloatSpecializations
 from .partition_rules import resolve_defined_ops
 from .piecewise_backend import PiecewiseBackend
 from .piecewise_compiler import CompilerInterface, EagerAdaptor, InductorStandaloneAdaptor
@@ -54,22 +51,6 @@ from .weight_transfer_pipeline import WeightTransferPipeline
 _OVERLAP_PASSES_KEY = "reorder_for_compute_comm_overlap_passes"
 
 compilation_start_time: float = 0.0
-
-# The float inputs ("zf0", ...) the last compile under a model's cache directory specialized after its
-# TensorifyScalarRestartAnalysis, with the cache hash they were recorded under.
-FLOAT_SPECIALIZATIONS_FILE = "float_specializations.json"
-# The floats this compile's first trace was seeded with, until its backend has checked them.
-SEEDED_FLOAT_SPECIALIZATIONS: ContextVar[frozenset[str] | None] = ContextVar("magi_seeded_floats", default=None)
-
-
-def seed_float_specializations(model_cache_dir: Path) -> frozenset[str]:
-    """Specialize the floats the last compile under ``model_cache_dir`` restarted for, so its graph traces once."""
-    path = model_cache_dir / FLOAT_SPECIALIZATIONS_FILE
-    names = frozenset(json.loads(path.read_text())["names"]) if path.exists() else frozenset()
-    for name in names:
-        TensorifyState.specialize(name)
-    return names
-
 
 def _print_with_shape_and_time(runtime_shape: int | None, prefix: str = ""):
     elapsed = time.time() - compilation_start_time
@@ -615,11 +596,14 @@ class MagiBackend:
         traced_files: "OrderedSet",
         inductor_compile_config: dict[str, Any],
         compile_obj: object | None = None,
+        float_specializations: FloatSpecializations | None = None,
     ):
         self.compile_config = compile_config
         self.model_tag = model_tag
         # The @magi_compile'd module or function, whose deferred host weights complete after its first compile.
         self.compile_obj = compile_obj
+        # None when the graph comes traced already (an AOT replay): nothing seeded its trace, nothing to record.
+        self.float_specializations = float_specializations
         self.traced_files = traced_files
         self.inductor_compile_config = inductor_compile_config
         self._configure_custom_passes()
@@ -671,26 +655,6 @@ class MagiBackend:
         self.local_magi_cache_path: Path = magi_cache_dump_path(self.compile_config.cache_root_dir, self.model_tag) / hash_key
         self.local_magi_cache_path.mkdir(parents=True, exist_ok=True)
         self.compiler_manager.initialize_cache(self.local_magi_cache_path)
-        self._check_seeded_float_specializations(hash_key)
-
-    def _check_seeded_float_specializations(self, hash_key: str) -> None:
-        """A first trace seeded with the floats recorded under this hash is the graph their restart produced, so its
-        artifacts load as they are. Floats recorded under another hash (other code or configs)
-        may be ones this graph keeps dynamic: it retraces without them."""
-        seeded = SEEDED_FLOAT_SPECIALIZATIONS.get()
-        if not seeded:
-            return
-        SEEDED_FLOAT_SPECIALIZATIONS.set(None)
-        recorded = json.loads((self.local_magi_cache_path.parent / FLOAT_SPECIALIZATIONS_FILE).read_text())
-        if recorded["hash"] != hash_key:
-            TensorifyState.clear()
-            raise TensorifyScalarRestartAnalysis()
-
-    def _record_float_specializations(self) -> None:
-        if self.compiler_manager.disable_cache:
-            return
-        record = {"hash": self.local_magi_cache_path.name, "names": sorted(TensorifyState.force_specializations)}
-        (self.local_magi_cache_path.parent / FLOAT_SPECIALIZATIONS_FILE).write_text(json.dumps(record))
 
     @observe_lifecycle("weight_transfer_pipeline")
     def _apply_weight_transfer_pipeline(self, graph: fx.GraphModule, example_inputs) -> None:
@@ -786,6 +750,8 @@ class MagiBackend:
         compilation_counter.num_graphs_seen += 1
 
         self._init_cache(graph=graph, example_inputs=example_inputs)
+        if self.float_specializations is not None:
+            self.float_specializations.check(self.local_magi_cache_path.name)
 
         mark_python_scalar_inputs(graph)
         self.full_graph_pass_manager(graph)
@@ -814,7 +780,8 @@ class MagiBackend:
             # Placement has fixed the resident weights, and Dynamo runs the graph on real inputs right after.
             materialize_deferred_host_weights(module=self.compile_obj, region_label=self.model_tag)
 
-        self._record_float_specializations()
+        if self.float_specializations is not None and not self.compiler_manager.disable_cache:
+            self.float_specializations.record(self.local_magi_cache_path.name)
         self._called_once = True
 
         # TODO: Support DBO (Dynamic Batching Orchestration) and NAT here.
@@ -838,6 +805,7 @@ def init_backend(
     traced_files: "OrderedSet",
     inductor_config: dict[str, Any],
     compile_obj: object | None = None,
+    float_specializations: FloatSpecializations | None = None,
 ) -> str | Callable:
     """
     Initialize the backend based on CompileConfig.
@@ -854,6 +822,13 @@ def init_backend(
         return compile_config.backend
     elif compile_config.compile_mode == CompileMode.MAGI_COMPILE:
         assert compile_config.backend in ["eager", "inductor"], f"Invalid backend for MagiCompiler: {compile_config.backend}"
-        return MagiBackend(compile_config, model_tag, traced_files, inductor_config, compile_obj=compile_obj)
+        return MagiBackend(
+            compile_config,
+            model_tag,
+            traced_files,
+            inductor_config,
+            compile_obj=compile_obj,
+            float_specializations=float_specializations,
+        )
     else:
         raise ValueError(f"Invalid compile mode: {compile_config.compile_mode}")
