@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""H2D load scheduler nodes: the ``SnodeLoadGraph`` view ``H2dLoadReorder`` runs on, plus their host slot and size."""
+"""H2D load scheduler nodes: the ``SnodeH2dLoadGraph`` view ``H2dLoadReorder`` runs on, plus their host slot and size."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from ...snode_utils import ir_node_bytes, is_h2d_load, is_multi_output
 from ...transfer_overlap import SnodeGraph
 
 
-class SnodeLoadGraph(SnodeGraph):
+class SnodeH2dLoadGraph(SnodeGraph):
     """``SnodeGraph`` plus what ``H2dLoadReorder`` asks about the loads in it."""
 
     def h2d_loads(self) -> list[BaseSchedulerNode]:

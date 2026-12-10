@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""H2D loads in an eager FX piece: the ``EagerLoadGraph`` view ``H2dLoadReorder`` runs on, as ``h2d_snode`` under Inductor."""
+"""H2D loads in an eager FX piece: the ``EagerH2dLoadGraph`` view ``H2dLoadReorder`` runs on, as ``h2d_snode`` under Inductor."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from ...eager_utils import is_eager_h2d_load, traced_tensor
 from ...transfer_overlap import EagerGraph
 
 
-class EagerLoadGraph(EagerGraph):
+class EagerH2dLoadGraph(EagerGraph):
     """``EagerGraph`` plus what ``H2dLoadReorder`` asks about the loads in it."""
 
     def h2d_loads(self) -> list[fx.Node]:
