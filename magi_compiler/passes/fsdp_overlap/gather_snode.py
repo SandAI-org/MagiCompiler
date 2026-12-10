@@ -50,11 +50,20 @@ class SnodeGatherGraph(SnodeGraph):
         if node is not None and (node.op_overload is COALESCED_ALL_GATHER_OP or is_ce_ag_coalesced_ir(node)):
             moving_nodes.extend(self.unpacks_of(launch))
         if is_ce_ag_ir(node):
-            produced = set(launch.get_buffer_names())
-            for s in self._sort_by_graph_order(self.readers_of(launch)):
-                if s in moving_nodes or self.is_wait(s) or not cost.is_transparent(s):
-                    continue
-                if all(name in produced for name in (d.name for d in s.unmet_dependencies if not _is_fake_dep(d))):
-                    moving_nodes.append(s)
+            moving_nodes.extend(self._copy_engine_forwarders(launch, cost, moving_nodes))
         moving_nodes.extend(self.movable_prep_nodes(moving_nodes))
         return moving_nodes
+
+    def _copy_engine_forwarders(
+        self, launch: BaseSchedulerNode, cost: SnodeCostView, moving_nodes: list[BaseSchedulerNode]
+    ) -> list[BaseSchedulerNode]:
+        """The transparent, non-wait readers of a copy-engine gather that read nothing but its buffers."""
+        produced = set(launch.get_buffer_names())
+        return [
+            reader
+            for reader in self._sort_by_graph_order(self.readers_of(launch))
+            if reader not in moving_nodes
+            and not self.is_wait(reader)
+            and cost.is_transparent(reader)
+            and all(d.name in produced for d in reader.unmet_dependencies if not _is_fake_dep(d))
+        ]

@@ -56,6 +56,9 @@ class TransferGraph(Protocol):
     original_index_by_node: dict
     """Each node's index in ``order`` as first built: the index space every placement is computed in."""
 
+    def cost_view(self, runtime_ns_fn):
+        """``runtime_ns_fn`` (node -> ns) on these nodes' compute time axis, as ``SnodeCostView`` for snodes."""
+
     # -- reading dependencies: where a transfer may go -------------------------
     def waits_of(self, node) -> list:
         """The waits on ``node``'s result, in program order."""
@@ -170,15 +173,17 @@ class NodeGraph:
         """Whether every real producer still precedes its readers in ``new_order``."""
         new_index_by_node = {node: index for index, node in enumerate(new_order)}
         for node in new_order:
-            node_index = new_index_by_node[node]
-            for producer in self.data_producers(node):
-                if producer is None or producer is node:  # a fused snode may name its own internal buffers
-                    continue
-                if new_index_by_node.get(producer, -1) >= node_index:
-                    magi_logger.debug(
-                        "validate fail: %r@%d reads %r@%d", node, node_index, producer, new_index_by_node.get(producer, -1)
-                    )
-                    return False
+            # A fused snode may name its own internal buffers, so a node is never its own late producer.
+            late_producers = [
+                producer
+                for producer in self.data_producers(node)
+                if producer is not None
+                and producer is not node
+                and new_index_by_node.get(producer, -1) >= new_index_by_node[node]
+            ]
+            if late_producers:
+                magi_logger.debug("validate fail: %r@%d reads %r", node, new_index_by_node[node], late_producers)
+                return False
         return True
 
     def collect_classified_users(self, start: Iterable, classify: UserClassifier) -> list[tuple[str, object]]:
@@ -207,8 +212,6 @@ class NodeGraph:
 
 class SnodeGraph(NodeGraph):
     """``order`` plus the maps every overlap pass would otherwise rebuild."""
-
-    cost_view_type = SnodeCostView  # how ``OverlapPass`` prices these nodes
 
     def __init__(self, order: list[BaseSchedulerNode]) -> None:
         self.order = order
@@ -241,25 +244,20 @@ class SnodeGraph(NodeGraph):
     def is_link_collective(self, snode: BaseSchedulerNode) -> bool:
         return link_collective_node(snode) is not None
 
+    def cost_view(self, runtime_ns_fn) -> SnodeCostView:
+        return SnodeCostView(runtime_ns_fn)
+
     def commit_order(self, new_order: list[BaseSchedulerNode]) -> None:
         self.order[:] = new_order
 
     def last_user_index(self, moving_nodes: list[BaseSchedulerNode], waits: list[BaseSchedulerNode]) -> int:
         """The last snode still reading what the moving nodes or their waits produce."""
-        last_index = max(self.original_index_by_node[w] for w in waits)
-        moving_node_set = set(moving_nodes)
-        for source in (*moving_nodes, *waits):
-            for name in source.get_buffer_names():
-                for user in self.users_by_buffer.get(name, ()):
-                    if user not in moving_node_set:
-                        last_index = max(last_index, self.original_index_by_node[user])
-        return last_index
+        readers = {user for source in (*moving_nodes, *waits) for user in self.readers_of(source)}
+        return max(self.original_index_by_node[node] for node in readers.difference(moving_nodes) | set(waits))
 
 
 class EagerGraph(NodeGraph):
     """``SnodeGraph`` for an eager FX piece; committing an order relinks its nodes and recompiles it."""
-
-    cost_view_type = EagerCostView  # how ``OverlapPass`` prices these nodes
 
     def __init__(self, graph_module: fx.GraphModule, order: list[fx.Node] | None = None) -> None:
         """``order`` defaults to the graph's own; a planner passes the order a merge would leave."""
@@ -289,6 +287,9 @@ class EagerGraph(NodeGraph):
     def is_link_collective(self, node: fx.Node) -> bool:
         return eager_link_collective_op(node) is not None
 
+    def cost_view(self, runtime_ns_fn) -> EagerCostView:
+        return EagerCostView(runtime_ns_fn)
+
     def last_user_index(self, moving_nodes: list[fx.Node], waits: list[fx.Node]) -> int:
         """The last node reading what the head moving node produces, through every view of its storage.
 
@@ -299,14 +300,10 @@ class EagerGraph(NodeGraph):
         last_index = self.original_index_by_node[head]
         pending, visited = [head], {head}
         while pending:
-            for user in pending.pop().users:
-                if user in visited:
-                    continue
-                visited.add(user)
-                last_index = max(last_index, self.original_index_by_node[user])
-                user_tensor = traced_tensor(user)
-                if user_tensor is not None and StorageWeakRef(user_tensor.untyped_storage()) == storage:
-                    pending.append(user)
+            users = [user for user in pending.pop().users if user not in visited]
+            visited.update(users)
+            last_index = max([last_index, *(self.original_index_by_node[user] for user in users)])
+            pending.extend(user for user in users if _views_storage(user, storage))
         return last_index
 
     def commit_order(self, new_order: list[fx.Node]) -> None:
@@ -315,6 +312,12 @@ class EagerGraph(NodeGraph):
         self.order[:] = new_order
         self.graph_module.graph.lint()
         self.graph_module.recompile()
+
+
+def _views_storage(node: fx.Node, storage: StorageWeakRef) -> bool:
+    """Whether ``node``'s traced result is a view of ``storage``."""
+    value = traced_tensor(node)
+    return value is not None and StorageWeakRef(value.untyped_storage()) == storage
 
 
 def rebuild_node_order(order: list, original_index_by_node: Mapping, tasks, launch_index_by_anchor: Mapping) -> list:
