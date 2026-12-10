@@ -42,8 +42,7 @@ from magi_compiler.passes.snode_cost import SnodeCostProfile, SnodeCostTable
 from magi_compiler.passes.transfer_overlap import LinkSharing, rank_sync
 from magi_compiler.passes.weight_offload import (
     FsdpShardSource,
-    FxCostView,
-    FxLoadGraph,
+    FxH2dLoadReorder,
     H2dLoadReorder,
     PlainParamSource,
     RouteCollectivesToLinkStream,
@@ -52,7 +51,7 @@ from magi_compiler.passes.weight_offload import (
     insert_h2d_loads,
     route_collectives_to_link_stream_in_fx,
 )
-from magi_compiler.profiling import FxProfilingRuntimeEstimator, ProfilingRuntimeEstimator
+from magi_compiler.profiling import ProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.device import has_active_nvlink
 
@@ -334,27 +333,3 @@ class WeightTransferPipeline:
             return False
         insert_h2d_loads(graph)
         return True
-
-
-class FxH2dLoadReorder:
-    """``SnodeCostProfile`` then ``H2dLoadReorder`` on an FX piece, as Inductor runs them on the piece's snodes.
-
-    One instance serves every piece of a graph, so an op the pieces share is profiled once.
-    """
-
-    def __init__(self, reorder: H2dLoadReorder, *, sync_across_ranks: bool) -> None:
-        self._reorder = reorder
-        self._sync_across_ranks = sync_across_ranks
-        self._estimator = FxProfilingRuntimeEstimator(
-            sync_across_ranks=sync_across_ranks, link_bandwidth_bytes_per_ns=reorder.bandwidth_bytes_per_ns
-        )
-
-    def __call__(self, graph: fx.GraphModule) -> None:
-        load_graph = FxLoadGraph(graph)
-        has_loads = bool(load_graph.h2d_loads())
-        # In lockstep a rank profiles every piece, loads or not: the other ranks wait for it at each collective.
-        if not (has_loads or self._sync_across_ranks):
-            return
-        runtime_ns_by_node = self._estimator.runtime_ns_by_node(load_graph.order)
-        if has_loads:
-            self._reorder.run(load_graph, FxCostView(runtime_ns_by_node))
