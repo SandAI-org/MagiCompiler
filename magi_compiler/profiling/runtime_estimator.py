@@ -64,7 +64,7 @@ from torch._inductor.utils import contains_collective, contains_wait
 from torch._inductor.virtualized import V
 
 from magi_compiler.utils import magi_logger
-from magi_compiler.utils.dist_utils import get_cpu_gloo_group
+from magi_compiler.utils.dist_utils import as_nccl_movable, get_cpu_gloo_group
 
 from .materialize_inputs import apply_materialize_inputs, get_materialize_inputs_hook, op_has_internal_collective
 
@@ -621,11 +621,13 @@ def _nccl_launch_wait(snode: BaseSchedulerNode):
 
     op, group_name, group_size, specs, split_sizes = spec
     ins = [torch.empty(shape, dtype=dt, device=dev) for shape, dt, dev in specs]
-    if op is COALESCED_ALL_GATHER_OP:
-        return (lambda: op(ins, group_size, group_name), lambda outs: [_WAIT_TENSOR_OP(o) for o in outs])
     if op is ALL_TO_ALL_OP:
         output_split_sizes, input_split_sizes = split_sizes
         return (lambda: op(ins[0], list(output_split_sizes), list(input_split_sizes), group_name)), _WAIT_TENSOR_OP
+    # Gathers replay in the dtype the link ops hand NCCL.
+    ins = [as_nccl_movable(tensor) for tensor in ins]
+    if op is COALESCED_ALL_GATHER_OP:
+        return (lambda: op(ins, group_size, group_name), lambda outs: [_WAIT_TENSOR_OP(o) for o in outs])
     return (lambda: op(ins[0], group_size, group_name)), _WAIT_TENSOR_OP
 
 

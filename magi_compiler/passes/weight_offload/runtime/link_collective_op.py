@@ -38,6 +38,7 @@ import torch
 import torch._C._distributed_c10d as _c10d
 
 from magi_compiler.cuda.event_work import EventWork
+from magi_compiler.utils.dist_utils import as_nccl_movable
 
 from ...snode_utils import ALL_GATHER_OP, ALL_TO_ALL_OP, COALESCED_ALL_GATHER_OP
 from ...transfer_overlap import LinkSharing
@@ -96,12 +97,14 @@ def _publish_link_completion(
 def _link_all_gather(link_stream: torch.cuda.Stream, shard: torch.Tensor, group_size: int, group_name: str) -> torch.Tensor:
     # Allocated on the compute stream, like the load outputs; record_stream keeps it until the link is past it.
     gathered = torch.empty(_gathered_shape(shard, group_size), dtype=shard.dtype, device=shard.device)
+    # The collective's work is registered on the tensor it writes, so the wait names that same view.
+    moved = as_nccl_movable(gathered)
     _queue_behind_compute(link_stream)
     with torch.cuda.stream(link_stream):
-        _FUNCTIONAL_ALL_GATHER_OUT(shard, group_size, group_name, out=gathered)
+        _FUNCTIONAL_ALL_GATHER_OUT(as_nccl_movable(shard), group_size, group_name, out=moved)
     shard.record_stream(link_stream)
     gathered.record_stream(link_stream)
-    _publish_link_completion([gathered], link_stream, wait_for_collective=lambda: _FUNCTIONAL_WAIT(gathered))
+    _publish_link_completion([gathered], link_stream, wait_for_collective=lambda: _FUNCTIONAL_WAIT(moved))
     return gathered
 
 
@@ -112,14 +115,13 @@ def _link_all_gather_coalesced(
     _queue_behind_compute(link_stream)
     with torch.cuda.stream(link_stream):
         # No out variant exists: outputs come from the link stream's pool and must outlive their compute readers.
-        gathered = list(_FUNCTIONAL_ALL_GATHER_COALESCED(shards, group_size, group_name))
+        moved = list(_FUNCTIONAL_ALL_GATHER_COALESCED([as_nccl_movable(s) for s in shards], group_size, group_name))
     for shard in shards:
         shard.record_stream(link_stream)
-    for tensor in gathered:
+    for tensor in moved:
         tensor.record_stream(compute_stream)
-    _publish_link_completion(
-        gathered, link_stream, wait_for_collective=lambda: [_FUNCTIONAL_WAIT(tensor) for tensor in gathered]
-    )
+    gathered = [tensor.view(shard.dtype) for tensor, shard in zip(moved, shards)]
+    _publish_link_completion(gathered, link_stream, wait_for_collective=lambda: [_FUNCTIONAL_WAIT(tensor) for tensor in moved])
     return gathered
 
 

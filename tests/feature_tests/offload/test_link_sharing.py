@@ -459,6 +459,28 @@ def test_link_collectives_match_the_functional_ones_and_queue_behind_the_link(nc
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="NCCL collectives need CUDA")
 @pytest.mark.parametrize("link_sharing", [LinkSharing.PCIE, LinkSharing.NVLINK])
+def test_link_gathers_hand_nccl_8_bit_floats_as_bytes(nccl_world_of_one, link_sharing):
+    """Before sm90 NCCL rejects 8-bit floats in any collective; the gathers return them in their own dtype."""
+    link = link_sharing.value
+    wait_tensor = torch.ops._c10d_functional.wait_tensor.default
+    shard = torch.randn(64, 32, device="cuda").to(torch.float8_e4m3fn)
+    other_shard = torch.randn(16, 8, device="cuda").to(torch.float8_e5m2)
+
+    gathered = wait_tensor(getattr(torch.ops.magi.link_all_gather, link)(shard, 1, nccl_world_of_one))
+    coalesced = [
+        wait_tensor(t)
+        for t in getattr(torch.ops.magi.link_all_gather_coalesced, link)([shard, other_shard], 1, nccl_world_of_one)
+    ]
+    torch.cuda.synchronize()
+
+    assert [gathered.dtype, *(t.dtype for t in coalesced)] == [shard.dtype, shard.dtype, other_shard.dtype]
+    assert torch.equal(gathered.view(torch.uint8), shard.view(torch.uint8))
+    assert torch.equal(coalesced[0].view(torch.uint8), shard.view(torch.uint8))
+    assert torch.equal(coalesced[1].view(torch.uint8), other_shard.view(torch.uint8))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="NCCL collectives need CUDA")
+@pytest.mark.parametrize("link_sharing", [LinkSharing.PCIE, LinkSharing.NVLINK])
 def test_link_all_to_all_runs_the_kernel_a_model_registers_for_the_functional_op(nccl_world_of_one, link_sharing):
     """A model swaps the all-to-all implementation (e.g. pairwise steps on PCIe) without the compiler knowing."""
     from magi_compiler.passes.weight_offload.runtime.h2d_op import get_h2d_stream
