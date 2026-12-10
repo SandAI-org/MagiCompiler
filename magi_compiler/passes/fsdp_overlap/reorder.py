@@ -34,7 +34,7 @@ from typing import Callable, Protocol
 
 import torch.fx as fx
 
-from magi_compiler.passes.eager_utils import eager_weight_gathers
+from magi_compiler.passes import eager_utils
 from magi_compiler.passes.snode_utils import weight_gathers
 from magi_compiler.passes.transfer_overlap import (
     DEFAULT_WINDOW_MARGIN_NS,
@@ -79,7 +79,7 @@ class GatherGraph(TransferGraph, Protocol):
 
 
 def _has_weight_gather(order: list) -> bool:
-    return bool(eager_weight_gathers(order) if order and isinstance(order[0], fx.Node) else weight_gathers(order))
+    return bool(eager_utils.weight_gathers(order) if order and isinstance(order[0], fx.Node) else weight_gathers(order))
 
 
 @dataclass

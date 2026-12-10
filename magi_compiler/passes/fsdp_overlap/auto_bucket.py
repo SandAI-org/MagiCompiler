@@ -45,8 +45,8 @@ import torch.distributed as dist
 import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 
+from magi_compiler.passes import eager_utils
 from magi_compiler.passes.eager_cost import EagerCostTable
-from magi_compiler.passes.eager_utils import eager_weight_gathers
 from magi_compiler.passes.snode_cost import SnodeCostTable
 from magi_compiler.passes.snode_utils import weight_gathers
 from magi_compiler.passes.transfer_overlap import EagerCostView, EagerGraph, SnodeCostView, SnodeGraph, rank_sync
@@ -285,7 +285,7 @@ class FsdpAutoBucket:
     def _collect_candidates(order: list) -> list[GatherCandidate]:
         """The weight gathers (see ``snode_utils.weight_gathers``) in the single-weight form this pass can merge."""
         if _is_fx(order):
-            gathers, parse = eager_weight_gathers(order), fx_coalesce.parse_single_gather
+            gathers, parse = eager_utils.weight_gathers(order), fx_coalesce.parse_single_gather
         else:
             gathers, parse = weight_gathers(order), parse_single_gather
         candidates = []

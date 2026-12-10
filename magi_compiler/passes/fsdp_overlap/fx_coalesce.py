@@ -26,7 +26,8 @@ import operator
 
 import torch.fx as fx
 
-from ..eager_utils import eager_called_op, traced_tensor
+from .. import eager_utils
+from ..eager_utils import traced_tensor
 from ..snode_utils import ALL_GATHER_OP, COALESCED_ALL_GATHER_OP, ce_ag_ops
 from ..transfer_overlap import EagerGraph
 from .coalesce_order import GatherInfo, find_coalesce_placement, insert_coalesced_block
@@ -34,7 +35,7 @@ from .coalesce_order import GatherInfo, find_coalesce_placement, insert_coalesce
 
 def parse_single_gather(node: fx.Node) -> GatherInfo | None:
     """``GatherInfo`` for a single-weight NCCL or copy-engine gather, else None."""
-    op = eager_called_op(node)
+    op = eager_utils.called_op(node)
     if op is ALL_GATHER_OP:
         transport = "nccl"
     elif op is not None and op is ce_ag_ops()[0]:

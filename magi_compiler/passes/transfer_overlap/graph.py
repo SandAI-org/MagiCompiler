@@ -39,7 +39,8 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from magi_compiler.utils import magi_logger
 
-from ..eager_utils import WAIT_TENSOR, eager_link_collective_op, issues_eager_comm, traced_tensor
+from .. import eager_utils
+from ..eager_utils import WAIT_TENSOR, traced_tensor
 from ..snode_utils import is_multi_output
 from ..snode_utils import issues_comm as snode_issues_comm
 from ..snode_utils import link_collective_node
@@ -274,10 +275,10 @@ class EagerGraph(DependencyGraph):
         return node.target is operator.getitem
 
     def issues_comm(self, node: fx.Node) -> bool:
-        return issues_eager_comm(node)
+        return eager_utils.issues_comm(node)
 
     def is_link_collective(self, node: fx.Node) -> bool:
-        return eager_link_collective_op(node) is not None
+        return eager_utils.link_collective_op(node) is not None
 
     def cost_view(self, runtime_ns_fn) -> EagerCostView:
         return EagerCostView(runtime_ns_fn)

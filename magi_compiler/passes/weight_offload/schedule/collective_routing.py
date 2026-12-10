@@ -30,7 +30,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 
 from magi_compiler.utils import magi_logger
 
-from ...eager_utils import eager_link_collective_op
+from ... import eager_utils
 from ...snode_utils import link_collective_node
 from ...transfer_overlap import LinkSharing
 from ..runtime.link_collective_op import link_kernel_name, link_op
@@ -71,7 +71,7 @@ class RouteCollectivesToLinkStream:
     def _retarget_eager_nodes(self, graph_module: fx.GraphModule) -> list[str]:
         kernel_names = []
         for node in graph_module.graph.nodes:
-            collective_op = eager_link_collective_op(node)
+            collective_op = eager_utils.link_collective_op(node)
             if collective_op is not None:
                 node.target = link_op(collective_op, self.link_sharing)
                 kernel_names.append(link_kernel_name(collective_op, self.link_sharing))

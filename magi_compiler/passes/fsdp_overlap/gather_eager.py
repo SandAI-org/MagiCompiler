@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import torch.fx as fx
 
-from ..eager_utils import eager_weight_gathers, issues_eager_comm, traced_tensor
+from .. import eager_utils
+from ..eager_utils import traced_tensor
 from ..transfer_overlap import EagerCostView, EagerGraph
 
 
@@ -26,11 +27,11 @@ class EagerGatherGraph(EagerGraph):
     """``EagerGraph`` plus what ``FsdpOverlapReorder`` asks about the weight gathers in it."""
 
     def weight_gathers(self) -> list[fx.Node]:
-        return eager_weight_gathers(self.order)
+        return eager_utils.weight_gathers(self.order)
 
     def collective_skeleton(self) -> tuple[list[int], list[tuple]]:
         """``rank_sync.collective_skeleton`` for FX: index and signature of every node that talks to peer GPUs."""
-        collective_indices = [index for index, node in enumerate(self.order) if issues_eager_comm(node)]
+        collective_indices = [index for index, node in enumerate(self.order) if eager_utils.issues_comm(node)]
         weight_gather_nodes = set(self.weight_gathers())
         collective_signatures = [
             _collective_signature(self.order[index], self.order[index] in weight_gather_nodes) for index in collective_indices
@@ -38,7 +39,7 @@ class EagerGatherGraph(EagerGraph):
         return collective_indices, collective_signatures
 
     def issues_collective(self, node: fx.Node) -> bool:
-        return issues_eager_comm(node)
+        return eager_utils.issues_comm(node)
 
     def moving_nodes_of(self, launch: fx.Node, cost: EagerCostView) -> list[fx.Node]:
         """The launch, a coalesced one's ``getitem`` unpacks, and the upstream shard prep.

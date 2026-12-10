@@ -27,7 +27,8 @@ import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.utils import contains_wait
 
-from ..eager_utils import WAIT_TENSOR, is_eager_compute
+from .. import eager_utils
+from ..eager_utils import WAIT_TENSOR
 from ..snode_utils import is_compute, is_multi_output
 
 
@@ -95,7 +96,7 @@ class EagerCostView:
         """Element ``i``: ns of compute that runs before node ``i``; waits, loads and collectives hide nothing."""
         compute_prefix_ns = [0.0] * (len(order) + 1)
         for i, node in enumerate(order):
-            compute_ns = self(node) if is_eager_compute(node) else 0.0
+            compute_ns = self(node) if eager_utils.is_compute(node) else 0.0
             compute_prefix_ns[i + 1] = compute_prefix_ns[i] + compute_ns
         return compute_prefix_ns
 

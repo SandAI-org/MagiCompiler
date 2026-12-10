@@ -27,7 +27,7 @@ import torch.fx as fx
 from magi_compiler.profiling import EagerProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
 
-from .eager_utils import eager_weight_gathers, is_eager_h2d_load
+from . import eager_utils
 from .transfer_overlap import rank_sync
 
 
@@ -78,7 +78,7 @@ class EagerCostProfile:
         ``SnodeCostProfile``: a rank with neither still joins the lockstep
         measurement if any peer has one.
         """
-        needs_local_profile = bool(eager_weight_gathers(nodes)) or any(is_eager_h2d_load(node) for node in nodes)
+        needs_local_profile = bool(eager_utils.weight_gathers(nodes)) or any(eager_utils.is_h2d_load(node) for node in nodes)
         if self.estimator.sync_across_ranks:
             return rank_sync.any_rank_has_flag(needs_local_profile)
         return needs_local_profile
