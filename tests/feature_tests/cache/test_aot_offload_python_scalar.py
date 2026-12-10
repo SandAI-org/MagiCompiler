@@ -17,23 +17,33 @@ import torch
 _HELPER = Path(__file__).parent / "cache_reuse_helper" / "aot_offload_scalar_helper.py"
 
 
+def _compile_then_load(tmp_path: Path, model: str, **env: str) -> list[dict]:
+    """The helper's events in a process that AOT-compiles *model*, then in one that loads it."""
+    env = {**os.environ, "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache"), **env}
+    runs = []
+    for name in ("compile", "load"):
+        output = tmp_path / f"{name}.json"
+        cmd = [sys.executable, str(_HELPER), "--output", str(output), "--model", model]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        assert proc.returncode == 0, f"{name} process failed\nstderr:\n{proc.stderr}"
+        runs.append(json.loads(output.read_text()))
+    return runs
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_aot_offload_keeps_python_scalar_inputs_on_cpu(tmp_path: Path):
     """An AOT compile reaches the backend after Dynamo deleted its ``grapharg`` meta, and AOT artifacts drop node meta.
     Lifted Python scalars must still stay on CPU there: on CUDA the compile failed (``aten._local_scalar_dense``) and
     fell back to JIT with a warning, so nothing was saved and every process compiled from scratch."""
-    env = {
-        **os.environ,
-        "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache"),
-        "MAGI_COMPILE_OFFLOAD_CONFIG__MODEL_CPU_OFFLOAD": "1",
-    }
-    runs = []
-    for name in ("compile", "load"):
-        output = tmp_path / f"{name}.json"
-        proc = subprocess.run([sys.executable, str(_HELPER), "--output", str(output)], env=env, capture_output=True, text=True)
-        assert proc.returncode == 0, f"{name} process failed\nstderr:\n{proc.stderr}"
-        runs.append(json.loads(output.read_text()))
+    compiled, loaded = _compile_then_load(tmp_path, "float_attribute", MAGI_COMPILE_OFFLOAD_CONFIG__MODEL_CPU_OFFLOAD="1")
+    assert compiled == {"aot_compile_error": None, "aot_loaded": False, "correct": True}
+    assert loaded == {"aot_compile_error": None, "aot_loaded": True, "correct": True}
 
-    compiled, loaded = runs
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_aot_compiles_and_loads_a_functools_wraps_forward(tmp_path: Path):
+    """``aot_compile_fullgraph`` bound the inputs to the wrapped function's parameters but traced the wrapper's
+    ``*args, **kwargs``: "Attempted to read undefined local variable", then a JIT fallback that saved nothing."""
+    compiled, loaded = _compile_then_load(tmp_path, "wrapped_forward")
     assert compiled == {"aot_compile_error": None, "aot_loaded": False, "correct": True}
     assert loaded == {"aot_compile_error": None, "aot_loaded": True, "correct": True}
