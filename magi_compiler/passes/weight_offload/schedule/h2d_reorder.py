@@ -63,8 +63,8 @@ from ...transfer_overlap import (
     unhoisted_index,
     weight_storage_peak_bytes,
 )
-from .h2d_eager import EagerLoadGraph
-from .h2d_snode import SnodeLoadGraph
+from .h2d_eager import EagerH2dLoadGraph
+from .h2d_snode import SnodeH2dLoadGraph
 
 _MAX_BUDGET_SPLIT_ROUNDS = 5
 """Times ``_best_load_schedule`` may grow the in-flight budget out of the residency one."""
@@ -77,7 +77,7 @@ _MAX_DENSITY_BRACKET_HALVINGS = 32
 
 
 class H2dLoadGraph(TransferGraph, Protocol):
-    """A ``TransferGraph`` and the loads in it: ``SnodeLoadGraph`` under Inductor, ``EagerLoadGraph`` under eager."""
+    """A ``TransferGraph`` and the loads in it: ``SnodeH2dLoadGraph`` under Inductor, ``EagerH2dLoadGraph`` under eager."""
 
     def h2d_loads(self) -> list:
         """Every ``magi::h2d_load`` in program order."""
@@ -147,8 +147,8 @@ class H2dLoadReorder(OverlapPass):
 
     log_prefix = "h2d load reorder"
     call_state_type = H2dLoadCallState
-    snode_graph_type = SnodeLoadGraph
-    eager_graph_type = EagerLoadGraph
+    snode_graph_type = SnodeH2dLoadGraph
+    eager_graph_type = EagerH2dLoadGraph
 
     def __init__(
         self,
