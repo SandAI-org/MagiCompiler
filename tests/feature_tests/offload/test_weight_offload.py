@@ -28,6 +28,7 @@ cases also cover ranks whose offload pass inserts no load. Runtime and integrati
 """
 
 import os
+import pickle
 
 import pytest
 import torch
@@ -1365,6 +1366,15 @@ def test_host_first_uses_the_current_class_apply_after_installation():
     module.double()
 
     assert module.class_apply_calls == 1
+    assert module.weight.dtype is torch.float64
+
+
+def test_host_first_module_survives_a_pickle_round_trip():
+    """AOT guards pickle a guarded module with its ``__dict__``, the installed ``_apply`` included."""
+    module = pickle.loads(pickle.dumps(_install_host_first_hooks(torch.nn.Linear(4, 4, bias=False))))
+    module.double()
+
+    assert module._apply.args == (module,)
     assert module.weight.dtype is torch.float64
 
 
