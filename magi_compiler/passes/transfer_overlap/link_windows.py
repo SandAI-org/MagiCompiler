@@ -28,13 +28,9 @@ from __future__ import annotations
 
 import enum
 from bisect import bisect_right
-from typing import Collection, Sequence
+from typing import Callable, Collection, Sequence
 
-from torch._inductor.scheduler import BaseSchedulerNode
-
-from ..snode_utils import link_collective_node
-from .cost import SnodeCostView
-from .graph import SnodeGraph
+from .graph import TransferGraph
 
 
 class LinkSharing(enum.Enum):
@@ -54,11 +50,7 @@ class LinkSharing(enum.Enum):
 
 
 def link_busy_spans_ns(
-    graph: SnodeGraph,
-    cost: SnodeCostView,
-    compute_prefix_ns: Sequence[float],
-    *,
-    excluded_snodes: Collection[BaseSchedulerNode] = (),
+    graph: TransferGraph, cost: Callable[..., float], compute_prefix_ns: Sequence[float], *, excluded_snodes: Collection = ()
 ) -> list[tuple[float, float]]:
     """Where each link collective, other than ``excluded_snodes``, occupies the link on the compute time axis.
 
@@ -69,7 +61,7 @@ def link_busy_spans_ns(
     busy_spans = []
     link_free_ns = 0.0
     for snode in graph.order:
-        if snode in excluded_snodes or link_collective_node(snode) is None:
+        if snode in excluded_snodes or not graph.is_link_collective(snode):
             continue
         start_ns = max(compute_prefix_ns[graph.original_index_by_node[snode]], link_free_ns)
         end_ns = start_ns + cost(snode)

@@ -50,8 +50,9 @@ Triton stays analytical while free symbols exist.
 """
 
 import dataclasses
+import functools
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
 import sympy
@@ -112,6 +113,11 @@ def _fx_node_of(node: ir.Operation | None) -> Optional[torch.fx.Node]:
     return fx_node if isinstance(fx_node, torch.fx.Node) else None
 
 
+def _traced_value(node: torch.fx.Node):
+    """What tracing recorded ``node`` produces: AOT's ``val``, or Dynamo's ``example_value`` on a graph never lowered."""
+    return node.meta.get("val", node.meta.get("example_value"))
+
+
 def _iter_tensor_metas(value):
     """Every FakeTensor meta reachable from an fx arg, recursing into containers.
 
@@ -119,7 +125,7 @@ def _iter_tensor_metas(value):
     dict, so a flat scan over ``args``/``kwargs`` sees no shapes at all.
     """
     if isinstance(value, torch.fx.Node):
-        ev = value.meta.get("val")
+        ev = _traced_value(value)
         if isinstance(ev, torch.Tensor):
             yield ev
     elif isinstance(value, (list, tuple)):
@@ -229,13 +235,19 @@ def _static(shape) -> tuple:
 
 def _concrete_size(s, fallback: int = 1) -> int:
     """A concrete size for building real benchmark inputs, WITHOUT specializing:
-    use Inductor's size_hint (reads the hint, adds no guard)."""
-    if _is_symbolic(s):
-        try:
-            return int(V.graph.sizevars.size_hint(s, fallback=fallback))
-        except Exception:  # noqa: BLE001
-            return fallback
-    return int(s)
+    use Inductor's size_hint (reads the hint, adds no guard), or the SymInt's own
+    hint outside an Inductor lowering."""
+    if not _is_symbolic(s):
+        return int(s)
+    try:
+        return int(V.graph.sizevars.size_hint(s, fallback=fallback))
+    except Exception:  # noqa: BLE001
+        pass
+    if isinstance(s, torch.SymInt):
+        from torch.fx.experimental.symbolic_shapes import hint_int
+
+        return hint_int(s, fallback=fallback)
+    return fallback
 
 
 # dtypes with no ``randn`` / ``normal_`` kernel (e.g. float8).  Replay tensors are
@@ -264,7 +276,7 @@ def _realize_arg(v):
     list/tuple/dict.  Plain matters: the custom-op C++ parser rejects an fx
     immutable_list where ``SymInt[]`` expects List[int] (op would cost 0)."""
     if isinstance(v, torch.fx.Node):
-        ev = v.meta.get("val")
+        ev = _traced_value(v)
         if isinstance(ev, torch.Tensor):
             shape = tuple(_concrete_size(s) for s in ev.shape)
             return _replay_tensor(shape, ev.device, ev.dtype)
@@ -282,16 +294,20 @@ def _realize_arg(v):
 
 
 def _extern_replay_inputs(snode: ExternKernelSchedulerNode) -> tuple[Any, tuple, dict] | None:
-    """``(target, args, kwargs)`` this extern replays with, or None.
+    """``(target, args, kwargs)`` this extern replays with, or None."""
+    fx_node = _fx_node_of(snode.node)
+    if fx_node is None:
+        return None
+    return fx_replay_inputs(fx_node)
+
+
+def fx_replay_inputs(fx_node: torch.fx.Node) -> tuple[Any, tuple, dict]:
+    """``(target, args, kwargs)`` an fx node's op replays with.
 
     Replay inputs: generic ``_realize_arg``, then an optional same-signature
     hook (``materialize_inputs``) that rebuilds value-consistent metadata.
     """
-    fx_node = _fx_node_of(snode.node)
-    if fx_node is None:
-        return None
     target = fx_node.target
-
     args = tuple(_realize_arg(a) for a in fx_node.args)
     kwargs = {k: _realize_arg(v) for k, v in fx_node.kwargs.items()}
     args, kwargs = apply_materialize_inputs(get_materialize_inputs_hook(_op_name(target)), args, kwargs)
@@ -333,15 +349,21 @@ def _extern_replay_fn(snode: ExternKernelSchedulerNode):
     inputs = _extern_replay_inputs(snode)
     if inputs is None:
         return None
-    target, args, kwargs = inputs
+    return eager_replay_fn(*inputs)
 
-    # Replay eagerly, decoupled from the enclosing compile:
-    # * dynamo.disable + force_eager: an op whose impl contains torch.compile'd
-    #   regions would otherwise compile them mid-compile (dynamo.disable alone
-    #   does not stop that), and the exit of that compile clears the enclosing
-    #   one's pt2 compile events, failing it; we want the eager kernel time.
-    # * no_grad: match the inference forward -- some ops branch on
-    #   torch.is_grad_enabled() into incompatible paths.
+
+def eager_replay_fn(target, args: tuple, kwargs: dict):
+    """A callable that runs ``target`` on ``args``/``kwargs``.
+
+    Replayed eagerly, decoupled from the enclosing compile:
+    * dynamo.disable + force_eager: an op whose impl contains torch.compile'd
+      regions would otherwise compile them mid-compile (dynamo.disable alone
+      does not stop that), and the exit of that compile clears the enclosing
+      one's pt2 compile events, failing it; we want the eager kernel time.
+    * no_grad: match the inference forward -- some ops branch on
+      torch.is_grad_enabled() into incompatible paths.
+    """
+
     @torch._dynamo.disable
     def _call():
         with torch.compiler.set_stance("force_eager"):
@@ -616,6 +638,41 @@ def _measure_collective_op(snode: BaseSchedulerNode) -> float:
     return _time_fixed(lambda: wait(launch()))
 
 
+def measure_shared_keys_in_lockstep(
+    measure_by_key_repr: Mapping[str, Callable[[], tuple[float, bool]]], group, world_size: int
+) -> tuple[dict[str, float], set[str]]:
+    """Measure the keys every rank holds, one at a time between barriers, in a rank-identical order.
+
+    ``measure_by_key_repr`` maps a rank-comparable key to a callable returning
+    ``(ns, measured)``, ``measured`` False when it fell back to an estimate.
+    Returns each shared key's slowest rank's ns, and the keys some rank really
+    measured.  Every rank calls this together, so a collective among the keys
+    issues the same NCCL calls everywhere.
+    """
+    import torch.distributed as dist
+
+    key_reprs_by_rank: list = [None] * world_size
+    dist.all_gather_object(key_reprs_by_rank, sorted(measure_by_key_repr), group=group)
+    shared_reprs = sorted(set(key_reprs_by_rank[0]).intersection(*key_reprs_by_rank[1:]))
+
+    local_ns_by_repr: dict[str, float] = {}
+    measured_reprs: list[str] = []
+    for key_repr in shared_reprs:
+        dist.barrier(group=group)
+        local_ns_by_repr[key_repr], measured = measure_by_key_repr[key_repr]()
+        if measured:
+            measured_reprs.append(key_repr)
+        dist.barrier(group=group)
+
+    results_by_rank: list = [None] * world_size
+    dist.all_gather_object(results_by_rank, (local_ns_by_repr, measured_reprs), group=group)
+    slowest_ns_by_repr = {
+        key_repr: max(ns_by_repr[key_repr] for ns_by_repr, _ in results_by_rank) for key_repr in shared_reprs
+    }
+    measured_somewhere = {key_repr for _, reprs in results_by_rank for key_repr in reprs}
+    return slowest_ns_by_repr, measured_somewhere
+
+
 class SnodeProfilingRuntimeEstimator:
     """Callable ``snode -> ns`` (see module docstring).  Never raises -- any
     measurement failure falls back to the analytical estimate."""
@@ -653,9 +710,9 @@ class SnodeProfilingRuntimeEstimator:
         """Rank-lockstep re-measurement of table entries shared across ranks.
 
         Steps:
-          1. all_gather key sets; lockstep-measure the INTERSECTION (keys present on
-             every rank, in a rank-identical sorted order);
-          2. max-reduce the measured ns maps;
+          1-2. ``measure_shared_keys_in_lockstep``: lockstep-measure the INTERSECTION
+             (keys present on every rank, in a rank-identical sorted order) and
+             max-reduce the measured ns maps;
           3. for keys unique to this rank: keep the local measurement if the op has
              no (internal) collective; otherwise fall back to analytical (solo NCCL
              replay would hang).
@@ -674,20 +731,15 @@ class SnodeProfilingRuntimeEstimator:
         world_size = dist.get_world_size()
         group = get_cpu_gloo_group()
 
-        keys = sorted(self._table.keys(), key=repr)
-        key_reprs = [repr(k) for k in keys]
+        key_reprs = sorted(repr(k) for k in self._table)
         all_key_reprs: list = [None] * world_size
         dist.all_gather_object(all_key_reprs, key_reprs, group=group)
 
-        sets = [set(kr or []) for kr in all_key_reprs]
-        shared_reprs = sets[0].intersection(*sets[1:]) if sets else set()
-        # Only measure keys that every rank both owns AND has a stashed snode for:
-        # measuring a collective when one rank has no snode (keeps prior ns without
-        # issuing NCCL) desyncs the rest.
-        has_snode_reprs = {repr(k) for k in self._key_snode}
-        all_has: list = [None] * world_size
-        dist.all_gather_object(all_has, list(has_snode_reprs), group=group)
-        measurable_reprs = shared_reprs.intersection(*(set(h or []) for h in all_has))
+        # Only keys every rank holds a stashed snode for: measuring a collective when
+        # one rank has no snode (keeps prior ns without issuing NCCL) desyncs the rest.
+        merged, measured_reprs = measure_shared_keys_in_lockstep(
+            {repr(k): functools.partial(self._measure_one, snode) for k, snode in self._key_snode.items()}, group, world_size
+        )
 
         if any(kr != all_key_reprs[0] for kr in all_key_reprs[1:]):
             ref = set(all_key_reprs[0] or [])
@@ -700,41 +752,14 @@ class SnodeProfilingRuntimeEstimator:
                 [len(kr or []) for kr in all_key_reprs],
                 len(ref - mine),
                 len(mine - ref),
-                len(measurable_reprs),
+                len(merged),
             )
-
-        # Rank-identical iteration order (repr sort) over the measurable intersection.
-        shared_keys = sorted((k for k in keys if repr(k) in measurable_reprs), key=repr)
-        local_ns: dict = {}
-        measured_here: set = set()
-        for k in shared_keys:
-            snode = self._key_snode.get(k)
-            dist.barrier(group=group)
-            # snode is non-None on every rank by measurable_reprs construction.
-            ns, ok = self._measure_one(snode)
-            local_ns[k] = ns
-            if ok:
-                measured_here.add(k)
-            dist.barrier(group=group)
-
-        gathered: list = [None] * world_size
-        dist.all_gather_object(gathered, local_ns, group=group)
-        gathered_measured: list = [None] * world_size
-        dist.all_gather_object(gathered_measured, list(measured_here), group=group)
-        merged: dict = {}
-        for d in gathered:
-            for k, ns in (d or {}).items():
-                if k not in merged or ns > merged[k]:
-                    merged[k] = ns
-        measured_keys = set()
-        for mk in gathered_measured:
-            measured_keys.update(mk or [])
 
         n = 0
         for k, e in self._table.items():
-            if k in measured_keys:
+            if repr(k) in measured_reprs:
                 e.measured = True
-                m = merged.get(k)
+                m = merged.get(repr(k))
                 if m is not None and m != e.ns:
                     e.ns = m
                     n += 1

@@ -22,6 +22,9 @@ transfers exist and how to place them; this class owns the rest:
     has_transfer_candidates -> build_transfer_tasks -> assign_launch_indices
     -> rebuild_node_order + is_topological_order -> can_commit_order -> on_commit -> log_reorder_summary
 
+``run`` is that template on any ``TransferGraph``; ``__call__`` wraps Inductor's snodes
+in ``inductor_graph_type``.
+
 ``build_transfer_tasks`` returning ``None`` leaves the graph untouched.
 ``assign_launch_indices`` returns the placement, anchor -> launch index; the
 tasks themselves stay inputs.  What one hook hands a later one lives in a fresh
@@ -39,7 +42,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 from magi_compiler.utils import magi_logger
 
 from .cost import SnodeCostView, default_runtime_ns_fn
-from .graph import SnodeGraph
+from .graph import SnodeGraph, TransferGraph, rebuild_node_order
 from .task import TransferTask
 
 DEFAULT_WINDOW_MARGIN_NS = 5_000.0
@@ -59,6 +62,7 @@ class OverlapPass:
 
     log_prefix = "overlap reorder"
     call_state_type: type[OverlapCallState] = OverlapCallState
+    inductor_graph_type: type[SnodeGraph] = SnodeGraph  # what ``__call__`` wraps Inductor's snodes in
 
     def __init__(self, runtime_ns_fn=None) -> None:
         # snode -> ns.  Normally the SnodeCostTable filled by the SnodeCostProfile
@@ -68,26 +72,28 @@ class OverlapPass:
     # -- the template -------------------------------------------------------
     def __call__(self, snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
         order = list(snodes)
-        if not self.has_transfer_candidates(order):
-            return order
-        graph = SnodeGraph(order)
-        cost = SnodeCostView(self._runtime_ns_fn)
+        if self.has_transfer_candidates(order):
+            graph = self.inductor_graph_type(order)
+            self.run(graph, graph.cost_view_type(self._runtime_ns_fn))
+        return order
+
+    def run(self, graph: TransferGraph, cost) -> None:
+        """The template on any ``TransferGraph``; ``cost`` prices its nodes as ``SnodeCostView`` prices snodes."""
         call_state = self.call_state_type()
         tasks = self.build_transfer_tasks(graph, cost, call_state)
         if tasks is None:
-            return order
+            return
         launch_index_by_anchor = self.assign_launch_indices(graph, cost, tasks, call_state)
 
-        new_order = graph.rebuild_node_order(tasks, launch_index_by_anchor)
+        new_order = rebuild_node_order(graph.order, graph.original_index_by_node, tasks, launch_index_by_anchor)
         is_order_valid = graph.is_topological_order(new_order)
         if not is_order_valid:
             magi_logger.warning("%s: rebuilt order failed validation; leaving graph unchanged", self.log_prefix)
         committed = self.can_commit_order(is_order_valid, call_state)
         if committed:
             self.on_commit(graph, tasks, call_state)
-            order[:] = new_order
+            graph.commit_order(new_order)
         self.log_reorder_summary(graph, cost, tasks, launch_index_by_anchor, committed, call_state)
-        return order
 
     # -- hooks ----------------------------------------------------------------
     def has_transfer_candidates(self, order: list[BaseSchedulerNode]) -> bool:
@@ -95,13 +101,13 @@ class OverlapPass:
         raise NotImplementedError
 
     def build_transfer_tasks(
-        self, graph: SnodeGraph, cost: SnodeCostView, call_state: OverlapCallState
+        self, graph: TransferGraph, cost: SnodeCostView, call_state: OverlapCallState
     ) -> list[TransferTask] | None:
         """One task per transfer, in program order; ``None`` to leave the graph alone."""
         raise NotImplementedError
 
     def assign_launch_indices(
-        self, graph: SnodeGraph, cost: SnodeCostView, tasks: list[TransferTask], call_state: OverlapCallState
+        self, graph: TransferGraph, cost: SnodeCostView, tasks: list[TransferTask], call_state: OverlapCallState
     ) -> Mapping[BaseSchedulerNode, int]:
         """Each moving task's launch index, keyed by anchor; a task without one stays put."""
         raise NotImplementedError
@@ -110,12 +116,12 @@ class OverlapPass:
         """Whether to commit the rebuilt order; by default, exactly when this rank found it valid."""
         return is_order_valid
 
-    def on_commit(self, graph: SnodeGraph, tasks: list[TransferTask], call_state: OverlapCallState) -> None:
+    def on_commit(self, graph: TransferGraph, tasks: list[TransferTask], call_state: OverlapCallState) -> None:
         """Side effects that may only happen once the new order is committed."""
 
     def log_reorder_summary(
         self,
-        graph: SnodeGraph,
+        graph: TransferGraph,
         cost: SnodeCostView,
         tasks: list[TransferTask],
         launch_index_by_anchor: Mapping[BaseSchedulerNode, int],

@@ -39,8 +39,7 @@ next collective; that overrun is its exposure (see ``scheduler``).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-
-from torch._inductor.scheduler import BaseSchedulerNode
+from typing import Protocol
 
 from magi_compiler.utils import magi_logger
 
@@ -51,7 +50,7 @@ from ...transfer_overlap import (
     OverlapPass,
     ScheduleResult,
     SnodeCostView,
-    SnodeGraph,
+    TransferGraph,
     TransferTask,
     free_time_axis,
     inflight_peak_bytes,
@@ -60,7 +59,7 @@ from ...transfer_overlap import (
     unhoisted_index,
     weight_storage_peak_bytes,
 )
-from .h2d_snode import host_slot_of_load, load_bytes
+from .h2d_snode import SnodeLoadGraph
 
 _MAX_BUDGET_SPLIT_ROUNDS = 5
 """Times ``_best_load_schedule`` may grow the in-flight budget out of the residency one."""
@@ -70,6 +69,22 @@ _DENSITY_SEARCH_STEPS = 8
 
 _MAX_DENSITY_BRACKET_HALVINGS = 32
 """Geometric halvings before bisection so compute-rich graphs can reach densities below 1/256."""
+
+
+class H2dLoadGraph(TransferGraph, Protocol):
+    """A ``TransferGraph`` and the loads in it: ``SnodeLoadGraph`` for Inductor's snodes."""
+
+    def h2d_loads(self) -> list:
+        """Every ``magi::h2d_load`` in program order."""
+
+    def moving_nodes_of(self, load) -> list:
+        """The load and the nodes that move with it."""
+
+    def transfer_bytes_of(self, moving_nodes) -> int:
+        """Bytes the load pulls across PCIe."""
+
+    def host_slot_of(self, load) -> int:
+        """The host-pool slot the load pulls."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -120,6 +135,7 @@ class H2dLoadReorder(OverlapPass):
 
     log_prefix = "h2d load reorder"
     call_state_type = H2dLoadCallState
+    inductor_graph_type = SnodeLoadGraph
 
     def __init__(
         self,
@@ -142,24 +158,24 @@ class H2dLoadReorder(OverlapPass):
         self.share_link_with_collectives = share_link_with_collectives
 
     # -- OverlapPass hooks ------------------------------------------------
-    def has_transfer_candidates(self, order: list[BaseSchedulerNode]) -> bool:
-        if any(is_h2d_load(s) for s in order):
+    def has_transfer_candidates(self, order: list) -> bool:
+        if any(is_h2d_load(node) for node in order):
             return True
-        magi_logger.debug("h2d load reorder: no weight load among %d snodes", len(order))
+        magi_logger.debug("h2d load reorder: no weight load among %d nodes", len(order))
         return False
 
     def build_transfer_tasks(
-        self, graph: SnodeGraph, cost: SnodeCostView, call_state: H2dLoadCallState
+        self, graph: H2dLoadGraph, cost: SnodeCostView, call_state: H2dLoadCallState
     ) -> list[H2dLoadTask] | None:
         tasks: list[H2dLoadTask] = []
-        for load in (s for s in graph.order if is_h2d_load(s)):
+        for load in graph.h2d_loads():
             task = self._load_task(graph, load)
             if task is not None:
                 tasks.append(task)
         return tasks or None
 
     def assign_launch_indices(
-        self, graph: SnodeGraph, cost: SnodeCostView, tasks: list[H2dLoadTask], call_state: H2dLoadCallState
+        self, graph: H2dLoadGraph, cost: SnodeCostView, tasks: list[H2dLoadTask], call_state: H2dLoadCallState
     ) -> dict:
         placement_prefix_ns, blocked_windows_ns = self._placement_time_axis(graph, cost, call_state)
         call_state.placement_prefix_ns = placement_prefix_ns
@@ -168,13 +184,13 @@ class H2dLoadReorder(OverlapPass):
         )
         return call_state.load_schedule.schedule_result.launch_index_by_anchor
 
-    def on_commit(self, graph: SnodeGraph, tasks: list[H2dLoadTask], call_state: H2dLoadCallState) -> None:
+    def on_commit(self, graph: H2dLoadGraph, tasks: list[H2dLoadTask], call_state: H2dLoadCallState) -> None:
         resident_anchors = call_state.load_schedule.resident_anchors
         call_state.newly_resident_bytes = self._make_selected_weights_resident(tasks=tasks, resident_anchors=resident_anchors)
 
     def log_reorder_summary(
         self,
-        graph: SnodeGraph,
+        graph: H2dLoadGraph,
         cost: SnodeCostView,
         tasks: list[H2dLoadTask],
         launch_index_by_anchor: dict,
@@ -197,15 +213,15 @@ class H2dLoadReorder(OverlapPass):
         )
 
     # -- tasks and time axis -------------------------------------------------
-    def _load_task(self, graph: SnodeGraph, load) -> H2dLoadTask | None:
+    def _load_task(self, graph: H2dLoadGraph, load) -> H2dLoadTask | None:
         from ..runtime.host_weights import get_global_host_weight_store
 
-        moving_nodes, waits = self._load_nodes_and_waits(load=load, graph=graph)
+        moving_nodes, waits = graph.moving_nodes_of(load), graph.waits_of(load)
         if not waits:
-            magi_logger.debug("h2d load reorder: %s has no wait; leaving it in place", load.get_name())
+            magi_logger.debug("h2d load reorder: %s has no wait; leaving it in place", load)
             return None
-        transfer_bytes = load_bytes(moving_nodes)
-        host_slot = host_slot_of_load(load)
+        transfer_bytes = graph.transfer_bytes_of(moving_nodes)
+        host_slot = graph.host_slot_of(load)
         return H2dLoadTask(
             anchor=load,
             moving_nodes=tuple(moving_nodes),
@@ -218,13 +234,8 @@ class H2dLoadReorder(OverlapPass):
             transfer_bytes=transfer_bytes,
         )
 
-    @staticmethod
-    def _load_nodes_and_waits(load, graph: SnodeGraph) -> tuple[list, list]:
-        """The load plus the ``MultiOutput`` unpack its result reaches readers through, and the waits guarding it."""
-        return [load, *graph.unpacks_of(load)], graph.waits_of(load)
-
     def _placement_time_axis(
-        self, graph: SnodeGraph, cost: SnodeCostView, call_state: H2dLoadCallState
+        self, graph: H2dLoadGraph, cost: SnodeCostView, call_state: H2dLoadCallState
     ) -> tuple[list[float], list[tuple[float, float]]]:
         """The compute time loads can hide behind, and the windows the link is taken by collectives."""
         compute_prefix_ns = cost.compute_prefix_ns(graph.order)
