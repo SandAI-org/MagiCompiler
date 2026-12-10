@@ -43,7 +43,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 from magi_compiler.utils import magi_logger
 
 from .cost import CostView, default_runtime_ns_fn
-from .graph import SnodeGraph, TransferGraph
+from .graph import SnodeGraph, TransferGraph, rebuild_node_order
 from .task import TransferTask
 
 DEFAULT_WINDOW_MARGIN_NS = 5_000.0
@@ -95,7 +95,7 @@ class OverlapPass:
             return
         launch_index_by_anchor = self.assign_launch_indices(graph, cost, tasks, call_state)
 
-        new_order = graph.rebuild_node_order(tasks, launch_index_by_anchor)
+        new_order = rebuild_node_order(graph.order, graph.original_index_by_node, tasks, launch_index_by_anchor)
         is_order_valid = graph.is_topological_order(new_order)
         if not is_order_valid:
             magi_logger.warning("%s: rebuilt order failed validation; leaving graph unchanged", self.log_prefix)

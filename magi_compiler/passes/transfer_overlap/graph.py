@@ -48,8 +48,11 @@ class TransferGraph(Protocol):
     """The questions a transfer placement asks of a graph, whatever its nodes are."""
 
     order: list
+    """The nodes in program order; ``commit_order`` rewrites it in place."""
     original_index_by_node: dict
+    """Each node's index in ``order`` as first built: the index space every placement is computed in."""
 
+    # -- reading dependencies: where a transfer may go -------------------------
     def waits_of(self, node) -> list:
         """The waits on ``node``'s result, in program order."""
 
@@ -62,9 +65,7 @@ class TransferGraph(Protocol):
     def last_user_index(self, moving_nodes, waits) -> int:
         """The last node still reading what the moving nodes or their waits produce."""
 
-    def rebuild_node_order(self, tasks, launch_index_by_anchor: Mapping) -> list:
-        """The order with every placed task moved to its launch index."""
-
+    # -- writing the order: apply the placement --------------------------------
     def is_topological_order(self, new_order: list) -> bool:
         """Whether every producer still precedes its readers in ``new_order``."""
 
@@ -220,9 +221,6 @@ class SnodeGraph:
                         last_index = max(last_index, self.original_index_by_node[user])
         return last_index
 
-    def rebuild_node_order(self, tasks, launch_index_by_anchor: Mapping[BaseSchedulerNode, int]) -> list[BaseSchedulerNode]:
-        return rebuild_node_order(self.order, self.original_index_by_node, tasks, launch_index_by_anchor)
-
 
 class EagerGraph:
     """``SnodeGraph`` for an eager FX piece; committing an order relinks its nodes and recompiles it."""
@@ -255,7 +253,10 @@ class EagerGraph:
         return max([self._first_op_index, *after_producers])
 
     def last_user_index(self, moving_nodes: list[fx.Node], waits: list[fx.Node]) -> int:
-        """The last node reading what the head moving node produces: through its waits and every view of its storage."""
+        """The last node reading what the head moving node produces, through every view of its storage.
+
+        ``waits`` goes unused: the waits read the head, so this walk already reaches them.
+        """
         head = moving_nodes[0]
         storage = StorageWeakRef(traced_tensor(head).untyped_storage())
         last_index = self.original_index_by_node[head]
@@ -270,9 +271,6 @@ class EagerGraph:
                 if user_tensor is not None and StorageWeakRef(user_tensor.untyped_storage()) == storage:
                     pending.append(user)
         return last_index
-
-    def rebuild_node_order(self, tasks, launch_index_by_anchor: Mapping[fx.Node, int]) -> list[fx.Node]:
-        return rebuild_node_order(self.order, self.original_index_by_node, tasks, launch_index_by_anchor)
 
     def is_topological_order(self, new_order: list[fx.Node]) -> bool:
         index_by_node = {node: index for index, node in enumerate(new_order)}
