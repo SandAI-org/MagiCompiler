@@ -22,16 +22,17 @@ a unified interface that works across both versions.
 from __future__ import annotations
 
 import dataclasses
+from typing import Callable
 
 from magi_compiler.utils.envs import IS_PT_212
 
 
-def load_aot_artifacts(aot_path: str, f_globals: dict | None = None, closure: tuple | None = None):
-    """Load AOT-compiled artifacts from disk.
+def load_aot_artifacts(aot_path: str, entry: Callable | None = None):
+    """Load AOT-compiled artifacts from disk, bound to *entry*: the compiled entry function in this process.
 
-    PyTorch >= 2.12: uses AOTCompiledFunction.deserialize(data, f_globals=...)
+    PyTorch >= 2.12: uses AOTCompiledFunction.deserialize(data, f_globals=entry's globals)
     PyTorch < 2.12:  uses CompileArtifacts.deserialize(data).compiled_function(), its bytecode closed over
-    *closure*: the cells of the compiled entry in this process, which :func:`save_aot_artifacts` cannot pickle.
+    entry's cells, which :func:`save_aot_artifacts` cannot pickle.
     """
     with open(aot_path, "rb") as f:
         data = f.read()
@@ -39,12 +40,12 @@ def load_aot_artifacts(aot_path: str, f_globals: dict | None = None, closure: tu
     if IS_PT_212:
         from torch._dynamo.aot_compile import AOTCompiledFunction
 
-        return AOTCompiledFunction.deserialize(data, f_globals=f_globals)
+        return AOTCompiledFunction.deserialize(data, f_globals=getattr(entry, "__globals__", None))
 
     from torch._dynamo.aot_compile import CompileArtifacts
 
     artifacts = CompileArtifacts.deserialize(data)
-    artifacts.closure = closure
+    artifacts.closure = getattr(entry, "__closure__", None)
     return artifacts.compiled_function()
 
 

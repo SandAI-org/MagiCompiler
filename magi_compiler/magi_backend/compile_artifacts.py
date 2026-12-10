@@ -20,6 +20,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import pickle
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -42,6 +43,15 @@ assert isinstance(SerializableCallable, type)
 # The @magi_compile'd object whose AOT artifact is being loaded: its rebuilt backend completes its deferred host
 # weights, as the first compile's does. Set around the load, since torch deserializes the function itself.
 LOADING_COMPILE_OBJ: ContextVar[object | None] = ContextVar("magi_loading_compile_obj", default=None)
+
+
+@contextmanager
+def loading_compile_obj(obj: object):
+    token = LOADING_COMPILE_OBJ.set(obj)
+    try:
+        yield
+    finally:
+        LOADING_COMPILE_OBJ.reset(token)
 
 
 class MagiSerializableFunction(SerializableCallable):

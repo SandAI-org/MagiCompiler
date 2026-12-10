@@ -23,12 +23,13 @@ from contextlib import contextmanager
 from pyclbr import Class
 from types import CodeType
 from typing import Callable, Literal
+from unittest.mock import patch
 
 import torch
 
 from magi_compiler.config import CompileConfig, model_rank_dir_name
 from magi_compiler.magi_backend._aot_compat import extract_aot_artifacts_from_fn, load_aot_artifacts, save_aot_artifacts
-from magi_compiler.magi_backend.compile_artifacts import LOADING_COMPILE_OBJ
+from magi_compiler.magi_backend.compile_artifacts import loading_compile_obj
 from magi_compiler.magi_backend.magi_backend import init_backend
 from magi_compiler.magi_depyf.timeline import emit_after_dynamo_bytecode_transform, observe_lifecycle
 from magi_compiler.utils import OrderedSet, compute_code_hash, compute_hash, compute_module_state_hash, magi_logger
@@ -193,13 +194,8 @@ class MagiCompileState:
 
         magi_logger.info("AOT cache hit: loading compiled artifacts from %s", aot_path)
 
-        token = LOADING_COMPILE_OBJ.set(self.obj)
-        try:
-            self.aot_compiled_fn = load_aot_artifacts(
-                aot_path, f_globals=self._aot_f_globals(), closure=getattr(self._entry_function(), "__closure__", None)
-            )
-        finally:
-            LOADING_COMPILE_OBJ.reset(token)
+        with loading_compile_obj(self.obj):
+            self.aot_compiled_fn = load_aot_artifacts(aot_path, entry=self._entry_function())
         magi_logger.info("AOT cache loaded successfully from %s", aot_path)
         return True
 
@@ -215,9 +211,6 @@ class MagiCompileState:
 
     def _entry_function(self):
         return getattr(self.original_entry, "__func__", self.original_entry)
-
-    def _aot_f_globals(self) -> dict[str, object] | None:
-        return getattr(self._entry_function(), "__globals__", None)
 
     _AOT_MAX_RETRIES = 3
 
@@ -246,7 +239,11 @@ class MagiCompileState:
         self._aot_retry_count = 0
         for attempt in range(self._AOT_MAX_RETRIES):
             try:
-                with self._own_signature():
+                # aot_compile_fullgraph binds the inputs, at this compile and every replay, by
+                # inspect.signature of the entry, which follows a functools.wraps entry's __wrapped__
+                # to parameters its traced code never binds; _apply_shape_marks needs the wrapped one.
+                fn = self._entry_function()
+                with patch.dict(fn.__dict__, __signature__=inspect.signature(fn, follow_wrapped=False)):
                     self.aot_compiled_fn = self.compiled_entry.aot_compile((args, kwargs))
                 artifacts = extract_aot_artifacts_from_fn(self.aot_compiled_fn)
                 if artifacts is not None:
@@ -264,22 +261,6 @@ class MagiCompileState:
                 )
                 self.compiled_entry = None
                 self._ensure_compiled()
-
-    @contextmanager
-    def _own_signature(self):
-        """Hide a ``functools.wraps`` entry's ``__wrapped__`` while it AOT-compiles.
-
-        ``aot_compile_fullgraph`` binds the example inputs to ``inspect.signature`` of the entry, which follows
-        ``__wrapped__`` to the wrapped function's parameters, but traces the wrapper's own code: its locals
-        (``*args, **kwargs``) were never bound. The signature it saves binds the inputs of every replay too.
-        """
-        fn = self._entry_function()
-        wrapped = getattr(fn, "__dict__", {}).pop("__wrapped__", None)
-        try:
-            yield
-        finally:
-            if wrapped is not None:
-                fn.__wrapped__ = wrapped
 
     @contextmanager
     def _jit_capture_compiled_bytecode(self):
