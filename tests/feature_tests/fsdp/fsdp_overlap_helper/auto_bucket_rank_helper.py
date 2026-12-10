@@ -85,7 +85,7 @@ def _check_candidate_negotiation() -> bool:
     n_cands = 1 if rank == 0 else 2
 
     def candidates(order):
-        return [GatherCandidate(launch=node, info=GatherInfo("test", 2, torch.float32, 256)) for node in order[:n_cands]]
+        return [GatherCandidate(snode=node, info=GatherInfo("test", 2, torch.float32, 256)) for node in order[:n_cands]]
 
     seen: dict = {}
     real_negotiate = rank_sync.negotiate_placement_mode
@@ -118,7 +118,7 @@ def _check_slot_consensus() -> bool:
     rank, world_size = dist.get_rank(), dist.get_world_size()
     g0, x, g1, g2 = (_SlotSnode(n) for n in ("g0", "x", "g1", "g2"))
     order, skeleton = [g0, x, g1, g2], [g0, x, g1, g2]
-    gather_candidates = [GatherCandidate(launch=node, info=GatherInfo("test", 2, torch.float32, 256)) for node in (g0, g1, g2)]
+    gather_candidates = [GatherCandidate(snode=node, info=GatherInfo("test", 2, torch.float32, 256)) for node in (g0, g1, g2)]
     before_x, after_x = [g0, g1, x, g2], [x, g0, g1, g2]
 
     cases = [
@@ -145,7 +145,7 @@ def _check_slot_consensus() -> bool:
                 skeleton_nodes=skeleton,
             )
         adoption_status = "unbucketed" if out is None else "applied"
-        if out is not None and [[candidate.launch.name for candidate in bucket] for bucket in out] != [["g0", "g1"]]:
+        if out is not None and [[candidate.snode.name for candidate in bucket] for bucket in out] != [["g0", "g1"]]:
             adoption_status = f"wrong:{out}"
         ok = ok and adoption_status == expected
         print(f"SLOT_CASE rank={rank} case={name} expected={expected} got={adoption_status}", flush=True)

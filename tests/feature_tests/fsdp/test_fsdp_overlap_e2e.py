@@ -28,7 +28,6 @@ assert on stdout markers + returncode.
 """
 
 import os
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -42,7 +41,7 @@ requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requir
 requires_torchrun = pytest.mark.skipif(shutil.which("torchrun") is None, reason="requires torchrun")
 
 
-def _run_fsdp_e2e(nproc: int, cost_mode: str, port: str, backend: str = "inductor") -> subprocess.CompletedProcess:
+def _run_fsdp_e2e(nproc: int, cost_mode: str, port: str) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["MAGI_LOGGING_LEVEL"] = "info"  # so the backend's chain INFO logs are captured
     return subprocess.run(
@@ -53,8 +52,6 @@ def _run_fsdp_e2e(nproc: int, cost_mode: str, port: str, backend: str = "inducto
             str(_FSDP_E2E_HELPER_PATH),
             "--cost-mode",
             cost_mode,
-            "--backend",
-            backend,
         ],
         env=env,
         capture_output=True,
@@ -103,24 +100,3 @@ def test_e2e_multi_rank_profile_sync():
     combined_log = process_result.stdout + process_result.stderr
     assert process_result.returncode == 0, f"helper failed:\n{combined_log[-4000:]}"
     assert "E2E_PASS" in process_result.stdout, combined_log[-4000:]
-
-
-@requires_cuda
-@requires_torchrun
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires >=2 GPUs")
-def test_e2e_multi_rank_eager_backend():
-    """world=2 on the eager backend: the FX piece is priced in rank lockstep, the same
-    bucketing merges gathers, and the same reorder places every merged launch.
-
-    Whether a launch moves is the cost model's call: these gathers outlast the compute,
-    so a launch can only start when the one before it is done, wherever it sits.
-    """
-    process_result = _run_fsdp_e2e(2, "profile_sync", "29644", backend="eager")
-    combined_log = process_result.stdout + process_result.stderr
-    assert process_result.returncode == 0, f"helper failed:\n{combined_log[-4000:]}"
-    assert "E2E_PASS" in process_result.stdout, combined_log[-4000:]
-    assert "shared ops measured in rank lockstep" in combined_log, combined_log[-4000:]
-    buckets = re.search(r"FSDP auto bucket: (\d+) bucket\(s\) from \d+ weight gather\(s\); \d+ -> (\d+) launch", combined_log)
-    assert buckets is not None and int(buckets.group(1)) > 0, combined_log[-4000:]
-    placed = re.search(r"FSDP overlap reorder: repositioned \d+/(\d+)", combined_log)
-    assert placed is not None and placed.group(1) == buckets.group(2), combined_log[-4000:]

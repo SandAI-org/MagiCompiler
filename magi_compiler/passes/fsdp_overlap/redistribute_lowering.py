@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import inspect
 import math
-import operator
 
 import torch
 import torch.distributed as dist
@@ -33,7 +32,6 @@ _WAIT_TENSOR_OP = torch.ops._c10d_functional.wait_tensor.default
 _PAD = torch.ops.aten.constant_pad_nd.default
 _SLICE = torch.ops.aten.slice.Tensor
 _TO_COPY = torch.ops.aten._to_copy.default
-_TAG_ACTIVATION_CHECKPOINT = torch.ops.higher_order.tag_activation_checkpoint
 
 
 def _is_prim(node: fx.Node, name: str) -> bool:
@@ -79,58 +77,6 @@ def _dtensor_meta(node: fx.Node) -> DTensor | None:
     """Return the DTensor example_value carried on a node, or None."""
     ev = node.meta.get("example_value")
     return ev if isinstance(ev, DTensor) else None
-
-
-def inline_checkpointed_redistributes(graph: fx.GraphModule) -> int:
-    """Inline every ``tag_activation_checkpoint`` whose body only redistributes a weight; return how many.
-
-    SimpleFSDP wraps each weight's redistribute in an activation checkpoint, so the
-    backward gathers the weight again instead of keeping it.  Under Inductor, AOT
-    autograd inlines the body before the scheduler sees it; the eager backend runs the
-    Dynamo graph as traced, so lowering finds the redistribute only once it is inlined
-    here.  The eager backward then keeps the gathered weight rather than regathering it.
-    """
-    inlined = 0
-    for node in list(graph.graph.nodes):
-        if node.op != "call_function" or node.target is not _TAG_ACTIVATION_CHECKPOINT:
-            continue
-        body_attr, *operands = node.args
-        body = getattr(graph, body_attr.target)
-        # Dynamo unpacks a checkpoint's results with getitem.
-        if not _only_redistributes(body) or any(user.target is not operator.getitem for user in node.users):
-            continue
-        outputs = _inline_body(graph.graph, node, body, operands)
-        for user in list(node.users):
-            user.replace_all_uses_with(outputs[user.args[1]])
-            graph.graph.erase_node(user)
-        graph.graph.erase_node(node)
-        if not body_attr.users:
-            graph.graph.erase_node(body_attr)
-            delattr(graph, body_attr.target)
-        inlined += 1
-    if inlined:
-        graph.graph.lint()
-        graph.recompile()
-    magi_logger.info("FSDP checkpoint inlining: %d weight redistribute(s) moved out of activation checkpoints", inlined)
-    return inlined
-
-
-def _only_redistributes(body: fx.GraphModule) -> bool:
-    calls = [node for node in body.graph.nodes if node.op not in ("placeholder", "output")]
-    return bool(calls) and all(_is_redistribute(node) or _is_to_local(node) for node in calls)
-
-
-def _inline_body(graph: fx.Graph, call: fx.Node, body: fx.GraphModule, operands: list) -> tuple:
-    """Copy ``body``'s nodes in front of ``call``, its placeholders bound to ``operands``; return its outputs."""
-    value_by_body_node = dict(zip(body.graph.find_nodes(op="placeholder"), operands))
-    with graph.inserting_before(call):
-        for node in body.graph.nodes:
-            if node.op == "placeholder":
-                continue
-            if node.op == "output":
-                return tuple(fx.map_arg(node.args[0], value_by_body_node.__getitem__))
-            value_by_body_node[node] = graph.node_copy(node, value_by_body_node.__getitem__)
-    raise AssertionError("an FX graph ends with its output node")
 
 
 def lower_prim_redistribute_to_collectives(graph: fx.GraphModule) -> int:

@@ -21,13 +21,11 @@ cost-query errors propagate to the caller.
 
 from __future__ import annotations
 
-import operator
-
 import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.utils import contains_wait
 
-from ..eager_utils import WAIT_TENSOR, is_eager_compute
+from ..eager_utils import is_eager_compute
 from ..snode_utils import is_compute, is_multi_output
 
 
@@ -80,14 +78,6 @@ class EagerCostView:
     def __init__(self, runtime_ns_fn) -> None:
         self.runtime_ns_fn = runtime_ns_fn
 
-    @property
-    def is_profiling_valid(self) -> bool:
-        """False when the cost table says pricing failed on this rank."""
-        # Deferred: eager_cost imports this package.
-        from ..eager_cost import EagerCostTable
-
-        return not isinstance(self.runtime_ns_fn, EagerCostTable) or self.runtime_ns_fn.is_profiling_valid
-
     def __call__(self, node: fx.Node) -> float:
         return max(0.0, float(self.runtime_ns_fn(node)))
 
@@ -98,9 +88,3 @@ class EagerCostView:
             compute_ns = self(node) if is_eager_compute(node) else 0.0
             compute_prefix_ns[i + 1] = compute_prefix_ns[i] + compute_ns
         return compute_prefix_ns
-
-    def is_transparent(self, node: fx.Node) -> bool:
-        """``SnodeCostView.is_transparent`` for FX: waits, ``getitem`` unpacks and ~zero-cost nodes."""
-        if node.target is WAIT_TENSOR or node.target is operator.getitem:
-            return True
-        return self(node) <= 1.0

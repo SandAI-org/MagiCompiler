@@ -150,7 +150,7 @@ def test_each_process_group_gets_its_own_fit(monkeypatch):
     gather_candidates = dense + expert
 
     params = auto_bucket.FsdpAutoBucket(runtime_ns_fn=lambda s: s.ns)._fit_bucket_params(
-        [auto_bucket.GatherCandidate(launch=s, info=s.info) for s in gather_candidates], SnodeCostView(lambda s: s.ns)
+        [auto_bucket.GatherCandidate(snode=s, info=s.info) for s in gather_candidates], SnodeCostView(lambda s: s.ns)
     )
 
     assert set(params) == {("nccl", "dense", 8), ("nccl", "expert", 1)}
@@ -187,7 +187,7 @@ def test_candidate_metadata_is_reused_after_collection(monkeypatch):
     bucket_pass = auto_bucket.FsdpAutoBucket()
     params = bucket_pass._fit_bucket_params(candidates=candidates, cost=SnodeCostView(lambda snode: snode.ns))
     partitions = bucket_pass._partition_compatible_gathers(candidates)
-    assert len(partitions) == 1 and [candidate.launch for candidate in partitions[0]] == gathers
+    assert len(partitions) == 1 and [candidate.snode for candidate in partitions[0]] == gathers
     for gather in gathers:
         gather.node = None
     bucket_pass._log_bucket_summary(params_by_cost_model=params, buckets=[candidates], candidate_count=2)

@@ -23,8 +23,7 @@ When collectives take turns on a shared link (``LinkSharing``), the gathers queu
 one stream with the graph's other link collectives (all-to-alls above all), so they
 are placed on the compute time those leave free and never straddle one.
 
-Inductor calls it with a graph's snodes, ``EagerAdaptor`` with the FX piece; each
-wraps its nodes in a ``GatherGraph``, the only place either kind is read.
+The pass reads the graph only through a ``GatherGraph`` (``SnodeGatherGraph``).
 """
 
 from __future__ import annotations
@@ -32,9 +31,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
 
-import torch.fx as fx
-
-from magi_compiler.passes.eager_utils import eager_weight_gathers
 from magi_compiler.passes.snode_utils import weight_gathers
 from magi_compiler.passes.transfer_overlap import (
     DEFAULT_WINDOW_MARGIN_NS,
@@ -52,12 +48,11 @@ from magi_compiler.passes.transfer_overlap import (
 )
 from magi_compiler.utils import magi_logger
 
-from .gather_eager import EagerGatherGraph
 from .gather_snode import SnodeGatherGraph
 
 
 class GatherGraph(TransferGraph, Protocol):
-    """A ``TransferGraph`` and the weight gathers in it: ``SnodeGatherGraph`` under Inductor, ``EagerGatherGraph`` under eager."""
+    """A ``TransferGraph`` and the weight gathers in it: ``SnodeGatherGraph`` for Inductor's snodes."""
 
     def weight_gathers(self) -> list:
         """The FSDP weight-gather launches in program order."""
@@ -76,10 +71,6 @@ class GatherGraph(TransferGraph, Protocol):
 
     def collect_classified_users(self, start, classify: Callable) -> list:
         """The readers reachable from ``start``, classified (see ``SnodeGraph.collect_classified_users``)."""
-
-
-def _has_weight_gather(order: list) -> bool:
-    return bool(eager_weight_gathers(order) if order and isinstance(order[0], fx.Node) else weight_gathers(order))
 
 
 @dataclass
@@ -103,7 +94,6 @@ class FsdpOverlapReorder(OverlapPass):
     log_prefix = "FSDP overlap reorder"
     call_state_type = FsdpOverlapCallState
     inductor_graph_type = SnodeGatherGraph
-    eager_graph_type = EagerGatherGraph
 
     def __init__(
         self,
@@ -123,7 +113,7 @@ class FsdpOverlapReorder(OverlapPass):
     def has_transfer_candidates(self, order: list) -> bool:
         # build_transfer_tasks() negotiates with a collective, so a rank without a
         # weight gather of its own still enters it whenever a peer has one.
-        return rank_sync.any_rank_has_flag(_has_weight_gather(order))
+        return rank_sync.any_rank_has_flag(bool(weight_gathers(order)))
 
     def build_transfer_tasks(
         self, graph: GatherGraph, cost: SnodeCostView, call_state: FsdpOverlapCallState

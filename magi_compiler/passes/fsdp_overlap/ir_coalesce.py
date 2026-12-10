@@ -34,6 +34,7 @@ The caller must update that list in place after its last merge;
 from __future__ import annotations
 
 import itertools
+from dataclasses import dataclass
 
 import torch
 from torch._inductor import ir
@@ -44,7 +45,17 @@ from torch.utils._ordered_set import OrderedSet
 
 from ..snode_utils import ALL_GATHER_OP, COALESCED_ALL_GATHER_OP, ce_ag_ops, ir_node_bytes, iter_ir_nodes
 from ..transfer_overlap import SnodeGraph
-from .coalesce_order import CoalescePlacement, GatherInfo, collect_merge_nodes, find_coalesce_placement, insert_coalesced_block
+
+
+@dataclass(frozen=True)
+class GatherInfo:
+    """What bucketing needs to know about one single-output weight gather."""
+
+    group_name: str
+    world_size: int
+    dtype: torch.dtype
+    shard_bytes: int  # bytes this rank contributes
+    transport: str = "nccl"  # "nccl" | "ce": which op, and which IR shape (see module docstring)
 
 
 def parse_single_gather(snode: BaseSchedulerNode) -> GatherInfo | None:
@@ -76,14 +87,53 @@ def parse_single_gather(snode: BaseSchedulerNode) -> GatherInfo | None:
     return GatherInfo(str(group_name), world_size, input_ir.get_dtype(), ir_node_bytes(input_ir), transport)
 
 
+def _collect_merge_nodes(
+    graph: SnodeGraph, members: list[BaseSchedulerNode]
+) -> tuple[list[BaseSchedulerNode], set[BaseSchedulerNode]]:
+    """``(prep_nodes, merge_nodes)``: the members' shard prep, and every snode that moves with their packed launch."""
+    prep_nodes = graph.movable_prep_nodes(members)
+    merge_nodes = set(members) | set(prep_nodes) | {u for m in members for u in graph.unpacks_of(m)}
+    return prep_nodes, merge_nodes
+
+
+@dataclass
+class CoalescePlacement:
+    """Where a bucket's launch goes, and which shard prep has to move up to it."""
+
+    launch_index: int  # index in the ORIGINAL order the launch is inserted in front of
+    hoisted_prep_nodes: list[BaseSchedulerNode]  # prep snodes at or after ``launch_index``, program order
+
+
 def coalesce_placement(order: list[BaseSchedulerNode], members: list[BaseSchedulerNode]) -> CoalescePlacement | None:
-    """Where the packed launch of ``members`` can go, or None if nowhere (see ``find_coalesce_placement``)."""
-    return find_coalesce_placement(SnodeGraph(order), members)
+    """Where the packed launch of ``members`` can go, or None if nowhere (see ``_find_coalesce_placement``)."""
+    return _find_coalesce_placement(SnodeGraph(order), members)
+
+
+def _find_coalesce_placement(graph: SnodeGraph, members: list[BaseSchedulerNode]) -> CoalescePlacement | None:
+    """Where the packed launch of ``members`` can go, or None if nowhere.
+
+    The launch has to follow every member's input and precede every member's
+    wait.  In the order Inductor hands over, each gather sits just above its
+    own consumer, so a later member's shard prep (cast, pad, host load) usually
+    runs after the first member's wait.  That prep reads nothing but graph
+    inputs, so it is hoisted with the launch -- the same travellers the reorder
+    pass moves with a gather.  Prep that already runs above the launch stays
+    put: moving a producer down could put it under one of its other readers.
+    """
+    prep_nodes, merge_nodes = _collect_merge_nodes(graph, members)
+    original_index_by_node = graph.original_index_by_node
+    launch_index = min(original_index_by_node[m] for m in members)
+    launch_index = max(launch_index, graph.earliest_legal_index(merge_nodes))
+    waits = [w for m in members for w in graph.waits_of(m)]
+    if len(waits) < len(members) or launch_index > min(original_index_by_node[w] for w in waits):
+        return None
+    hoisted_prep_nodes = [p for p in prep_nodes if original_index_by_node[p] >= launch_index]
+    return CoalescePlacement(launch_index=launch_index, hoisted_prep_nodes=hoisted_prep_nodes)
 
 
 def _format_placement_constraints(graph: SnodeGraph, members: list[BaseSchedulerNode]) -> str:
-    """Why ``find_coalesce_placement`` found no index: each member's position, its waits, and the latest producer."""
-    _, merge_nodes = collect_merge_nodes(graph, members)
+    """Why ``_find_coalesce_placement`` found no index: each member's position, its waits, and the latest producer."""
+    _, merge_nodes = _collect_merge_nodes(graph, members)
     original_index_by_node, producer_by_buffer = graph.original_index_by_node, graph.producer_by_buffer
     member_descriptions = []
     for m in members:
@@ -104,6 +154,34 @@ def _format_placement_constraints(graph: SnodeGraph, members: list[BaseScheduler
         f"members [{'; '.join(member_descriptions)}]; launch floor {launch_floor} "
         f"from {limiting_node.get_name()} reading {blocking_producers}"
     )
+
+
+def _insert_coalesced_block(order, removed, placement: CoalescePlacement, block) -> list[BaseSchedulerNode]:
+    """``order`` without ``removed``, with the hoisted prep and then ``block`` at the placement."""
+    removed, hoisted = set(removed), set(placement.hoisted_prep_nodes)
+    original_index_by_node = {s: i for i, s in enumerate(order)}
+    remaining_nodes = [s for s in order if s not in removed and s not in hoisted]
+    insert_position = sum(1 for s in remaining_nodes if original_index_by_node[s] < placement.launch_index)
+    return remaining_nodes[:insert_position] + placement.hoisted_prep_nodes + list(block) + remaining_nodes[insert_position:]
+
+
+def simulate_coalesced_order(
+    order: list[BaseSchedulerNode], members: list[BaseSchedulerNode]
+) -> list[BaseSchedulerNode] | None:
+    """The order ``coalesce_all_gathers`` would produce, with the members standing
+    in for the packed launch and its unpacks; None if the merge is not legal.
+
+    Dependency-wise the stand-in is exact -- the launch reads what the members
+    read, the unpacks produce what they produced -- so a planner can check a
+    whole sequence of merges before touching any IR.
+    """
+    graph = SnodeGraph(order)
+    members = sorted(members, key=graph.original_index_by_node.__getitem__)
+    placement = _find_coalesce_placement(graph, members)
+    if placement is None:
+        return None
+    unpacks = [u for m in members for u in graph.unpacks_of(m)]
+    return _insert_coalesced_block(order, [*members, *unpacks], placement, [*members, *unpacks])
 
 
 def ir_coalesce_supported() -> bool:
@@ -339,7 +417,7 @@ def coalesce_all_gathers(
         raise ValueError("every member must be a single-weight all-gather")
     if len({(info.transport, info.group_name, info.world_size, info.dtype) for info in gather_infos}) != 1:
         raise ValueError("members span more than one (transport, group, world size, dtype)")
-    placement = find_coalesce_placement(graph, members)
+    placement = _find_coalesce_placement(graph, members)
     if placement is None:
         raise ValueError(
             "no index follows every member's input and precedes every member's wait: "
@@ -358,7 +436,7 @@ def coalesce_all_gathers(
         output_ir_nodes=output_ir_nodes,
         output_snodes_to_preserve=output_snodes_to_preserve,
     )
-    new_order = insert_coalesced_block(
+    new_order = _insert_coalesced_block(
         order=order,
         removed=[*members, *output_snodes_to_preserve],
         placement=placement,
