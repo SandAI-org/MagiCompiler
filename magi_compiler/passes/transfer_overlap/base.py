@@ -100,13 +100,13 @@ class OverlapPass:
         raise NotImplementedError
 
     def build_transfer_tasks(
-        self, graph: SnodeGraph, cost: CostView, call_state: OverlapCallState
+        self, graph: TransferGraph, cost: CostView, call_state: OverlapCallState
     ) -> list[TransferTask] | None:
         """One task per transfer, in program order; ``None`` to leave the graph alone."""
         raise NotImplementedError
 
     def assign_launch_indices(
-        self, graph: SnodeGraph, cost: CostView, tasks: list[TransferTask], call_state: OverlapCallState
+        self, graph: TransferGraph, cost: CostView, tasks: list[TransferTask], call_state: OverlapCallState
     ) -> Mapping[BaseSchedulerNode, int]:
         """Each moving task's launch index, keyed by anchor; a task without one stays put."""
         raise NotImplementedError
@@ -115,12 +115,12 @@ class OverlapPass:
         """Whether to commit the rebuilt order; by default, exactly when this rank found it valid."""
         return is_order_valid
 
-    def on_commit(self, graph: SnodeGraph, tasks: list[TransferTask], call_state: OverlapCallState) -> None:
+    def on_commit(self, graph: TransferGraph, tasks: list[TransferTask], call_state: OverlapCallState) -> None:
         """Side effects that may only happen once the new order is committed."""
 
     def log_reorder_summary(
         self,
-        graph: SnodeGraph,
+        graph: TransferGraph,
         cost: CostView,
         tasks: list[TransferTask],
         launch_index_by_anchor: Mapping[BaseSchedulerNode, int],

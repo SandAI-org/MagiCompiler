@@ -34,13 +34,7 @@ from .base import DEFAULT_WINDOW_MARGIN_NS, OverlapCallState, OverlapPass
 from .cost import CostView
 from .graph import SnodeGraph, TransferGraph, rebuild_node_order
 from .link_windows import LinkSharing, free_time_axis, link_busy_spans_ns
-from .memory import (
-    InflightMemoryBudget,
-    inflight_peak_bytes,
-    inflight_peak_bytes_and_index,
-    peak_bytes_with_resident_weights,
-    weight_storage_peak_bytes,
-)
+from .memory import InflightMemoryBudget, inflight_peak_bytes, weight_storage_peak_bytes
 from .scheduler import (
     enforce_launch_order,
     latest_finish_times_ns,
@@ -63,8 +57,6 @@ __all__ = [
     "InflightMemoryBudget",
     "weight_storage_peak_bytes",
     "inflight_peak_bytes",
-    "inflight_peak_bytes_and_index",
-    "peak_bytes_with_resident_weights",
     "schedule_transfers_alap",
     "enforce_launch_order",
     "latest_legal_launch_index",

@@ -58,8 +58,8 @@ class InflightMemoryBudget:
         return last_blocked_index + 1
 
 
-def inflight_peak_bytes_and_index(tasks, start_index_by_anchor) -> tuple[int, int]:
-    """Peak live bytes and the index where it is reached.
+def inflight_peak_bytes(tasks, start_index_by_anchor) -> int:
+    """Peak live bytes.
 
     ``start_index_by_anchor`` maps an anchor to where its buffer comes alive; a
     task without an entry is not counted.
@@ -72,31 +72,22 @@ def inflight_peak_bytes_and_index(tasks, start_index_by_anchor) -> tuple[int, in
             byte_delta_events.append((task.last_user_index, -task.transfer_bytes))
     # At one index, starts count before ends: the ranges are closed.
     byte_delta_events.sort(key=lambda event: (event[0], event[1] < 0))
-    peak_bytes = live_bytes = peak_index = 0
-    for event_index, delta_bytes in byte_delta_events:
+    peak_bytes = live_bytes = 0
+    for _, delta_bytes in byte_delta_events:
         live_bytes += delta_bytes
-        if live_bytes > peak_bytes:
-            peak_bytes, peak_index = live_bytes, event_index
-    return peak_bytes, peak_index
-
-
-def inflight_peak_bytes(tasks, start_index_by_anchor) -> int:
-    peak_bytes, _ = inflight_peak_bytes_and_index(tasks, start_index_by_anchor)
+        peak_bytes = max(peak_bytes, live_bytes)
     return peak_bytes
 
 
-def peak_bytes_with_resident_weights(tasks, start_index_by_anchor, resident_anchors) -> int:
-    """In-flight peak plus the resident weights, which hold their bytes for the whole graph."""
-    resident_bytes = sum(t.transfer_bytes for t in tasks if t.anchor in resident_anchors)
-    return resident_bytes + inflight_peak_bytes(tasks, start_index_by_anchor)
-
-
 def weight_storage_peak_bytes(tasks, launch_index_by_anchor, original_index_by_node, resident_anchors) -> int:
-    """Peak transfer storage, including resident weights and their separate D2D outputs.
+    """Peak transfer storage: resident weights, which hold their bytes for the whole graph,
+    plus every load output's live range, the resident ones' separate D2D copies included.
 
-    Unlike the H2D in-flight budget, this counts resident output lifetimes too;
-    a task without a launch index runs at its original position.  Only weight
+    A task without a launch index runs at its original position.  Only weight
     storage, not the device's total memory.
     """
-    start_index_by_anchor = {t.anchor: launch_index_by_anchor.get(t.anchor, original_index_by_node[t.anchor]) for t in tasks}
-    return peak_bytes_with_resident_weights(tasks, start_index_by_anchor, resident_anchors)
+    resident_bytes = sum(task.transfer_bytes for task in tasks if task.anchor in resident_anchors)
+    start_index_by_anchor = {
+        task.anchor: launch_index_by_anchor.get(task.anchor, original_index_by_node[task.anchor]) for task in tasks
+    }
+    return resident_bytes + inflight_peak_bytes(tasks, start_index_by_anchor)

@@ -74,8 +74,12 @@ class FxProfilingRuntimeEstimator:
         node_by_key = {}
         for node, key in key_by_node.items():
             node_by_key.setdefault(key, node)
-        local_nodes = {key: node for key, node in node_by_key.items() if not _issues_nccl(node)}
-        nccl_nodes = {key: node for key, node in node_by_key.items() if _issues_nccl(node)}
+        local_nodes, nccl_nodes = {}, {}
+        for key, node in node_by_key.items():
+            if _issues_nccl(node):
+                nccl_nodes[key] = node
+            else:
+                local_nodes[key] = node
 
         ns_by_key = {key: self._measure_locally(node) for key, node in local_nodes.items()}
         ns_by_key.update(self._price_nccl_ops(nccl_nodes))

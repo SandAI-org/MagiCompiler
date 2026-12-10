@@ -35,30 +35,30 @@ class TransferTask:
     moving_nodes: tuple  # snodes that move with it, anchor included
     earliest_launch_index: int  # 1 + the last real producer
     deadline_index: int  # first index the transfer has to be done by; unhoisted it sits at deadline_index - 1
-    required_overlap_ns: float  # compute (or bus) time that fully hides it
+    required_overlap_ns: float  # compute (or link) time that fully hides it
     transfer_bytes: int = 0
     last_user_index: int = -1  # inclusive end of the buffer's live range
 
 
 @dataclass(frozen=True)
 class ScheduleResult:
-    """Where the scheduler placed the tasks on the bus.
+    """Where the scheduler placed the tasks on the link, and how much of each compute could not hide.
 
-    Tasks kept off the bus have no entry in either map: they stay at their
+    Tasks kept off the link have no entry in either map: they stay at their
     original index and hide nothing.
     """
 
     launch_index_by_anchor: Mapping[BaseSchedulerNode, int]
-    unhidden_ns_by_anchor: Mapping[BaseSchedulerNode, float]
-    # The in-flight budget, not the bus, is what left these transfers partly unhidden.
+    exposed_ns_by_anchor: Mapping[BaseSchedulerNode, float]
+    # The in-flight budget, not the link, is what left these transfers partly exposed.
     inflight_budget_limited_anchors: frozenset
     # Longer than their gap: each runs into a blocked window and holds that collective back.
     window_straddling_anchors: frozenset = frozenset()
 
     @property
-    def total_unhidden_ns(self) -> float:
-        return sum(self.unhidden_ns_by_anchor.values())
+    def total_exposed_ns(self) -> float:
+        return sum(self.exposed_ns_by_anchor.values())
 
     @property
-    def inflight_budget_limited_unhidden_ns(self) -> float:
-        return sum(self.unhidden_ns_by_anchor[anchor] for anchor in self.inflight_budget_limited_anchors)
+    def inflight_budget_limited_exposed_ns(self) -> float:
+        return sum(self.exposed_ns_by_anchor[anchor] for anchor in self.inflight_budget_limited_anchors)
