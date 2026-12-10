@@ -14,7 +14,7 @@
 
 """Compile-time runtime estimates for the nodes of an FX graph that no Inductor scheduler lowers.
 
-``ProfilingRuntimeEstimator`` prices Inductor's scheduler nodes; this prices FX
+``SnodeProfilingRuntimeEstimator`` prices Inductor's scheduler nodes; this prices FX
 nodes the way it prices an extern.  Each distinct op (its target and input
 shapes/dtypes, dynamic dims at their size hints) is replayed on random inputs
 and timed once, and isomorphic ops across layers share that measurement.  The

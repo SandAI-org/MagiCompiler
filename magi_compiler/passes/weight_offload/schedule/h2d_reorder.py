@@ -50,10 +50,10 @@ from ...eager_utils import is_eager_h2d_load
 from ...snode_utils import is_h2d_load
 from ...transfer_overlap import (
     DEFAULT_WINDOW_MARGIN_NS,
-    CostView,
     OverlapCallState,
     OverlapPass,
     ScheduleResult,
+    SnodeCostView,
     TransferGraph,
     TransferTask,
     free_time_axis,
@@ -178,7 +178,7 @@ class H2dLoadReorder(OverlapPass):
         return False
 
     def build_transfer_tasks(
-        self, graph: H2dLoadGraph, cost: CostView, call_state: H2dLoadCallState
+        self, graph: H2dLoadGraph, cost: SnodeCostView, call_state: H2dLoadCallState
     ) -> list[H2dLoadTask] | None:
         tasks: list[H2dLoadTask] = []
         for load in graph.h2d_loads():
@@ -188,7 +188,7 @@ class H2dLoadReorder(OverlapPass):
         return tasks or None
 
     def assign_launch_indices(
-        self, graph: H2dLoadGraph, cost: CostView, tasks: list[H2dLoadTask], call_state: H2dLoadCallState
+        self, graph: H2dLoadGraph, cost: SnodeCostView, tasks: list[H2dLoadTask], call_state: H2dLoadCallState
     ) -> dict:
         placement_prefix_ns, blocked_windows_ns = self._placement_time_axis(graph, cost, call_state)
         call_state.placement_prefix_ns = placement_prefix_ns
@@ -204,7 +204,7 @@ class H2dLoadReorder(OverlapPass):
     def log_reorder_summary(
         self,
         graph: H2dLoadGraph,
-        cost: CostView,
+        cost: SnodeCostView,
         tasks: list[H2dLoadTask],
         launch_index_by_anchor: dict,
         committed: bool,
@@ -248,7 +248,7 @@ class H2dLoadReorder(OverlapPass):
         )
 
     def _placement_time_axis(
-        self, graph: H2dLoadGraph, cost: CostView, call_state: H2dLoadCallState
+        self, graph: H2dLoadGraph, cost: SnodeCostView, call_state: H2dLoadCallState
     ) -> tuple[list[float], list[tuple[float, float]]]:
         """The compute time loads can hide behind, and the windows the link is taken by collectives."""
         compute_prefix_ns = cost.compute_prefix_ns(graph.order)

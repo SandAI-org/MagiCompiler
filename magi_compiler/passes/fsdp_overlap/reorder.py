@@ -41,10 +41,10 @@ from magi_compiler.passes.snode_utils import (
 )
 from magi_compiler.passes.transfer_overlap import (
     DEFAULT_WINDOW_MARGIN_NS,
-    CostView,
     LinkSharing,
     OverlapCallState,
     OverlapPass,
+    SnodeCostView,
     SnodeGraph,
     TransferTask,
     enforce_launch_order,
@@ -98,7 +98,7 @@ class FsdpOverlapReorder(OverlapPass):
         return rank_sync.any_rank_has_flag(bool(weight_gathers(order)))
 
     def build_transfer_tasks(
-        self, graph: SnodeGraph, cost: CostView, call_state: FsdpOverlapCallState
+        self, graph: SnodeGraph, cost: SnodeCostView, call_state: FsdpOverlapCallState
     ) -> list[TransferTask] | None:
         order, original_index_by_node = graph.order, graph.original_index_by_node
         launches = weight_gathers(order)
@@ -144,13 +144,13 @@ class FsdpOverlapReorder(OverlapPass):
         return tasks
 
     def assign_launch_indices(
-        self, graph: SnodeGraph, cost: CostView, tasks: list[TransferTask], call_state: FsdpOverlapCallState
+        self, graph: SnodeGraph, cost: SnodeCostView, tasks: list[TransferTask], call_state: FsdpOverlapCallState
     ) -> dict:
         # A moving node (the shard prep above all) is rebuilt ahead of its own
         # launch, out of every window it sits in now: it hides no gather.
         moving_nodes = {m for t in tasks for m in t.moving_nodes}
         original_cost_view = cost
-        overlap_cost_view = CostView(lambda s: 0.0 if s in moving_nodes else original_cost_view(s))
+        overlap_cost_view = SnodeCostView(lambda s: 0.0 if s in moving_nodes else original_cost_view(s))
         placement_prefix_ns = overlap_cost_view.compute_prefix_ns(graph.order)
         blocked_windows_ns: list[tuple[float, float]] = []
         if self.link_sharing.collectives_take_turns:
@@ -190,7 +190,7 @@ class FsdpOverlapReorder(OverlapPass):
     def log_reorder_summary(
         self,
         graph: SnodeGraph,
-        cost: CostView,
+        cost: SnodeCostView,
         tasks: list[TransferTask],
         launch_index_by_anchor: dict,
         committed: bool,
@@ -212,7 +212,7 @@ class FsdpOverlapReorder(OverlapPass):
             )
 
     # -- moving-node detection --------------------------------------------
-    def _collect_moving_nodes(self, launch, graph: SnodeGraph, cost: CostView) -> list[BaseSchedulerNode]:
+    def _collect_moving_nodes(self, launch, graph: SnodeGraph, cost: SnodeCostView) -> list[BaseSchedulerNode]:
         """The snodes that must move together with the launch.
 
         Coalesced: packed collective + its MultiOutput members (they depend on the
@@ -237,8 +237,8 @@ class FsdpOverlapReorder(OverlapPass):
 
     # -- consumer discovery ----------------------------------------------
     @staticmethod
-    def _has_nontransparent_consumer(moving_nodes, graph: SnodeGraph, cost: CostView) -> bool:
-        """Whether the gather's result reaches a use that ``CostView.is_transparent``
+    def _has_nontransparent_consumer(moving_nodes, graph: SnodeGraph, cost: SnodeCostView) -> bool:
+        """Whether the gather's result reaches a use that ``SnodeCostView.is_transparent``
         does not treat as a forwarder (waits, unpacks, ~zero-cost views).
         Skip waits among the moving nodes, including upstream H2D waits;
         otherwise the gather itself would be mistaken for its consumer.

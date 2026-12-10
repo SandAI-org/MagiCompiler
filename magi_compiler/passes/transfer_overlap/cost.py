@@ -14,7 +14,7 @@
 
 """Read node runtimes in nanoseconds and clamp negative estimates to zero.
 
-``CostView`` reads Inductor's snodes, ``EagerCostView`` an eager FX piece's nodes.
+``SnodeCostView`` reads Inductor's snodes, ``EagerCostView`` an eager FX piece's nodes.
 Measurement failures belong to the estimator or profiling table; unexpected
 cost-query errors propagate to the caller.
 """
@@ -35,7 +35,7 @@ def default_runtime_ns_fn():
     return estimate_op_runtime
 
 
-class CostView:
+class SnodeCostView:
     """Nonnegative nanoseconds per snode; cost-query errors propagate."""
 
     def __init__(self, runtime_ns_fn) -> None:
@@ -73,7 +73,7 @@ class CostView:
 
 
 class EagerCostView:
-    """``CostView`` over FX nodes: nonnegative ns per node; only compute hides a transfer."""
+    """``SnodeCostView`` over FX nodes: nonnegative ns per node; only compute hides a transfer."""
 
     def __init__(self, runtime_ns_fn) -> None:
         self.runtime_ns_fn = runtime_ns_fn

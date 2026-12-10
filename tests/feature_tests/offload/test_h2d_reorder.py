@@ -23,7 +23,7 @@ import pytest
 import torch
 from torch._inductor import ir
 
-from magi_compiler.passes.transfer_overlap import CostView, memory, scheduler
+from magi_compiler.passes.transfer_overlap import SnodeCostView, memory, scheduler
 from magi_compiler.passes.weight_offload.schedule.h2d_reorder import H2dLoadCallState, H2dLoadReorder, H2dLoadTask
 from magi_compiler.passes.weight_offload.schedule.h2d_snode import SnodeLoadGraph
 
@@ -196,7 +196,7 @@ def test_two_loads_do_not_spend_the_same_compute():
     ]
     graph = SnodeLoadGraph(order)
     task = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, max_inflight_bytes=12 * BYTES_PER_MIB)
-    cost = CostView(lambda s: s.runtime_ns)
+    cost = SnodeCostView(lambda s: s.runtime_ns)
     call_state = H2dLoadCallState()
     tasks = task.build_transfer_tasks(graph=graph, cost=cost, call_state=call_state)
     task.assign_launch_indices(graph=graph, cost=cost, tasks=tasks, call_state=call_state)
@@ -298,7 +298,7 @@ def test_inflight_budget_preserves_the_unhoisted_floor(configured_mib, expected_
     order = _two_conflicting_loads()
     task = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, max_inflight_bytes=configured_mib * BYTES_PER_MIB)
     tasks = task.build_transfer_tasks(
-        graph=SnodeLoadGraph(order), cost=CostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState()
+        graph=SnodeLoadGraph(order), cost=SnodeCostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState()
     )
     assert task._effective_inflight_budget_bytes(tasks) == expected_mib * BYTES_PER_MIB
 
@@ -450,7 +450,7 @@ def test_last_user_is_the_consumer_not_the_wait():
     graph = SnodeLoadGraph(order)
     tasks = H2dLoadReorder(
         bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, runtime_ns_fn=lambda s: s.runtime_ns
-    ).build_transfer_tasks(graph=graph, cost=CostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState())
+    ).build_transfer_tasks(graph=graph, cost=SnodeCostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState())
     assert len(tasks) == 1
     assert tasks[0].deadline_index == graph.original_index_by_node[order[2]]
     assert tasks[0].last_user_index == graph.original_index_by_node[order[3]]
@@ -903,7 +903,7 @@ def test_search_resident_weights_brackets_below_one_256th_on_compute_rich_graphs
         order.append(_wait_node(f"w{i}", f"l{i}"))
         order.append(_compute_node(f"u{i}", 0.0, deps=[f"w{i}"]))
     graph = SnodeLoadGraph(order)
-    cost = CostView(lambda s: s.runtime_ns)
+    cost = SnodeCostView(lambda s: s.runtime_ns)
     reorder = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, window_margin_ns=0.0, runtime_ns_fn=lambda s: s.runtime_ns)
     tasks = reorder.build_transfer_tasks(graph=graph, cost=cost, call_state=H2dLoadCallState())
     compute_prefix_ns = cost.compute_prefix_ns(graph.order)

@@ -22,7 +22,7 @@ iters, rank-lockstep).  Here we:
   2. run ``_measure_collective_op`` on that snode -> the estimator's collective time;
   3. INDEPENDENTLY time the same all_gather with CUDA events (rank-lockstep);
   4. assert the estimate is within a tolerance band of the independent measurement.
-Also exercises ``ProfilingRuntimeEstimator.warm_and_sync`` (the profile_sync entry) to
+Also exercises ``SnodeProfilingRuntimeEstimator.warm_and_sync`` (the profile_sync entry) to
 confirm it runs rank-lockstep without deadlock and reconciles a collective entry, and
 the KEY-SET INTERSECTION path: when one rank's table has an extra key (simulating a
 per-rank structural divergence), warm_and_sync must still lockstep-measure the SHARED
@@ -48,7 +48,7 @@ import torch._inductor.config as inductor_config
 import torch.distributed as dist
 from torch._inductor.utils import contains_collective
 
-from magi_compiler.profiling import ProfilingRuntimeEstimator
+from magi_compiler.profiling import SnodeProfilingRuntimeEstimator
 from magi_compiler.profiling.runtime_estimator import ProfileEntry, _measure_collective_op
 
 _ALL_GATHER_OP = torch.ops._c10d_functional.all_gather_into_tensor.default
@@ -139,7 +139,7 @@ def main() -> None:
 
     # 4. warm_and_sync: put the collective in the table (mimic the reorder warm-up),
     #    stash its snode, then reconcile across ranks -- must not deadlock.
-    est = ProfilingRuntimeEstimator()
+    est = SnodeProfilingRuntimeEstimator()
     est._sync_across_ranks = True
     est(coll_snode)  # __call__ seeds the table + stashes the snode (sync mode)
     n_reconciled = est.warm_and_sync()
@@ -151,7 +151,7 @@ def main() -> None:
     #    cross-rank key sets differ.  warm_and_sync must still lockstep-measure the
     #    shared collective key (measured=True), and degrade only the rank1-only
     #    collective-bearing fake key to analytical.  Completing at all proves no hang.
-    est2 = ProfilingRuntimeEstimator()
+    est2 = SnodeProfilingRuntimeEstimator()
     est2._sync_across_ranks = True
     est2(coll_snode)  # both ranks: seed the shared collective entry
     if rank == 1:

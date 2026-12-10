@@ -39,7 +39,7 @@ from magi_compiler.utils import magi_logger
 
 from ..eager_utils import WAIT_TENSOR, eager_link_collective_op, traced_tensor
 from ..snode_utils import is_multi_output, issues_comm, link_collective_node
-from .cost import CostView, EagerCostView
+from .cost import EagerCostView, SnodeCostView
 
 UserClassifier = Callable[[BaseSchedulerNode], "tuple[str | None, bool]"]
 
@@ -76,7 +76,7 @@ class TransferGraph(Protocol):
 class SnodeGraph:
     """``order`` plus the maps every overlap pass would otherwise rebuild."""
 
-    cost_view_type = CostView  # how ``OverlapPass`` prices these nodes
+    cost_view_type = SnodeCostView  # how ``OverlapPass`` prices these nodes
 
     def __init__(self, order: list[BaseSchedulerNode]) -> None:
         self.order = order

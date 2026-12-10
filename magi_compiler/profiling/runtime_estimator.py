@@ -637,7 +637,7 @@ def _measure_collective_op(snode: BaseSchedulerNode) -> float:
     return _time_fixed(lambda: wait(launch()))
 
 
-class ProfilingRuntimeEstimator:
+class SnodeProfilingRuntimeEstimator:
     """Callable ``snode -> ns`` (see module docstring).  Never raises -- any
     measurement failure falls back to the analytical estimate."""
 
@@ -657,7 +657,7 @@ class ProfilingRuntimeEstimator:
 
     def __deepcopy__(self, memo):
         # Config serialization deepcopies the pass list; return a clean instance.
-        new = ProfilingRuntimeEstimator(sync_across_ranks=self._sync_across_ranks)
+        new = SnodeProfilingRuntimeEstimator(sync_across_ranks=self._sync_across_ranks)
         memo[id(self)] = new
         return new
 
