@@ -268,6 +268,9 @@ class _TimedRun(fx.Interpreter):
             done_event = _timing_event()
             done_event.record()
             self._done_event_by_node[node] = done_event
+            if not node.users:
+                # The interpreter frees a value after its last user only; generated code frees an unused one at once.
+                return None
         return result
 
     def elapsed_ns(self) -> tuple[dict, dict]:

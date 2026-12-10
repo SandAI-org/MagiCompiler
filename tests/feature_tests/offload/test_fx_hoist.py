@@ -199,3 +199,25 @@ def test_without_a_bandwidth_the_graph_runs_as_hoisted():
     hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=0)
     assert time_and_place_h2d_loads_again(graph_module) is graph_module
     assert "forward" not in vars(graph_module)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="times on the CUDA streams")
+def test_the_timed_call_frees_unused_values():
+    class Chain(torch.nn.Module):
+        def forward(self, x):
+            for _ in range(4):
+                torch.mul(x, 3)
+                x = x * 2
+            return x
+
+    graph_module = fx.symbolic_trace(Chain())
+    x = torch.empty(2**20, device="cuda")
+
+    def peak_bytes(run) -> int:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start_bytes = torch.cuda.memory_allocated()
+        run()
+        return torch.cuda.max_memory_allocated() - start_bytes
+
+    assert peak_bytes(lambda: fx_hoist._TimedRun(graph_module).run(x)) == peak_bytes(lambda: graph_module(x))
