@@ -387,10 +387,6 @@ def fix_graph_device_placement(module: torch.nn.Module):
         module.recompile()
 
 
-class _LastGraphCompiled(Exception):
-    """Ends the interpreter run once the last submodule to compile is compiled: what comes after only feeds the graph output."""
-
-
 class PiecewiseCompileInterpreter(torch.fx.Interpreter):
     """
     Code adapted from `torch.fx.passes.shape_prop.ShapeProp`.
@@ -429,10 +425,7 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
                     fake_args[i] = arg.cuda()
 
         with self.fake_mode, enable_python_dispatcher():
-            try:
-                super().run(*fake_args)
-            except _LastGraphCompiled:
-                pass
+            return super().run(*fake_args)
 
     def _build_fake_args(self, args: tuple) -> list:
         """Convert real tensor args to FakeTensors.
@@ -546,13 +539,11 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
         self, target: torch.fx.node.Target, args: tuple[torch.fx.node.Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
         assert isinstance(target, str)
+        output = super().call_module(target, args, kwargs)
         if target not in self.compile_submod_names:
-            return super().call_module(target, args, kwargs)
+            return output
 
         index = self.compile_submod_names.index(target)
-        is_last_graph = index == len(self.compile_submod_names) - 1
-        # Fake outputs feed the next submodules to compile; nothing reads the last one's, and running it costs seconds.
-        output = None if is_last_graph else super().call_module(target, args, kwargs)
         submod = self.fetch_attr(target)
         sym_shape_indices = [i for i, x in enumerate(args) if isinstance(x, torch.SymInt)]
         magi_logger.info(f"Compiling {target=}, {sym_shape_indices=}, {args=}")
@@ -593,8 +584,6 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
                 f"[PIECEWISE mode, first_graph={piecewise_backend.is_first_graph}, last_graph={piecewise_backend.is_last_graph}]"
             )
 
-        if is_last_graph:
-            raise _LastGraphCompiled
         return output
 
 
