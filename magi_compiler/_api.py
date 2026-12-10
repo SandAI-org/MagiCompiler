@@ -204,7 +204,8 @@ def _run_orchestration(state: MagiCompileState, args, kwargs):
         state.traced_files.clear()
 
 
-# The tag names the object's cache dir, so it may name only one live object per process.
+# The tag names the object's cache dir, so it may name only one live object per process; an AOT replay's
+# rebuilt backend finds its object by it.
 _TAG_OWNERS: weakref.WeakValueDictionary[str, object] = weakref.WeakValueDictionary()
 
 
@@ -212,7 +213,7 @@ def _resolve_model_tag(model_tag: str | Callable[[object], str | None] | None, c
     """The given tag, else ``{call order}_{class/function name}``, unique by the call order."""
     tag = model_tag(compile_obj) if callable(model_tag) else model_tag
     if tag is None:
-        return f"{compilation_counter.num_models_seen}_{getattr(compile_obj, '__name__', type(compile_obj).__name__)}"
+        tag = f"{compilation_counter.num_models_seen}_{getattr(compile_obj, '__name__', type(compile_obj).__name__)}"
     owner = _TAG_OWNERS.setdefault(tag, compile_obj)
     if owner is not compile_obj:
         raise ValueError(f"model_tag {tag!r} is already used by another live {type(owner).__name__} in this process")

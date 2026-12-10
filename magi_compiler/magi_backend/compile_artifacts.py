@@ -20,8 +20,6 @@ from __future__ import annotations
 import importlib
 import inspect
 import pickle
-from contextlib import contextmanager
-from contextvars import ContextVar
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -38,20 +36,6 @@ except ImportError:
     SerializableCallable = object
 
 assert isinstance(SerializableCallable, type)
-
-
-# The @magi_compile'd object whose AOT artifact is being loaded: its rebuilt backend completes its deferred host
-# weights, as the first compile's does. Set around the load, since torch deserializes the function itself.
-LOADING_COMPILE_OBJ: ContextVar[object | None] = ContextVar("magi_loading_compile_obj", default=None)
-
-
-@contextmanager
-def loading_compile_obj(obj: object):
-    token = LOADING_COMPILE_OBJ.set(obj)
-    try:
-        yield
-    finally:
-        LOADING_COMPILE_OBJ.reset(token)
 
 
 class MagiSerializableFunction(SerializableCallable):
@@ -79,7 +63,6 @@ class MagiSerializableFunction(SerializableCallable):
         optimized_call,
         traced_files: list | None = None,
         compile_config: CompileConfig | None = None,
-        compile_obj: object | None = None,
     ):
         assert isinstance(graph_module, torch.fx.GraphModule)
         self.graph_module = graph_module
@@ -87,7 +70,6 @@ class MagiSerializableFunction(SerializableCallable):
         self.traced_files = traced_files or []
         self.compile_config = compile_config
         self.optimized_call = optimized_call
-        self.compile_obj = compile_obj
 
     def __call__(self, *args, **kwargs):
         if self.optimized_call is None:
@@ -104,7 +86,6 @@ class MagiSerializableFunction(SerializableCallable):
 
         state = compiled_fn.__dict__.copy()
         state.pop("optimized_call")
-        state.pop("compile_obj")
         if state.get("compile_config") is not None:
             state["compile_config"] = state["compile_config"].model_dump(mode="json")
 
@@ -163,7 +144,7 @@ class MagiSerializableFunction(SerializableCallable):
             compile_config = get_compile_config()
         state["compile_config"] = compile_config
 
-        return cls(**state, optimized_call=None, compile_obj=LOADING_COMPILE_OBJ.get())
+        return cls(**state, optimized_call=None)
 
     def rebuild_backend(self, args: tuple) -> None:
         """Recompile the MagiBackend from deserialized state on the first call's ``args``.
@@ -174,6 +155,7 @@ class MagiSerializableFunction(SerializableCallable):
         """
         from torch._guards import TracingContext, detect_fake_mode, tracing
 
+        from magi_compiler._api import _TAG_OWNERS
         from magi_compiler.magi_backend import MagiBackend
         from magi_compiler.utils import OrderedSet
 
@@ -193,7 +175,8 @@ class MagiSerializableFunction(SerializableCallable):
             model_tag=self.model_tag,
             traced_files=OrderedSet(self.traced_files),
             inductor_compile_config={},
-            compile_obj=self.compile_obj,
+            # The tag names the cache dir this artifact was loaded from, so its owner is the object loading it.
+            compile_obj=_TAG_OWNERS.get(self.model_tag),
         )
 
         with tracing(TracingContext(fake_mode)):
