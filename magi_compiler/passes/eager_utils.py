@@ -42,7 +42,7 @@ def traced_tensor(node: fx.Node) -> torch.Tensor | None:
 
 def is_wait(node: fx.Node) -> bool:
     """Whether this node waits on a functional collective, as Dynamo (overload packet) or AOT traced it."""
-    return _called_op(node) is WAIT_TENSOR
+    return called_op(node) is WAIT_TENSOR
 
 
 def is_h2d_load(node: fx.Node) -> bool:

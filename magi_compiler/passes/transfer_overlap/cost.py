@@ -28,7 +28,6 @@ from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.utils import contains_wait
 
 from .. import eager_utils
-from ..eager_utils import WAIT_TENSOR
 from ..snode_utils import is_compute, is_multi_output
 
 
@@ -102,6 +101,6 @@ class EagerCostView:
 
     def is_transparent(self, node: fx.Node) -> bool:
         """``SnodeCostView.is_transparent`` for FX: waits, ``getitem`` unpacks and ~zero-cost nodes."""
-        if node.target is WAIT_TENSOR or node.target is operator.getitem:
+        if eager_utils.is_wait(node) or node.target is operator.getitem:
             return True
         return self(node) <= 1.0
