@@ -14,11 +14,11 @@
 
 """Device memory held by transfer buffers, over the snode index space.
 
-A buffer is live over the closed range ``[start_index, last_user_index]``:
+A buffer is live over the closed range ``[start_index, free_after_index]``:
 ``rebuild_node_order`` inserts a task's moving nodes *before* the node at its
 launch index, so that node already sees the new buffer while the earlier
 buffer's last user still reads the old one.  Two ranges therefore overlap iff
-``earlier.last_user_index >= later.start_index``.
+``earlier.free_after_index >= later.start_index``.
 """
 
 from __future__ import annotations
@@ -31,28 +31,28 @@ class InflightMemoryBudget:
 
     def __init__(self, budget_bytes: int) -> None:
         self.budget_bytes = budget_bytes
-        # (index, +bytes) where a range starts, (last_user_index + 1, -bytes) where it ends; kept sorted.
+        # (index, +bytes) where a range starts, (free_after_index + 1, -bytes) where it ends; kept sorted.
         self._byte_delta_events: list[tuple[int, int]] = []
 
-    def reserve_live_range(self, start_index: int, last_user_index: int, transfer_bytes: int) -> None:
+    def reserve_live_range(self, start_index: int, free_after_index: int, transfer_bytes: int) -> None:
         insort(self._byte_delta_events, (start_index, transfer_bytes))
-        insort(self._byte_delta_events, (last_user_index + 1, -transfer_bytes))
+        insort(self._byte_delta_events, (free_after_index + 1, -transfer_bytes))
 
-    def release_live_range(self, start_index: int, last_user_index: int, transfer_bytes: int) -> None:
+    def release_live_range(self, start_index: int, free_after_index: int, transfer_bytes: int) -> None:
         self._byte_delta_events.remove((start_index, transfer_bytes))
-        self._byte_delta_events.remove((last_user_index + 1, -transfer_bytes))
+        self._byte_delta_events.remove((free_after_index + 1, -transfer_bytes))
 
-    def earliest_start_index(self, last_user_index: int, transfer_bytes: int) -> int:
-        """Earliest index ``i`` where ``[i, last_user_index]`` still fits ``transfer_bytes`` in the budget."""
+    def earliest_start_index(self, free_after_index: int, transfer_bytes: int) -> int:
+        """Earliest index ``i`` where ``[i, free_after_index]`` still fits ``transfer_bytes`` in the budget."""
         remaining_bytes = self.budget_bytes - transfer_bytes
         last_blocked_index = -1
         occupied_bytes = 0
         previous_index = 0
         for event_index, delta_bytes in self._byte_delta_events:
-            if previous_index > last_user_index:
+            if previous_index > free_after_index:
                 break
             if occupied_bytes > remaining_bytes and previous_index < event_index:
-                last_blocked_index = max(last_blocked_index, min(event_index - 1, last_user_index))
+                last_blocked_index = max(last_blocked_index, min(event_index - 1, free_after_index))
             occupied_bytes += delta_bytes
             previous_index = event_index
         return last_blocked_index + 1
@@ -69,7 +69,7 @@ def inflight_peak_bytes_and_index(tasks, start_index_by_anchor) -> tuple[int, in
         start_index = start_index_by_anchor.get(task.anchor)
         if start_index is not None:
             byte_delta_events.append((start_index, task.transfer_bytes))
-            byte_delta_events.append((task.last_user_index, -task.transfer_bytes))
+            byte_delta_events.append((task.free_after_index, -task.transfer_bytes))
     # At one index, starts count before ends: the ranges are closed.
     byte_delta_events.sort(key=lambda event: (event[0], event[1] < 0))
     peak_bytes = live_bytes = peak_index = 0

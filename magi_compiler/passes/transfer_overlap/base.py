@@ -20,7 +20,7 @@ does NOT repair that order -- it must be topological.  A subclass says which
 transfers exist and how to place them; this class owns the rest:
 
     has_transfer_candidates -> build_transfer_tasks -> assign_launch_indices
-    -> rebuild_node_order + is_topological_order -> can_commit_order -> on_commit -> log_reorder_summary
+    -> rebuild_node_order + is_dependency_safe -> can_commit_order -> on_commit -> log_reorder_summary
 
 ``build_transfer_tasks`` returning ``None`` leaves the graph untouched.
 ``assign_launch_indices`` returns the placement, anchor -> launch index; the
@@ -79,7 +79,7 @@ class OverlapPass:
         launch_index_by_anchor = self.assign_launch_indices(graph, cost, tasks, call_state)
 
         new_order = graph.rebuild_node_order(tasks, launch_index_by_anchor)
-        is_order_valid = graph.is_topological_order(new_order)
+        is_order_valid = graph.is_dependency_safe(new_order)
         if not is_order_valid:
             magi_logger.warning("%s: rebuilt order failed validation; leaving graph unchanged", self.log_prefix)
         committed = self.can_commit_order(is_order_valid, call_state)

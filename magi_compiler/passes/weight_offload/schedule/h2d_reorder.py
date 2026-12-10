@@ -74,7 +74,7 @@ _MAX_DENSITY_BRACKET_HALVINGS = 32
 class H2dLoadTask(TransferTask):
     """One load's placement problem: how much transfer to hide, and where it may go.
 
-    ``anchor`` is the load, ``deadline_index`` its earliest wait (the hard upper bound).
+    ``anchor`` is the load, ``ready_by_index`` its earliest wait (the hard upper bound).
     """
 
     host_slot: int = field(kw_only=True)  # host-pool slot this load pulls
@@ -161,8 +161,8 @@ class H2dLoadReorder(OverlapPass):
                     moving_nodes=tuple(moving_nodes),
                     host_slot=host_slot,
                     host_sharing_group_size=store.host_sharing_group_size(host_slot),
-                    deadline_index=min(original_index_by_node[w] for w in waits),
-                    last_user_index=graph.last_user_index(moving_nodes, waits),
+                    ready_by_index=min(original_index_by_node[w] for w in waits),
+                    free_after_index=graph.free_after_index(moving_nodes, waits),
                     required_overlap_ns=required_overlap_ns,
                     earliest_launch_index=graph.earliest_legal_index(moving_nodes),
                     transfer_bytes=transfer_bytes,
@@ -336,7 +336,7 @@ class H2dLoadReorder(OverlapPass):
 
     def _overlap_capacity_bytes(self, tasks, compute_prefix_ns) -> float:
         """Compute after the last load deadline cannot hide any weight transfer."""
-        last_wait_index = max(p.deadline_index for p in tasks)
+        last_wait_index = max(p.ready_by_index for p in tasks)
         return (
             self.bus_utilization
             * compute_prefix_ns[min(last_wait_index, len(compute_prefix_ns) - 1)]
@@ -378,11 +378,11 @@ class H2dLoadReorder(OverlapPass):
         bus_tasks: list = []
         pending_transfer_bytes = resident_bytes = 0
         is_density_feasible = True
-        for task in sorted(tasks, key=lambda t: (t.deadline_index, t.host_sharing_group_size, -t.transfer_bytes)):
+        for task in sorted(tasks, key=lambda t: (t.ready_by_index, t.host_sharing_group_size, -t.transfer_bytes)):
             pending_transfer_bytes += task.transfer_bytes
             bus_tasks.append(task)
             allowed_transfer_bytes = (
-                effective_bandwidth_bytes_per_ns * compute_prefix_ns[min(task.deadline_index, len(compute_prefix_ns) - 1)]
+                effective_bandwidth_bytes_per_ns * compute_prefix_ns[min(task.ready_by_index, len(compute_prefix_ns) - 1)]
             )
             while pending_transfer_bytes > allowed_transfer_bytes:
                 selected_weight = self._pick_weight_for_deficit(

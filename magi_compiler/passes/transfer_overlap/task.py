@@ -26,6 +26,11 @@ from torch._inductor.scheduler import BaseSchedulerNode
 class TransferTask:
     """A transfer to hide behind compute, and where it may go.
 
+    Along the order, a transfer's indices run::
+
+        earliest_launch_index  <=  launch  <  ready_by_index  <=  free_after_index
+        after what it reads        placed     its first wait      its last reader
+
     Indices are positions in the order the pass received.  A pure input: the
     scheduler returns its placement in a ``ScheduleResult`` instead of writing
     it back here.  Identity-hashed, so a task can key a dict.
@@ -34,10 +39,10 @@ class TransferTask:
     anchor: BaseSchedulerNode  # the snode that issues the transfer
     moving_nodes: tuple  # snodes that move with it, anchor included
     earliest_launch_index: int  # 1 + the last real producer
-    deadline_index: int  # first index the transfer has to be done by; unhoisted it sits at deadline_index - 1
+    ready_by_index: int  # its first wait, which the transfer has to be done by; unhoisted it sits just before
     required_overlap_ns: float  # compute (or bus) time that fully hides it
     transfer_bytes: int = 0
-    last_user_index: int = -1  # inclusive end of the buffer's live range
+    free_after_index: int = -1  # its last reader: the buffer stays live through here, inclusive
 
 
 @dataclass(frozen=True)
