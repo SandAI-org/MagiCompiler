@@ -27,6 +27,7 @@ import torch.fx as fx
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from magi_compiler.magi_depyf.timeline import observe_lifecycle
+from magi_compiler.passes.weight_offload import time_and_place_h2d_loads_again
 from magi_compiler.utils import compilation_counter, compute_hash, magi_logger
 
 from ._cache_data_cls import CacheEntry, CacheHandle
@@ -553,4 +554,4 @@ class EagerAdaptor(CompilerInterface):
         compilation_counter.num_eager_compiles += 1
         # we don't need to compile the graph, just return the graph itself.
         # It does not support caching, return None for the handle.
-        return graph, None
+        return time_and_place_h2d_loads_again(graph), None

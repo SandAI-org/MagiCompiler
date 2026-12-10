@@ -326,5 +326,8 @@ class WeightTransferPipeline:
                 graph,
                 _mib_to_bytes(self._offload_config.offload_max_device_weight_mib),
                 share_link_with_collectives=self._link_sharing.loads_take_turns_with_collectives,
+                bandwidth_bytes_per_ns=get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(
+                    self._offload_config.offload_h2d_bandwidth_gbps
+                ),
             )
         return True

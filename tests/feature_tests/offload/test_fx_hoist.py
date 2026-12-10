@@ -18,9 +18,9 @@ import pytest
 import torch
 import torch.fx as fx
 
-from magi_compiler.passes.weight_offload import hoist_h2d_loads_in_fx
-from magi_compiler.passes.weight_offload.schedule import fx_hoist
+from magi_compiler.passes.weight_offload import hoist_h2d_loads_in_fx, time_and_place_h2d_loads_again
 from magi_compiler.passes.weight_offload.runtime.h2d_op import H2D_LOAD
+from magi_compiler.passes.weight_offload.schedule import fx_hoist
 
 _WAIT = torch.ops._c10d_functional.wait_tensor.default
 _ALL_TO_ALL = torch.ops._c10d_functional.all_to_all_single.default
@@ -152,3 +152,50 @@ def test_without_link_sharing_a_load_launches_ahead_of_the_collective():
     graph_module = _layer_chain(2, all_to_all_after_layer=0)
     hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=_WEIGHT_BYTES)
     assert _op_order(graph_module) == ["load0", "wait0", "mm", "load1", "a2a", "wait_a2a", "wait1", "mm"]
+
+
+def _place_on_measured_costs(graph_module: fx.GraphModule, mm_ns: list[float], all_to_all_ns: float = 0.0) -> None:
+    nodes = list(graph_module.graph.nodes)
+    placement = next(node.meta[key] for node in nodes if (key := fx_hoist._MEASURED_PLACEMENT_META_KEY) in node.meta)
+    compute_ns_by_node = dict(zip((node for node in nodes if node.target is _MM), mm_ns))
+    link_ns_by_collective = {node: all_to_all_ns for node in nodes if node.target is _ALL_TO_ALL}
+    fx_hoist._place_by_measured_time(graph_module, placement, compute_ns_by_node, link_ns_by_collective)
+
+
+def test_measured_costs_launch_a_load_just_in_time_behind_a_long_kernel():
+    graph_module = _layer_chain(3)
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=0, bandwidth_bytes_per_ns=_WEIGHT_BYTES / 100)
+    assert _op_order(graph_module) == ["load0", "load1", "wait0", "mm", "load2", "wait1", "mm", "wait2", "mm"]
+    _place_on_measured_costs(graph_module, mm_ns=[1e3, 1e6, 1e3])
+    # w1's load cannot hide behind the short first mm anyway; w2's hides behind the long second one.
+    assert _op_order(graph_module) == ["load0", "wait0", "mm", "load1", "wait1", "load2", "mm", "wait2", "mm"]
+
+
+def test_measured_costs_queue_a_load_that_starts_after_the_collective_behind_it():
+    graph_module = _layer_chain(3, all_to_all_after_layer=0)
+    hoist_h2d_loads_in_fx(
+        graph_module, weight_budget_bytes=0, share_link_with_collectives=True, bandwidth_bytes_per_ns=_WEIGHT_BYTES / 1.5e6
+    )
+    assert _op_order(graph_module)[:6] == ["load0", "load1", "wait0", "mm", "a2a", "load2"]
+    _place_on_measured_costs(graph_module, mm_ns=[1e6, 1e6, 1e6], all_to_all_ns=1e6)
+    # w0's load holds the load stream past the all-to-all's launch, so w1's would hold the all-to-all back.
+    assert _op_order(graph_module) == [
+        "load0",
+        "wait0",
+        "mm",
+        "a2a",
+        "load1",
+        "wait_a2a",
+        "wait1",
+        "load2",
+        "mm",
+        "wait2",
+        "mm",
+    ]
+
+
+def test_without_a_bandwidth_the_graph_runs_as_hoisted():
+    graph_module = _layer_chain(2)
+    hoist_h2d_loads_in_fx(graph_module, weight_budget_bytes=0)
+    assert time_and_place_h2d_loads_again(graph_module) is graph_module
+    assert "forward" not in vars(graph_module)
