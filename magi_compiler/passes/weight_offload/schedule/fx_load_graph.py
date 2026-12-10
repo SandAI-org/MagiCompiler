@@ -17,10 +17,10 @@
 ``insert_h2d_loads`` leaves each load right above its first reader, and a load's
 copy waits for all compute issued before it, so run as traced every load
 serializes with compute.  Inductor places the loads in its scheduler; the eager
-backend runs the FX graph as traced, so ``FxH2dLoadReorder`` runs ``H2dLoadReorder``
+backend runs the FX graph as traced, so ``EagerAdaptor`` calls ``H2dLoadReorder``
 on each FX piece instead: ``FxLoadGraph`` answers what ``SnodeLoadGraph`` answers,
-and ``FxCostView`` prices the nodes from ``FxProfilingRuntimeEstimator`` as
-``CostView`` prices snodes from ``SnodeCostTable``.
+and ``FxCostView`` prices the nodes from ``FxCostTable`` as ``CostView`` prices
+snodes from ``SnodeCostTable``.
 """
 
 from __future__ import annotations
@@ -31,18 +31,37 @@ import torch
 import torch.fx as fx
 from torch.multiprocessing.reductions import StorageWeakRef
 
-from magi_compiler.profiling.fx_runtime_estimator import FxProfilingRuntimeEstimator, issues_fx_collective
+from magi_compiler.profiling.fx_runtime_estimator import issues_fx_collective
 
 from ...transfer_overlap import rebuild_node_order
 from ..runtime.h2d_op import H2D_LOAD
 from .collective_routing import fx_link_collective_op
-from .h2d_reorder import H2dLoadReorder
 
 _WAIT_TENSOR = torch.ops._c10d_functional.wait_tensor.default
 
 
+class FxCostView:
+    """``CostView`` over FX nodes: nonnegative ns per node; only compute hides a transfer."""
+
+    def __init__(self, runtime_ns_fn) -> None:
+        self.runtime_ns_fn = runtime_ns_fn
+
+    def __call__(self, node: fx.Node) -> float:
+        return max(0.0, float(self.runtime_ns_fn(node)))
+
+    def compute_prefix_ns(self, order: list[fx.Node]) -> list[float]:
+        """Element ``i``: ns of compute that runs before node ``i``; waits, loads and collectives hide nothing."""
+        compute_prefix_ns = [0.0]
+        for node in order:
+            is_compute = node.target not in (_WAIT_TENSOR, H2D_LOAD) and not issues_fx_collective(node)
+            compute_prefix_ns.append(compute_prefix_ns[-1] + (self(node) if is_compute else 0.0))
+        return compute_prefix_ns
+
+
 class FxLoadGraph:
     """``H2dLoadGraph`` over an FX graph; committing an order relinks its nodes and recompiles it."""
+
+    cost_view_type = FxCostView  # how ``OverlapPass`` prices these nodes
 
     def __init__(self, graph_module: fx.GraphModule) -> None:
         self.graph_module = graph_module
@@ -118,48 +137,6 @@ class FxLoadGraph:
 
     def host_slot_of(self, load: fx.Node) -> int:
         return load.args[1]
-
-
-class FxCostView:
-    """``CostView`` over FX nodes: ns per node from a compile-time profile; only compute hides a transfer."""
-
-    def __init__(self, runtime_ns_by_node: Mapping[fx.Node, float]) -> None:
-        self.runtime_ns_by_node = runtime_ns_by_node
-
-    def __call__(self, node: fx.Node) -> float:
-        return max(0.0, self.runtime_ns_by_node.get(node, 0.0))
-
-    def compute_prefix_ns(self, order: list[fx.Node]) -> list[float]:
-        """Element ``i``: ns of compute that runs before node ``i``; waits, loads and collectives hide nothing."""
-        compute_prefix_ns = [0.0]
-        for node in order:
-            is_compute = node.target not in (_WAIT_TENSOR, H2D_LOAD) and not issues_fx_collective(node)
-            compute_prefix_ns.append(compute_prefix_ns[-1] + (self(node) if is_compute else 0.0))
-        return compute_prefix_ns
-
-
-class FxH2dLoadReorder:
-    """``SnodeCostProfile`` then ``H2dLoadReorder`` on an FX piece, as Inductor runs them on the piece's snodes.
-
-    One instance serves every piece of a graph, so an op the pieces share is profiled once.
-    """
-
-    def __init__(self, reorder: H2dLoadReorder, *, sync_across_ranks: bool) -> None:
-        self._reorder = reorder
-        self._sync_across_ranks = sync_across_ranks
-        self._estimator = FxProfilingRuntimeEstimator(
-            sync_across_ranks=sync_across_ranks, link_bandwidth_bytes_per_ns=reorder.bandwidth_bytes_per_ns
-        )
-
-    def __call__(self, graph: fx.GraphModule) -> None:
-        load_graph = FxLoadGraph(graph)
-        has_loads = bool(load_graph.h2d_loads())
-        # In lockstep a rank profiles every piece, loads or not: the other ranks wait for it at each collective.
-        if not (has_loads or self._sync_across_ranks):
-            return
-        runtime_ns_by_node = self._estimator.runtime_ns_by_node(load_graph.order)
-        if has_loads:
-            self._reorder.run(load_graph, FxCostView(runtime_ns_by_node))
 
 
 def _traced_tensor(node: fx.Node) -> torch.Tensor | None:

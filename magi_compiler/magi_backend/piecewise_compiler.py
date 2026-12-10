@@ -539,8 +539,8 @@ class InductorStandaloneAdaptor(CompilerInterface):
 
 
 EAGER_GRAPH_PASSES_KEY = "magi_eager_graph_passes"
-"""``inductor_compile_config`` key of the ``fx.GraphModule -> None`` passes ``EagerAdaptor`` runs on each
-piece, where Inductor's scheduler runs ``reorder_for_compute_comm_overlap_passes`` on its nodes."""
+"""``inductor_compile_config`` key of the passes ``EagerAdaptor`` calls with each FX piece, editing it in
+place, where Inductor's scheduler runs ``reorder_for_compute_comm_overlap_passes`` on its nodes."""
 
 
 class EagerAdaptor(CompilerInterface):

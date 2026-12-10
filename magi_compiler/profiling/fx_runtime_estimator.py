@@ -65,7 +65,7 @@ class FxProfilingRuntimeEstimator:
     """``runtime_ns_by_node(nodes)``: nanoseconds per op node, measured at compile time (see module docstring)."""
 
     def __init__(self, *, sync_across_ranks: bool, link_bandwidth_bytes_per_ns: float) -> None:
-        self._sync_across_ranks = sync_across_ranks
+        self.sync_across_ranks = sync_across_ranks
         self._link_bandwidth_bytes_per_ns = max(1e-6, link_bandwidth_bytes_per_ns)
         self._unmeasured_ops: list[str] = []
         self._ns_by_key: dict = {}  # across calls: graph pieces share most of their ops
@@ -91,7 +91,7 @@ class FxProfilingRuntimeEstimator:
             len(key_by_node),
             len(new_node_by_key),
             len(nccl_nodes),
-            "measured in rank lockstep" if self._sync_across_ranks else "priced without replay",
+            "measured in rank lockstep" if self.sync_across_ranks else "priced without replay",
             len(self._unmeasured_ops),
             ", ".join(self._unmeasured_ops[:8]),
         )
@@ -110,7 +110,7 @@ class FxProfilingRuntimeEstimator:
     def _price_nccl_ops(self, node_by_key: dict) -> dict:
         if not node_by_key:
             return {}
-        if not self._sync_across_ranks:
+        if not self.sync_across_ranks:
             return {key: self._price_without_replay(node) for key, node in node_by_key.items()}
         if not dist.is_initialized() or dist.get_world_size() <= 1:
             return {key: self._measure_nccl_op(node) for key, node in node_by_key.items()}

@@ -41,6 +41,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
+import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 
 from magi_compiler.utils import magi_logger
@@ -61,6 +62,8 @@ from ...transfer_overlap import (
     unhoisted_index,
     weight_storage_peak_bytes,
 )
+from ..runtime.h2d_op import H2D_LOAD
+from .fx_load_graph import FxLoadGraph
 from .h2d_snode import SnodeLoadGraph
 
 _MAX_BUDGET_SPLIT_ROUNDS = 5
@@ -128,6 +131,12 @@ def _unhoisted_inflight_peak_bytes(tasks) -> int:
     return inflight_peak_bytes(tasks, {task.anchor: unhoisted_index(task) for task in tasks})
 
 
+def _is_h2d_load_node(node: BaseSchedulerNode | fx.Node) -> bool:
+    if isinstance(node, fx.Node):
+        return node.op == "call_function" and node.target is H2D_LOAD
+    return is_h2d_load(node)
+
+
 def _link_transfer_bytes(tasks, resident_anchors) -> int:
     return sum(task.transfer_bytes for task in tasks if task.anchor not in resident_anchors)
 
@@ -135,12 +144,13 @@ def _link_transfer_bytes(tasks, resident_anchors) -> int:
 class H2dLoadReorder(OverlapPass):
     """Callable reorder pass.  Run me after ``FsdpOverlapReorder``.
 
-    The eager backend runs the same pass on its FX graph: ``run(FxLoadGraph(graph), FxCostView(...))``.
+    Inductor calls it with a piece's snodes, ``EagerAdaptor`` with the FX piece.
     """
 
     log_prefix = "h2d load reorder"
     call_state_type = H2dLoadCallState
     graph_type = SnodeLoadGraph
+    fx_graph_type = FxLoadGraph
 
     def __init__(
         self,
@@ -163,10 +173,10 @@ class H2dLoadReorder(OverlapPass):
         self.share_link_with_collectives = share_link_with_collectives
 
     # -- OverlapPass hooks ------------------------------------------------
-    def has_transfer_candidates(self, order: list[BaseSchedulerNode]) -> bool:
-        if any(is_h2d_load(s) for s in order):
+    def has_transfer_candidates(self, order: list) -> bool:
+        if any(_is_h2d_load_node(node) for node in order):
             return True
-        magi_logger.debug("h2d load reorder: no weight load among %d snodes", len(order))
+        magi_logger.debug("h2d load reorder: no weight load among %d nodes", len(order))
         return False
 
     def build_transfer_tasks(

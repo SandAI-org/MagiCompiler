@@ -17,7 +17,8 @@
 FSDP lowers weight redistributes to explicit gathers; graph weight offload binds
 weights to host slots and splices in ``magi::h2d_load``.  Either way the
 transfers are then placed behind compute on each split piece, when the backend
-compiles it: by Inductor reorder passes, or by ``FxH2dLoadReorder`` under eager.
+compiles it: Inductor's scheduler runs the passes on its nodes, ``EagerAdaptor``
+on the FX piece.
 """
 
 from __future__ import annotations
@@ -38,11 +39,11 @@ from magi_compiler.passes.fsdp_overlap import (
     lower_prim_redistribute_to_collectives,
     rewrite_weight_ag_to_copy_engine,
 )
+from magi_compiler.passes.fx_cost import FxCostProfile, FxCostTable
 from magi_compiler.passes.snode_cost import SnodeCostProfile, SnodeCostTable
 from magi_compiler.passes.transfer_overlap import LinkSharing, rank_sync
 from magi_compiler.passes.weight_offload import (
     FsdpShardSource,
-    FxH2dLoadReorder,
     H2dLoadReorder,
     PlainParamSource,
     RouteCollectivesToLinkStream,
@@ -51,7 +52,7 @@ from magi_compiler.passes.weight_offload import (
     insert_h2d_loads,
     route_collectives_to_link_stream_in_fx,
 )
-from magi_compiler.profiling import ProfilingRuntimeEstimator
+from magi_compiler.profiling import FxProfilingRuntimeEstimator, ProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.device import has_active_nvlink
 
@@ -306,8 +307,13 @@ class WeightTransferPipeline:
         link_sharing = _resolve_link_sharing(self._transfer_link_sharing)
         passes: list = []
         if any_rank_inserted_loads:
-            reorder = _h2d_load_reorder(offload_config=self._offload_config, link_sharing=link_sharing)
-            passes.append(FxH2dLoadReorder(reorder, sync_across_ranks=self.compiles_in_rank_lockstep))
+            costs = FxCostTable()
+            reorder = _h2d_load_reorder(offload_config=self._offload_config, link_sharing=link_sharing, runtime_ns_fn=costs)
+            # One estimator for every piece of the graph, so an op the pieces share is profiled once.
+            estimator = FxProfilingRuntimeEstimator(
+                sync_across_ranks=self.compiles_in_rank_lockstep, link_bandwidth_bytes_per_ns=reorder.bandwidth_bytes_per_ns
+            )
+            passes += [FxCostProfile(costs, estimator), reorder]
         if link_sharing.collectives_take_turns:
             # Inductor routes them at codegen (RouteCollectivesToLinkStream); eager retargets the FX nodes.
             passes.append(functools.partial(route_collectives_to_link_stream_in_fx, link_sharing=link_sharing))
