@@ -40,12 +40,14 @@ def _patch_offload(cfg):
 class OffloadBlock(nn.Module):
     def __init__(self):
         super().__init__()
-        # LayerNorm's eps is a Python float that Dynamo lifts as a scalar input: tensorifying it restarts the trace.
         self.norm = nn.LayerNorm(HIDDEN, dtype=DTYPE)
         self.fc = nn.Linear(HIDDEN, HIDDEN, bias=False, dtype=DTYPE)
+        # A Python float Dynamo lifts as a scalar input and clamp cannot take as a tensor: tensorifying it restarts
+        # the trace.
+        self.clamp_max = 4.0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.fc(self.norm(x))
+        return x + self.fc(self.norm(x)).clamp(max=self.clamp_max)
 
 
 def main() -> None:

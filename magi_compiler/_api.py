@@ -28,10 +28,12 @@ from unittest.mock import patch
 import torch
 from torch import distributed as dist
 from torch import nn
+from torch._dynamo.output_graph import OutputGraph
 from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
 from magi_compiler.config import inductor_cache_dump_path, magi_depyf_dump_path, triton_cache_dump_path
 from magi_compiler.cuda.cudart import pin_memory_in_place
+from magi_compiler.magi_backend.float_specializations import remove_frozen_float_inputs
 from magi_compiler.magi_backend.magi_compiler_base import MagiCompileState
 from magi_compiler.utils import compilation_counter, envs, magi_logger
 from magi_compiler.utils.compile_time_monitor import CompileMonitor
@@ -507,7 +509,8 @@ def _compilation_context(state: MagiCompileState):
     them on the first attempt and skip the restart. Ranks whose compile
     histories differ would then take different compile paths
     (one trace vs a restart and retrace) and pair the collectives inside
-    compilation across those paths.
+    compilation across those paths. ``remove_frozen_float_inputs`` specializes
+    the floats the trace itself fixed, so those never restart a trace.
 
     Tracing hooks:
     - _hijack_inline_call: collect traced Python source files for
@@ -530,6 +533,7 @@ def _compilation_context(state: MagiCompileState):
         patch.object(torch._dynamo.config, "enable_cpp_symbolic_shape_guards", False),
         patch.object(torch._dynamo.config, "force_nn_module_property_static_shapes", False),
         patch.object(torch._dynamo.config, "enable_aot_compile", True),
+        patch.object(OutputGraph, "remove_tensorify_specialized_graphargs", remove_frozen_float_inputs),
         _hijack_inline_call_to_collect_traced_files(state),
         # Scope only the cache env vars; patch.dict(os.environ, ...) clears and restores the whole environ on exit,
         # wiping unrelated env vars set by lazy imports during compilation.

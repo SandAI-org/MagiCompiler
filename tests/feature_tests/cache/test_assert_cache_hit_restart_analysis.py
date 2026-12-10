@@ -84,4 +84,18 @@ def test_assert_cache_hit_loads_a_model_after_another_model_restarted_in_the_sam
     verify, payload = _run_helper(tmp_path, "verify", "--tags", "a,b", assert_cache_hit=True)
     assert verify.returncode == 0, verify.stderr
     assert "standalone_compile raised RestartAnalysis" not in verify.stderr, verify.stderr
-    assert payload["float_specializations"][0] == payload["float_specializations"][1], "the models name different floats"
+    names = payload["float_specializations"]
+    assert names[: len(names) // 2] == names[len(names) // 2 :], "the models name different floats"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_a_cold_compile_traces_once_when_the_trace_fixed_its_floats(tmp_path: Path):
+    """LayerNorm's eps is fixed while Dynamo traces, so the first trace drops it as an input: no restart, and a deploy
+    loads what the bake wrote."""
+    bake, payload = _run_helper(tmp_path, "bake", "--no-clamp")
+    assert bake.returncode == 0, bake.stderr
+    assert "standalone_compile raised RestartAnalysis" not in bake.stderr, bake.stderr
+    assert payload["float_specializations"], "LayerNorm's eps was not specialized"
+
+    verify, _ = _run_helper(tmp_path, "verify", "--no-clamp", assert_cache_hit=True)
+    assert verify.returncode == 0, verify.stderr

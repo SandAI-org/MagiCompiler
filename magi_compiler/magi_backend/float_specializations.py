@@ -15,8 +15,26 @@
 import json
 from pathlib import Path
 
+import torch
 from torch._dynamo.exc import TensorifyScalarRestartAnalysis
+from torch._dynamo.output_graph import OutputGraph
 from torch._dynamo.symbolic_convert import TensorifyState
+
+_remove_tensorify_specialized_graphargs = OutputGraph.remove_tensorify_specialized_graphargs
+
+
+def remove_frozen_float_inputs(output_graph: OutputGraph) -> None:
+    """Specialize the float inputs whose value the trace already fixed, then let Dynamo drop the specialized inputs.
+
+    A custom op or a C++ argument (``layer_norm``'s ``eps``) guards a float input to its value while Dynamo traces.
+    ``tensorify_python_scalars`` would specialize such a float only after AOT tracing, then restart the trace to drop
+    it as an input. Specializing it here gives the graph that restart would give, from the first trace.
+    """
+    for node in output_graph.graph.find_nodes(op="placeholder"):
+        value = getattr(node.meta.get("example_value"), "item_memo", None)
+        if isinstance(value, torch.SymFloat) and value.node.expr.is_number:
+            TensorifyState.specialize(value.node._expr.name)
+    _remove_tensorify_specialized_graphargs(output_graph)
 
 
 class FloatSpecializations:
