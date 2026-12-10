@@ -202,24 +202,21 @@ def _read_generated_code_expected_arity(path: str) -> int | None:
         return None
 
 
-_KERNEL_DIR = re.compile(r"^# kernel path: .*/([^/]+)/[^/]+\.py$", re.MULTILINE)
+def _load_artifact(graph: fx.GraphModule, path: str) -> Callable:
+    inductor_compiled_graph = torch._inductor.CompiledArtifact.load(path=path, format="unpacked")
 
+    from torch._inductor.compile_fx import graph_returns_tuple
 
-def _reuse_compile_autotune_picks(artifact_dir: Path, compile_cache_dir: Path) -> None:
-    """Copy into an artifact about to load the autotune picks its kernels got after their compile.
+    is_return_tuple = graph_returns_tuple(graph)
 
-    A kernel's first launch autotunes it and saves the pick beside its source as ``<key>.best_config``, with ``key``
-    hashed from the source alone, and loading a kernel looks for that pick. A load writes the kernels' sources under the
-    artifact's dir rather than the compile's Inductor cache dir, so without these copies every cold start tunes every
-    kernel again. The generated code names each kernel's compile-time path.
-    """
-    from torch._inductor.codecache import write_atomic
+    def compiled_graph_wrapper(*args):
+        graph_output = inductor_compiled_graph(*args)
+        if is_return_tuple:
+            return graph_output
+        else:
+            return graph_output[0]
 
-    kernel_dirs = {name for code in artifact_dir.glob("*/*.py") for name in _KERNEL_DIR.findall(code.read_text())}
-    for name in kernel_dirs:
-        for pick in (compile_cache_dir / name).glob("*.best_config"):
-            if not (artifact_dir / name / pick.name).exists():
-                write_atomic(str(artifact_dir / name / pick.name), pick.read_bytes(), make_dirs=True)
+    return compiled_graph_wrapper
 
 
 def _intercept_inductor_output_strides() -> tuple[contextlib.AbstractContextManager, list[tuple[int, ...] | None]]:
@@ -495,6 +492,9 @@ class InductorStandaloneAdaptor(CompilerInterface):
                 path: Path = self.cache_dir / key
                 compiled_graph.save(path=path.as_posix(), format="unpacked")
                 compilation_counter.num_compiled_artifacts_saved += 1
+                # A kernel saves its autotune pick beside the source it runs from, and a load runs the artifact's
+                # copy of that source: run that copy here too, so the picks land where the next load looks.
+                compiled_graph = _load_artifact(graph, path.as_posix())
                 return compiled_graph, CacheHandle(key, path.as_posix())
             except Exception as e:
                 magi_logger.warning("Failed to save compiled artifact for key '%s', skipping cache: %s", key, e)
@@ -538,23 +538,7 @@ class InductorStandaloneAdaptor(CompilerInterface):
             )
             return None
 
-        from magi_compiler.config import inductor_cache_dump_path
-
-        _reuse_compile_autotune_picks(Path(cache_handle.path), inductor_cache_dump_path(self.compile_config.cache_root_dir))
-        inductor_compiled_graph = torch._inductor.CompiledArtifact.load(path=cache_handle.path, format="unpacked")
-
-        from torch._inductor.compile_fx import graph_returns_tuple
-
-        is_return_tuple = graph_returns_tuple(graph)
-
-        def compiled_graph_wrapper(*args):
-            graph_output = inductor_compiled_graph(*args)
-            if is_return_tuple:
-                return graph_output
-            else:
-                return graph_output[0]
-
-        return compiled_graph_wrapper
+        return _load_artifact(graph, cache_handle.path)
 
 
 class EagerAdaptor(CompilerInterface):
