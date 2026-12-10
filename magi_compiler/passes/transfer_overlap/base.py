@@ -23,7 +23,7 @@ transfers exist and how to place them; this class owns the rest:
     -> rebuild_node_order + is_topological_order -> can_commit_order -> on_commit -> log_reorder_summary
 
 ``run`` is that template on any ``TransferGraph``; ``__call__`` wraps Inductor's snodes
-in ``inductor_graph_type``.
+in the pass's ``snode_graph_type``.
 
 ``build_transfer_tasks`` returning ``None`` leaves the graph untouched.
 ``assign_launch_indices`` returns the placement, anchor -> launch index; the
@@ -62,7 +62,7 @@ class OverlapPass:
 
     log_prefix = "overlap reorder"
     call_state_type: type[OverlapCallState] = OverlapCallState
-    inductor_graph_type: type[SnodeGraph] = SnodeGraph  # what ``__call__`` wraps Inductor's snodes in
+    snode_graph_type: type[SnodeGraph] = SnodeGraph  # the view ``__call__`` wraps Inductor's snodes in
 
     def __init__(self, runtime_ns_fn=None) -> None:
         # snode -> ns.  Normally the SnodeCostTable filled by the SnodeCostProfile
@@ -71,14 +71,14 @@ class OverlapPass:
 
     # -- the template -------------------------------------------------------
     def __call__(self, snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
-        order = list(snodes)
-        if self.has_transfer_candidates(order):
-            graph = self.inductor_graph_type(order)
-            self.run(graph, graph.cost_view_type(self._runtime_ns_fn))
-        return order
+        graph = self.snode_graph_type(list(snodes))
+        if self.has_transfer_candidates(graph.order):
+            self.run(graph)
+        return graph.order
 
-    def run(self, graph: TransferGraph, cost) -> None:
-        """The template on any ``TransferGraph``; ``cost`` prices its nodes as ``SnodeCostView`` prices snodes."""
+    def run(self, graph: TransferGraph) -> None:
+        """The template on any ``TransferGraph``."""
+        cost = graph.cost_view(self._runtime_ns_fn)
         call_state = self.call_state_type()
         tasks = self.build_transfer_tasks(graph, cost, call_state)
         if tasks is None:

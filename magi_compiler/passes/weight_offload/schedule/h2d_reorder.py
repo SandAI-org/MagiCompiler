@@ -71,7 +71,7 @@ _MAX_DENSITY_BRACKET_HALVINGS = 32
 """Geometric halvings before bisection so compute-rich graphs can reach densities below 1/256."""
 
 
-class H2dLoadGraph(TransferGraph, Protocol):
+class LoadGraph(TransferGraph, Protocol):
     """A ``TransferGraph`` and the loads in it: ``SnodeLoadGraph`` for Inductor's snodes."""
 
     def h2d_loads(self) -> list:
@@ -135,7 +135,7 @@ class H2dLoadReorder(OverlapPass):
 
     log_prefix = "h2d load reorder"
     call_state_type = H2dLoadCallState
-    inductor_graph_type = SnodeLoadGraph
+    snode_graph_type = SnodeLoadGraph
 
     def __init__(
         self,
@@ -165,7 +165,7 @@ class H2dLoadReorder(OverlapPass):
         return False
 
     def build_transfer_tasks(
-        self, graph: H2dLoadGraph, cost: SnodeCostView, call_state: H2dLoadCallState
+        self, graph: LoadGraph, cost: SnodeCostView, call_state: H2dLoadCallState
     ) -> list[H2dLoadTask] | None:
         tasks: list[H2dLoadTask] = []
         for load in graph.h2d_loads():
@@ -175,7 +175,7 @@ class H2dLoadReorder(OverlapPass):
         return tasks or None
 
     def assign_launch_indices(
-        self, graph: H2dLoadGraph, cost: SnodeCostView, tasks: list[H2dLoadTask], call_state: H2dLoadCallState
+        self, graph: LoadGraph, cost: SnodeCostView, tasks: list[H2dLoadTask], call_state: H2dLoadCallState
     ) -> dict:
         placement_prefix_ns, blocked_windows_ns = self._placement_time_axis(graph, cost, call_state)
         call_state.placement_prefix_ns = placement_prefix_ns
@@ -184,13 +184,13 @@ class H2dLoadReorder(OverlapPass):
         )
         return call_state.load_schedule.schedule_result.launch_index_by_anchor
 
-    def on_commit(self, graph: H2dLoadGraph, tasks: list[H2dLoadTask], call_state: H2dLoadCallState) -> None:
+    def on_commit(self, graph: LoadGraph, tasks: list[H2dLoadTask], call_state: H2dLoadCallState) -> None:
         resident_anchors = call_state.load_schedule.resident_anchors
         call_state.newly_resident_bytes = self._make_selected_weights_resident(tasks=tasks, resident_anchors=resident_anchors)
 
     def log_reorder_summary(
         self,
-        graph: H2dLoadGraph,
+        graph: LoadGraph,
         cost: SnodeCostView,
         tasks: list[H2dLoadTask],
         launch_index_by_anchor: dict,
@@ -213,7 +213,7 @@ class H2dLoadReorder(OverlapPass):
         )
 
     # -- tasks and time axis -------------------------------------------------
-    def _load_task(self, graph: H2dLoadGraph, load) -> H2dLoadTask | None:
+    def _load_task(self, graph: LoadGraph, load) -> H2dLoadTask | None:
         from ..runtime.host_weights import get_global_host_weight_store
 
         moving_nodes, waits = graph.moving_nodes_of(load), graph.waits_of(load)
@@ -235,7 +235,7 @@ class H2dLoadReorder(OverlapPass):
         )
 
     def _placement_time_axis(
-        self, graph: H2dLoadGraph, cost: SnodeCostView, call_state: H2dLoadCallState
+        self, graph: LoadGraph, cost: SnodeCostView, call_state: H2dLoadCallState
     ) -> tuple[list[float], list[tuple[float, float]]]:
         """The compute time loads can hide behind, and the windows the link is taken by collectives."""
         compute_prefix_ns = cost.compute_prefix_ns(graph.order)

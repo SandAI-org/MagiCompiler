@@ -93,7 +93,7 @@ class FsdpOverlapReorder(OverlapPass):
 
     log_prefix = "FSDP overlap reorder"
     call_state_type = FsdpOverlapCallState
-    inductor_graph_type = SnodeGatherGraph
+    snode_graph_type = SnodeGatherGraph
 
     def __init__(
         self,
@@ -168,7 +168,7 @@ class FsdpOverlapReorder(OverlapPass):
         # launch, out of every window it sits in now: it hides no gather.
         moving_nodes = {m for t in tasks for m in t.moving_nodes}
         original_cost_view = cost
-        overlap_cost_view = type(cost)(lambda s: 0.0 if s in moving_nodes else original_cost_view(s))
+        overlap_cost_view = graph.cost_view(lambda s: 0.0 if s in moving_nodes else original_cost_view(s))
         placement_prefix_ns = overlap_cost_view.compute_prefix_ns(graph.order)
         blocked_windows_ns: list[tuple[float, float]] = []
         if self.link_sharing.collectives_take_turns:

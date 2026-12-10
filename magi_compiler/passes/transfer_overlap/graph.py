@@ -52,6 +52,9 @@ class TransferGraph(Protocol):
     original_index_by_node: dict
     """Each node's index in ``order`` as first built: the index space every placement is computed in."""
 
+    def cost_view(self, runtime_ns_fn):
+        """``runtime_ns_fn`` (node -> ns) on these nodes' compute time axis, as ``SnodeCostView`` for snodes."""
+
     # -- reading dependencies: where a transfer may go -------------------------
     def waits_of(self, node) -> list:
         """The waits on ``node``'s result, in program order."""
@@ -166,15 +169,17 @@ class NodeGraph:
         """Whether every real producer still precedes its readers in ``new_order``."""
         new_index_by_node = {node: index for index, node in enumerate(new_order)}
         for node in new_order:
-            node_index = new_index_by_node[node]
-            for producer in self.data_producers(node):
-                if producer is None or producer is node:  # a fused snode may name its own internal buffers
-                    continue
-                if new_index_by_node.get(producer, -1) >= node_index:
-                    magi_logger.debug(
-                        "validate fail: %r@%d reads %r@%d", node, node_index, producer, new_index_by_node.get(producer, -1)
-                    )
-                    return False
+            # A fused snode may name its own internal buffers, so a node is never its own late producer.
+            late_producers = [
+                producer
+                for producer in self.data_producers(node)
+                if producer is not None
+                and producer is not node
+                and new_index_by_node.get(producer, -1) >= new_index_by_node[node]
+            ]
+            if late_producers:
+                magi_logger.debug("validate fail: %r@%d reads %r", node, new_index_by_node[node], late_producers)
+                return False
         return True
 
     def collect_classified_users(self, start: Iterable, classify: UserClassifier) -> list[tuple[str, object]]:
@@ -203,8 +208,6 @@ class NodeGraph:
 
 class SnodeGraph(NodeGraph):
     """``order`` plus the maps every overlap pass would otherwise rebuild."""
-
-    cost_view_type = SnodeCostView  # how ``OverlapPass`` prices these nodes
 
     def __init__(self, order: list[BaseSchedulerNode]) -> None:
         self.order = order
@@ -237,19 +240,16 @@ class SnodeGraph(NodeGraph):
     def is_link_collective(self, snode: BaseSchedulerNode) -> bool:
         return link_collective_node(snode) is not None
 
+    def cost_view(self, runtime_ns_fn) -> SnodeCostView:
+        return SnodeCostView(runtime_ns_fn)
+
     def commit_order(self, new_order: list[BaseSchedulerNode]) -> None:
         self.order[:] = new_order
 
     def last_user_index(self, moving_nodes: list[BaseSchedulerNode], waits: list[BaseSchedulerNode]) -> int:
         """The last snode still reading what the moving nodes or their waits produce."""
-        last_index = max(self.original_index_by_node[w] for w in waits)
-        moving_node_set = set(moving_nodes)
-        for source in (*moving_nodes, *waits):
-            for name in source.get_buffer_names():
-                for user in self.users_by_buffer.get(name, ()):
-                    if user not in moving_node_set:
-                        last_index = max(last_index, self.original_index_by_node[user])
-        return last_index
+        readers = {user for source in (*moving_nodes, *waits) for user in self.readers_of(source)}
+        return max(self.original_index_by_node[node] for node in readers.difference(moving_nodes) | set(waits))
 
 
 def rebuild_node_order(order: list, original_index_by_node: Mapping, tasks, launch_index_by_anchor: Mapping) -> list:
