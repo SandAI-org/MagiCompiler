@@ -411,6 +411,7 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
         self.compile_submod_names = compile_submod_names
         self.compile_config = compile_config
         self.inductor_config = inductor_config
+        self.last_graph_compiled = False
         # extra_traceback is attribute of torch.fx.Interpreter, when it is True, it annoyingly dumps the torch.fx.Graph on errors.
         self.extra_traceback = False
 
@@ -535,15 +536,21 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
 
         return type(output)(outputs) if is_tuple else outputs[0]
 
+    def run_node(self, n: torch.fx.Node) -> Any:
+        # Past the last submodule to compile, nodes only build the graph output, which nothing reads.
+        return None if self.last_graph_compiled else super().run_node(n)
+
     def call_module(
         self, target: torch.fx.node.Target, args: tuple[torch.fx.node.Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
         assert isinstance(target, str)
-        output = super().call_module(target, args, kwargs)
         if target not in self.compile_submod_names:
-            return output
+            return super().call_module(target, args, kwargs)
 
         index = self.compile_submod_names.index(target)
+        is_last_graph = index == len(self.compile_submod_names) - 1
+        # Fake outputs feed the next submodules to compile; nothing reads the last one's, and running it costs seconds.
+        output = None if is_last_graph else super().call_module(target, args, kwargs)
         submod = self.fetch_attr(target)
         sym_shape_indices = [i for i, x in enumerate(args) if isinstance(x, torch.SymInt)]
         magi_logger.info(f"Compiling {target=}, {sym_shape_indices=}, {args=}")
@@ -584,6 +591,7 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
                 f"[PIECEWISE mode, first_graph={piecewise_backend.is_first_graph}, last_graph={piecewise_backend.is_last_graph}]"
             )
 
+        self.last_graph_compiled = is_last_graph
         return output
 
 
