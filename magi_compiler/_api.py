@@ -21,7 +21,7 @@ import socket
 import time
 import weakref
 from collections.abc import Collection, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Callable
 from unittest.mock import patch
 
@@ -516,7 +516,7 @@ def _compilation_context(state: MagiCompileState):
     Inductor env:
     - TORCHINDUCTOR_CACHE_DIR: redirect inductor cache into magi's
       managed cache tree.
-    - explain_compilation: capture compilation debug artifacts.
+    - explain_compilation: capture compilation debug artifacts, unless ``debug_dump`` is off.
     """
     from .magi_backend.magi_backend import SEEDED_FLOAT_SPECIALIZATIONS, seed_float_specializations
     from .magi_depyf.inspect import explain_compilation
@@ -544,7 +544,7 @@ def _compilation_context(state: MagiCompileState):
         # the cached results and skip benchmarking entirely,
         # eliminating ~3-5 min first-forward overhead.
         envs.set_env_var("TRITON_CACHE_AUTOTUNING", "1"),
-        explain_compilation(_debug_dump_path.as_posix()),
+        explain_compilation(_debug_dump_path.as_posix()) if state.compile_config.debug_dump else nullcontext(),
     ):
         TensorifyState.clear()
         model_cache_dir = magi_cache_dump_path(state.compile_config.cache_root_dir, state.model_tag)
