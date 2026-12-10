@@ -613,6 +613,16 @@ def test_a_weight_without_host_copy_spends_the_residency_budget_first():
     assert not store.is_resident(host_slot) and host_shard.untyped_storage().nbytes() == 0
 
 
+@pytest.mark.usefixtures("reset_host_weight_store")
+def test_is_device_only_returns_false_for_unbound_slots():
+    """Synthetic graphs reference unbound slot IDs before anything binds into the global store."""
+    from magi_compiler.passes.weight_offload import get_global_host_weight_store
+
+    store = get_global_host_weight_store()
+    assert not store.is_device_only(0)
+    assert not store.is_device_only(-1)
+
+
 def _equal_boundary_order():
     """``ld0.last_user_index`` lands exactly on where ld1 wants to start."""
     return [
