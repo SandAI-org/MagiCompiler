@@ -21,7 +21,7 @@ collectives on the comm stream; they are advisory, and the passes exist to
 cross them (see ``SnodeGraph.earliest_legal_index``).
 
 ``TransferGraph`` is what ``OverlapPass.run`` asks: ``SnodeGraph`` answers it for
-Inductor's scheduler nodes, and a graph Inductor never lowers can answer it too.
+Inductor's scheduler nodes, ``FxGraph`` for an eager FX piece Inductor never lowers.
 """
 
 from __future__ import annotations
@@ -29,14 +29,17 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Callable, Iterable, Iterator, Mapping, Protocol
 
+import torch.fx as fx
 from torch._inductor.comms import _is_fake_dep
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.utils import contains_wait
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from magi_compiler.utils import magi_logger
 
+from ..fx_utils import WAIT_TENSOR, fx_link_collective_op, traced_tensor
 from ..snode_utils import is_multi_output, issues_comm, link_collective_node
-from .cost import CostView
+from .cost import CostView, FxCostView
 
 UserClassifier = Callable[[BaseSchedulerNode], "tuple[str | None, bool]"]
 
@@ -219,6 +222,68 @@ class SnodeGraph:
 
     def rebuild_node_order(self, tasks, launch_index_by_anchor: Mapping[BaseSchedulerNode, int]) -> list[BaseSchedulerNode]:
         return rebuild_node_order(self.order, self.original_index_by_node, tasks, launch_index_by_anchor)
+
+
+class FxGraph:
+    """``SnodeGraph`` for an eager FX piece; committing an order relinks its nodes and recompiles it."""
+
+    cost_view_type = FxCostView  # how ``OverlapPass`` prices these nodes
+
+    def __init__(self, graph_module: fx.GraphModule) -> None:
+        self.graph_module = graph_module
+        self.order = list(graph_module.graph.nodes)
+        self.original_index_by_node = {node: index for index, node in enumerate(self.order)}
+        self._first_op_index = next(
+            (index for index, node in enumerate(self.order) if node.op != "placeholder"), len(self.order)
+        )
+
+    def waits_of(self, node: fx.Node) -> list[fx.Node]:
+        waits = [user for user in node.users if user.target is WAIT_TENSOR]
+        return sorted(waits, key=self.original_index_by_node.__getitem__)
+
+    def is_link_collective(self, node: fx.Node) -> bool:
+        return fx_link_collective_op(node) is not None
+
+    def earliest_legal_index(self, moving_nodes: list[fx.Node]) -> int:
+        members = set(moving_nodes)
+        after_producers = [
+            self.original_index_by_node[producer] + 1
+            for node in moving_nodes
+            for producer in node.all_input_nodes
+            if producer not in members
+        ]
+        return max([self._first_op_index, *after_producers])
+
+    def last_user_index(self, moving_nodes: list[fx.Node], waits: list[fx.Node]) -> int:
+        """The last node reading what the head moving node produces: through its waits and every view of its storage."""
+        head = moving_nodes[0]
+        storage = StorageWeakRef(traced_tensor(head).untyped_storage())
+        last_index = self.original_index_by_node[head]
+        pending, visited = [head], {head}
+        while pending:
+            for user in pending.pop().users:
+                if user in visited:
+                    continue
+                visited.add(user)
+                last_index = max(last_index, self.original_index_by_node[user])
+                user_tensor = traced_tensor(user)
+                if user_tensor is not None and StorageWeakRef(user_tensor.untyped_storage()) == storage:
+                    pending.append(user)
+        return last_index
+
+    def rebuild_node_order(self, tasks, launch_index_by_anchor: Mapping[fx.Node, int]) -> list[fx.Node]:
+        return rebuild_node_order(self.order, self.original_index_by_node, tasks, launch_index_by_anchor)
+
+    def is_topological_order(self, new_order: list[fx.Node]) -> bool:
+        index_by_node = {node: index for index, node in enumerate(new_order)}
+        return all(index_by_node[arg] < index_by_node[node] for node in new_order for arg in node.all_input_nodes)
+
+    def commit_order(self, new_order: list[fx.Node]) -> None:
+        for previous, node in zip(new_order, new_order[1:]):
+            previous.append(node)
+        self.order[:] = new_order
+        self.graph_module.graph.lint()
+        self.graph_module.recompile()
 
 
 def rebuild_node_order(order: list, original_index_by_node: Mapping, tasks, launch_index_by_anchor: Mapping) -> list:

@@ -20,8 +20,8 @@ into a ``TransferTask``, and places the tasks with ``scheduler.schedule_transfer
 accounting and cross-rank agreement are written once, here.
 
 * ``graph``     -- ``SnodeGraph``: the order, real-dep readers, rebuild, topological check;
-  ``TransferGraph``, the part of it a pass asks of any graph.
-* ``cost``      -- ``CostView``: clamped runtimes, the compute time axis.
+  ``FxGraph``, the same for an eager FX piece; ``TransferGraph``, the part of it a pass asks of any graph.
+* ``cost``      -- ``CostView`` / ``FxCostView``: clamped runtimes, the compute time axis.
 * ``task``      -- ``TransferTask`` (one transfer's problem) and ``ScheduleResult`` (the placement).
 * ``scheduler`` -- ``schedule_transfers_alap``: the deadline chain on the compute time axis.
 * ``memory``    -- ``InflightMemoryBudget`` and weight-storage peak accounting.
@@ -31,8 +31,8 @@ accounting and cross-rank agreement are written once, here.
 """
 
 from .base import DEFAULT_WINDOW_MARGIN_NS, OverlapCallState, OverlapPass
-from .cost import CostView
-from .graph import SnodeGraph, TransferGraph, rebuild_node_order
+from .cost import CostView, FxCostView
+from .graph import FxGraph, SnodeGraph, TransferGraph, rebuild_node_order
 from .link_windows import LinkSharing, free_time_axis, link_busy_spans_ns
 from .memory import InflightMemoryBudget, inflight_peak_bytes, weight_storage_peak_bytes
 from .scheduler import (
@@ -49,7 +49,9 @@ __all__ = [
     "OverlapCallState",
     "OverlapPass",
     "CostView",
+    "FxCostView",
     "SnodeGraph",
+    "FxGraph",
     "TransferGraph",
     "rebuild_node_order",
     "ScheduleResult",

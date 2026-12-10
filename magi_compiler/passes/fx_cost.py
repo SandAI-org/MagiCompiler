@@ -26,8 +26,8 @@ import torch.fx as fx
 
 from magi_compiler.profiling import FxProfilingRuntimeEstimator
 
+from .fx_utils import is_fx_h2d_load
 from .transfer_overlap import rank_sync
-from .weight_offload.runtime.h2d_op import H2D_LOAD
 
 
 class FxCostTable:
@@ -66,7 +66,7 @@ class FxCostProfile:
         ``SnodeCostProfile``: a rank without loads here still joins the
         lockstep measurement if any peer has them.
         """
-        needs_local_profile = any(node.op == "call_function" and node.target is H2D_LOAD for node in graph.graph.nodes)
+        needs_local_profile = any(is_fx_h2d_load(node) for node in graph.graph.nodes)
         if self.estimator.sync_across_ranks:
             return rank_sync.any_rank_has_flag(needs_local_profile)
         return needs_local_profile

@@ -24,13 +24,13 @@ from __future__ import annotations
 
 from collections import Counter
 
-import torch
 import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 
 from magi_compiler.utils import magi_logger
 
-from ...snode_utils import LINK_COLLECTIVE_OPS, link_collective_node
+from ...fx_utils import fx_link_collective_op
+from ...snode_utils import link_collective_node
 from ...transfer_overlap import LinkSharing
 from ..runtime.link_collective_op import link_kernel_name, link_op
 
@@ -66,14 +66,6 @@ def route_collectives_to_link_stream_in_fx(graph: fx.GraphModule, link_sharing: 
     if routed_count_by_kernel:
         graph.recompile()
     _log_routed(link_sharing, routed_count_by_kernel)
-
-
-def fx_link_collective_op(node: fx.Node) -> torch._ops.OpOverload | None:
-    """The collective in ``LINK_COLLECTIVE_OPS`` this FX node calls, as Dynamo (overload packet) or AOT traced it."""
-    if node.op != "call_function":
-        return None
-    target = node.target.default if isinstance(node.target, torch._ops.OpOverloadPacket) else node.target
-    return target if target in LINK_COLLECTIVE_OPS else None
 
 
 def _log_routed(link_sharing: LinkSharing, routed_count_by_kernel: Counter) -> None:

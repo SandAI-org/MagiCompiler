@@ -46,6 +46,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 
 from magi_compiler.utils import magi_logger
 
+from ...fx_utils import is_fx_h2d_load
 from ...snode_utils import is_h2d_load
 from ...transfer_overlap import (
     DEFAULT_WINDOW_MARGIN_NS,
@@ -62,7 +63,6 @@ from ...transfer_overlap import (
     unhoisted_index,
     weight_storage_peak_bytes,
 )
-from ..runtime.h2d_op import H2D_LOAD
 from .fx_load_graph import FxLoadGraph
 from .h2d_snode import SnodeLoadGraph
 
@@ -132,9 +132,7 @@ def _unhoisted_inflight_peak_bytes(tasks) -> int:
 
 
 def _is_h2d_load_node(node: BaseSchedulerNode | fx.Node) -> bool:
-    if isinstance(node, fx.Node):
-        return node.op == "call_function" and node.target is H2D_LOAD
-    return is_h2d_load(node)
+    return is_fx_h2d_load(node) if isinstance(node, fx.Node) else is_h2d_load(node)
 
 
 def _link_transfer_bytes(tasks, resident_anchors) -> int:
