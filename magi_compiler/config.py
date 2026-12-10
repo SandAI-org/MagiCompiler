@@ -436,12 +436,12 @@ class CompileConfig(BaseSettings):
             "Env var: MAGI_COMPILE_ASSERT_CACHE_HIT."
         ),
     )
-    debug_dump: bool = Field(
+    enable_magi_depyf: bool = Field(
         True,
         description=(
             "Write magi_depyf's compilation explanation (timeline, decompiled bytecode, readable graphs) under "
             "``{cache_root_dir}/magi_depyf``. It renders every graph each compile, cache hits included. "
-            "Env var: MAGI_COMPILE_DEBUG_DUMP."
+            "Env var: MAGI_COMPILE_ENABLE_MAGI_DEPYF."
         ),
     )
 
@@ -529,7 +529,7 @@ class CompileConfig(BaseSettings):
     def has_cutlass(self) -> bool:
         return bool(self.cutlass_root)
 
-    _HASH_EXCLUDE_FIELDS = frozenset({"cache_root_dir", "disable_cache", "assert_cache_hit", "debug_dump"})
+    _HASH_EXCLUDE_FIELDS = frozenset({"cache_root_dir", "disable_cache", "assert_cache_hit", "enable_magi_depyf"})
 
     @property
     def hash(self) -> str:
@@ -579,7 +579,7 @@ def model_rank_dir_name(model_tag: str) -> str:
     return f"model_{model_tag}_rank_{rank}_{topo}"
 
 
-def debug_dump_path(cache_root_dir: str, model_tag: str) -> Path:
+def magi_depyf_dump_path(cache_root_dir: str, model_tag: str) -> Path:
     from datetime import datetime
 
     run_id = datetime.now().strftime("run_%Y%m%d_%H%M%S")

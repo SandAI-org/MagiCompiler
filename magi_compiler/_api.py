@@ -30,7 +30,7 @@ from torch import distributed as dist
 from torch import nn
 from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
-from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, triton_cache_dump_path
+from magi_compiler.config import inductor_cache_dump_path, magi_depyf_dump_path, triton_cache_dump_path
 from magi_compiler.cuda.cudart import pin_memory_in_place
 from magi_compiler.magi_backend.magi_compiler_base import MagiCompileState
 from magi_compiler.utils import compilation_counter, envs, magi_logger
@@ -516,11 +516,11 @@ def _compilation_context(state: MagiCompileState):
     Inductor env:
     - TORCHINDUCTOR_CACHE_DIR: redirect inductor cache into magi's
       managed cache tree.
-    - explain_compilation: capture compilation debug artifacts, unless ``debug_dump`` is off.
+    - explain_compilation: capture compilation debug artifacts, unless ``enable_magi_depyf`` is off.
     """
     from .magi_depyf.inspect import explain_compilation
 
-    _debug_dump_path = debug_dump_path(state.compile_config.cache_root_dir, state.model_tag)
+    _magi_depyf_dump_path = magi_depyf_dump_path(state.compile_config.cache_root_dir, state.model_tag)
     _inductor_cache_dump_path = inductor_cache_dump_path(state.compile_config.cache_root_dir)
     _triton_cache_dump_path = triton_cache_dump_path(state.compile_config.cache_root_dir)
 
@@ -543,7 +543,7 @@ def _compilation_context(state: MagiCompileState):
         # the cached results and skip benchmarking entirely,
         # eliminating ~3-5 min first-forward overhead.
         envs.set_env_var("TRITON_CACHE_AUTOTUNING", "1"),
-        explain_compilation(_debug_dump_path.as_posix()) if state.compile_config.debug_dump else nullcontext(),
+        explain_compilation(_magi_depyf_dump_path.as_posix()) if state.compile_config.enable_magi_depyf else nullcontext(),
     ):
         TensorifyState.clear()
         state.float_specializations.seed()

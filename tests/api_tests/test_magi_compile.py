@@ -502,8 +502,8 @@ class TempModel(nn.Module):
         assert_close(output2, native_output, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("debug_dump", [True, False])
-def test_debug_dump_writes_magi_depyf_only_when_on(tmp_path, debug_dump):
+@pytest.mark.parametrize("enable_magi_depyf", [True, False])
+def test_magi_depyf_writes_only_when_enabled(tmp_path, enable_magi_depyf):
     class Model(nn.Module):
         def __init__(self):
             super().__init__()
@@ -514,13 +514,14 @@ def test_debug_dump_writes_magi_depyf_only_when_on(tmp_path, debug_dump):
 
     native = Model().cuda()
     compiled = magi_compile(
-        Model().cuda(), config_patch=lambda c: c.model_copy(update={"cache_root_dir": str(tmp_path), "debug_dump": debug_dump})
+        Model().cuda(),
+        config_patch=lambda c: c.model_copy(update={"cache_root_dir": str(tmp_path), "enable_magi_depyf": enable_magi_depyf}),
     )
     compiled.load_state_dict(native.state_dict())
     x = torch.randn(4, 8, device="cuda")
     with torch.no_grad():
         assert_close(compiled(x), native(x))
-    assert (tmp_path / "magi_depyf").exists() == debug_dump
+    assert (tmp_path / "magi_depyf").exists() == enable_magi_depyf
 
 
 class TestPerformanceImprovementConsistency:

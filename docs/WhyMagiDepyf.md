@@ -38,7 +38,7 @@ In most cases, you do not need to manually wire custom hooks. Run through the Ma
 
 For the `magi_compile` scenario, you do **not** need to call `explain_compilation` manually.
 As long as the model runs through MagiCompiler, `magi_depyf` outputs are written automatically.
-Set `MAGI_COMPILE_DEBUG_DUMP=0` to skip them: rendering them costs every compile, cache hits included.
+Set `MAGI_COMPILE_ENABLE_MAGI_DEPYF=0` to skip them: rendering them costs every compile, cache hits included.
 
 For example, one real run produced:
 
