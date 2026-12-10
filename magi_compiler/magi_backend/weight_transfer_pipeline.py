@@ -41,16 +41,17 @@ from magi_compiler.passes.snode_cost import SnodeCostProfile, SnodeCostTable
 from magi_compiler.passes.transfer_overlap import LinkSharing, rank_sync
 from magi_compiler.passes.weight_offload import (
     FsdpShardSource,
+    FxCostView,
+    FxLoadGraph,
     H2dLoadReorder,
     PlainParamSource,
     RouteCollectivesToLinkStream,
     bind_host_slots_to_graph,
     get_global_host_weight_store,
-    hoist_h2d_loads_in_fx,
     insert_h2d_loads,
     route_collectives_to_link_stream_in_fx,
 )
-from magi_compiler.profiling import ProfilingRuntimeEstimator
+from magi_compiler.profiling import FxProfilingRuntimeEstimator, ProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.device import has_active_nvlink
 
@@ -156,14 +157,7 @@ def build_transfer_overlap_passes(
     if loads_inserted:
         # Last: loads are hoisted around the collectives' final positions.
         # Rank-local: placing loads issues no collective.
-        passes.append(
-            H2dLoadReorder(
-                bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(offload_config),
-                weight_budget_bytes=_mib_to_bytes(offload_config.offload_max_device_weight_mib),
-                runtime_ns_fn=costs,
-                share_link_with_collectives=link_sharing.loads_take_turns_with_collectives,
-            )
-        )
+        passes.append(_h2d_load_reorder(offload_config=offload_config, link_sharing=link_sharing, runtime_ns_fn=costs))
     if link_sharing.collectives_take_turns:
         # After every placement: it rewrites only the kernel name the wrapper emits.
         passes.append(RouteCollectivesToLinkStream(link_sharing))
@@ -172,6 +166,16 @@ def build_transfer_overlap_passes(
 
 def _h2d_bandwidth_bytes_per_ns(offload_config: OffloadConfig) -> float:
     return get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(offload_config.offload_h2d_bandwidth_gbps)
+
+
+def _h2d_load_reorder(*, offload_config: OffloadConfig, link_sharing: LinkSharing, runtime_ns_fn=None) -> H2dLoadReorder:
+    """The one load placement both backends run: Inductor on its scheduler nodes, eager on its FX graph."""
+    return H2dLoadReorder(
+        bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(offload_config),
+        weight_budget_bytes=_mib_to_bytes(offload_config.offload_max_device_weight_mib),
+        runtime_ns_fn=runtime_ns_fn,
+        share_link_with_collectives=link_sharing.loads_take_turns_with_collectives,
+    )
 
 
 def _resolve_link_sharing(transfer_link_sharing: str) -> LinkSharing:
@@ -327,10 +331,13 @@ class WeightTransferPipeline:
         return True
 
     def _hoist_loads_in_fx(self, graph: fx.GraphModule) -> None:
-        # Inductor places them in H2dLoadReorder; eager runs this FX order as is.
-        hoist_h2d_loads_in_fx(
-            graph,
-            _mib_to_bytes(self._offload_config.offload_max_device_weight_mib),
-            share_link_with_collectives=self._link_sharing.loads_take_turns_with_collectives,
-            bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(self._offload_config),
+        # Inductor runs H2dLoadReorder in its scheduler; eager runs this FX graph as is, so the pass runs on it here.
+        load_graph = FxLoadGraph(graph)
+        if not load_graph.h2d_loads():
+            return
+        estimator = FxProfilingRuntimeEstimator(
+            sync_across_ranks=self.compiles_in_rank_lockstep,
+            link_bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(self._offload_config),
         )
+        cost = FxCostView(estimator.runtime_ns_by_node(load_graph.order))
+        _h2d_load_reorder(offload_config=self._offload_config, link_sharing=self._link_sharing).run(load_graph, cost)

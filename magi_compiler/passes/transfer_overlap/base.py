@@ -22,6 +22,9 @@ transfers exist and how to place them; this class owns the rest:
     has_transfer_candidates -> build_transfer_tasks -> assign_launch_indices
     -> rebuild_node_order + is_topological_order -> can_commit_order -> on_commit -> log_reorder_summary
 
+``run`` is that template on any ``TransferGraph``: the eager backend, which never
+lowers its FX graph, runs a pass there with its own costs.
+
 ``build_transfer_tasks`` returning ``None`` leaves the graph untouched.
 ``assign_launch_indices`` returns the placement, anchor -> launch index; the
 tasks themselves stay inputs.  What one hook hands a later one lives in a fresh
@@ -39,7 +42,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 from magi_compiler.utils import magi_logger
 
 from .cost import CostView, default_runtime_ns_fn
-from .graph import SnodeGraph
+from .graph import SnodeGraph, TransferGraph
 from .task import TransferTask
 
 DEFAULT_WINDOW_MARGIN_NS = 5_000.0
@@ -59,6 +62,7 @@ class OverlapPass:
 
     log_prefix = "overlap reorder"
     call_state_type: type[OverlapCallState] = OverlapCallState
+    graph_type: type[SnodeGraph] = SnodeGraph  # what ``__call__`` wraps Inductor's snodes in
 
     def __init__(self, runtime_ns_fn=None) -> None:
         # snode -> ns.  Normally the SnodeCostTable filled by the SnodeCostProfile
@@ -68,14 +72,16 @@ class OverlapPass:
     # -- the template -------------------------------------------------------
     def __call__(self, snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
         order = list(snodes)
-        if not self.has_transfer_candidates(order):
-            return order
-        graph = SnodeGraph(order)
-        cost = CostView(self._runtime_ns_fn)
+        if self.has_transfer_candidates(order):
+            self.run(self.graph_type(order), CostView(self._runtime_ns_fn))
+        return order
+
+    def run(self, graph: TransferGraph, cost) -> None:
+        """The template on any ``TransferGraph``; ``cost`` prices its nodes as ``CostView`` prices snodes."""
         call_state = self.call_state_type()
         tasks = self.build_transfer_tasks(graph, cost, call_state)
         if tasks is None:
-            return order
+            return
         launch_index_by_anchor = self.assign_launch_indices(graph, cost, tasks, call_state)
 
         new_order = graph.rebuild_node_order(tasks, launch_index_by_anchor)
@@ -85,9 +91,8 @@ class OverlapPass:
         committed = self.can_commit_order(is_order_valid, call_state)
         if committed:
             self.on_commit(graph, tasks, call_state)
-            order[:] = new_order
+            graph.commit_order(new_order)
         self.log_reorder_summary(graph, cost, tasks, launch_index_by_anchor, committed, call_state)
-        return order
 
     # -- hooks ----------------------------------------------------------------
     def has_transfer_candidates(self, order: list[BaseSchedulerNode]) -> bool:

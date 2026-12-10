@@ -112,6 +112,11 @@ def _fx_node_of(node: ir.Operation | None) -> Optional[torch.fx.Node]:
     return fx_node if isinstance(fx_node, torch.fx.Node) else None
 
 
+def _traced_value(node: torch.fx.Node):
+    """What tracing recorded ``node`` produces: AOT's ``val``, or Dynamo's ``example_value`` on a graph never lowered."""
+    return node.meta.get("val", node.meta.get("example_value"))
+
+
 def _iter_tensor_metas(value):
     """Every FakeTensor meta reachable from an fx arg, recursing into containers.
 
@@ -119,7 +124,7 @@ def _iter_tensor_metas(value):
     dict, so a flat scan over ``args``/``kwargs`` sees no shapes at all.
     """
     if isinstance(value, torch.fx.Node):
-        ev = value.meta.get("val")
+        ev = _traced_value(value)
         if isinstance(ev, torch.Tensor):
             yield ev
     elif isinstance(value, (list, tuple)):
@@ -229,13 +234,19 @@ def _static(shape) -> tuple:
 
 def _concrete_size(s, fallback: int = 1) -> int:
     """A concrete size for building real benchmark inputs, WITHOUT specializing:
-    use Inductor's size_hint (reads the hint, adds no guard)."""
-    if _is_symbolic(s):
-        try:
-            return int(V.graph.sizevars.size_hint(s, fallback=fallback))
-        except Exception:  # noqa: BLE001
-            return fallback
-    return int(s)
+    use Inductor's size_hint (reads the hint, adds no guard), or the SymInt's own
+    hint outside an Inductor lowering."""
+    if not _is_symbolic(s):
+        return int(s)
+    try:
+        return int(V.graph.sizevars.size_hint(s, fallback=fallback))
+    except Exception:  # noqa: BLE001
+        pass
+    if isinstance(s, torch.SymInt):
+        from torch.fx.experimental.symbolic_shapes import hint_int
+
+        return hint_int(s, fallback=fallback)
+    return fallback
 
 
 # dtypes with no ``randn`` / ``normal_`` kernel (e.g. float8).  Replay tensors are
@@ -264,7 +275,7 @@ def _realize_arg(v):
     list/tuple/dict.  Plain matters: the custom-op C++ parser rejects an fx
     immutable_list where ``SymInt[]`` expects List[int] (op would cost 0)."""
     if isinstance(v, torch.fx.Node):
-        ev = v.meta.get("val")
+        ev = _traced_value(v)
         if isinstance(ev, torch.Tensor):
             shape = tuple(_concrete_size(s) for s in ev.shape)
             return _replay_tensor(shape, ev.device, ev.dtype)
@@ -282,16 +293,20 @@ def _realize_arg(v):
 
 
 def _extern_replay_inputs(snode: ExternKernelSchedulerNode) -> tuple[Any, tuple, dict] | None:
-    """``(target, args, kwargs)`` this extern replays with, or None.
+    """``(target, args, kwargs)`` this extern replays with, or None."""
+    fx_node = _fx_node_of(snode.node)
+    if fx_node is None:
+        return None
+    return fx_replay_inputs(fx_node)
+
+
+def fx_replay_inputs(fx_node: torch.fx.Node) -> tuple[Any, tuple, dict]:
+    """``(target, args, kwargs)`` an fx node's op replays with.
 
     Replay inputs: generic ``_realize_arg``, then an optional same-signature
     hook (``materialize_inputs``) that rebuilds value-consistent metadata.
     """
-    fx_node = _fx_node_of(snode.node)
-    if fx_node is None:
-        return None
     target = fx_node.target
-
     args = tuple(_realize_arg(a) for a in fx_node.args)
     kwargs = {k: _realize_arg(v) for k, v in fx_node.kwargs.items()}
     args, kwargs = apply_materialize_inputs(get_materialize_inputs_hook(_op_name(target)), args, kwargs)
@@ -333,15 +348,21 @@ def _extern_replay_fn(snode: ExternKernelSchedulerNode):
     inputs = _extern_replay_inputs(snode)
     if inputs is None:
         return None
-    target, args, kwargs = inputs
+    return eager_replay_fn(*inputs)
 
-    # Replay eagerly, decoupled from the enclosing compile:
-    # * dynamo.disable + force_eager: an op whose impl contains torch.compile'd
-    #   regions would otherwise compile them mid-compile (dynamo.disable alone
-    #   does not stop that), and the exit of that compile clears the enclosing
-    #   one's pt2 compile events, failing it; we want the eager kernel time.
-    # * no_grad: match the inference forward -- some ops branch on
-    #   torch.is_grad_enabled() into incompatible paths.
+
+def eager_replay_fn(target, args: tuple, kwargs: dict):
+    """A callable that runs ``target`` on ``args``/``kwargs``.
+
+    Replayed eagerly, decoupled from the enclosing compile:
+    * dynamo.disable + force_eager: an op whose impl contains torch.compile'd
+      regions would otherwise compile them mid-compile (dynamo.disable alone
+      does not stop that), and the exit of that compile clears the enclosing
+      one's pt2 compile events, failing it; we want the eager kernel time.
+    * no_grad: match the inference forward -- some ops branch on
+      torch.is_grad_enabled() into incompatible paths.
+    """
+
     @torch._dynamo.disable
     def _call():
         with torch.compiler.set_stance("force_eager"):

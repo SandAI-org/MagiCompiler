@@ -12,19 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The scheduler-node order an overlap pass reads, indexed once.
+"""The node order an overlap pass reads, indexed once.
 
 Every question a placement asks of the graph -- who reads this buffer, where
 may this group legally go, is the rebuilt order still topological -- is asked
 against REAL data dependencies only.  Inductor's fake ``WeakDep`` edges order
 collectives on the comm stream; they are advisory, and the passes exist to
 cross them (see ``SnodeGraph.earliest_legal_index``).
+
+``TransferGraph`` is what ``OverlapPass.run`` asks: ``SnodeGraph`` answers it for
+Inductor's scheduler nodes, and a graph Inductor never lowers can answer it too.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Callable, Iterable, Iterator, Mapping
+from typing import Callable, Iterable, Iterator, Mapping, Protocol
 
 from torch._inductor.comms import _is_fake_dep
 from torch._inductor.scheduler import BaseSchedulerNode
@@ -32,9 +35,37 @@ from torch._inductor.utils import contains_wait
 
 from magi_compiler.utils import magi_logger
 
-from ..snode_utils import is_multi_output, issues_comm
+from ..snode_utils import is_multi_output, issues_comm, link_collective_node
 
 UserClassifier = Callable[[BaseSchedulerNode], "tuple[str | None, bool]"]
+
+
+class TransferGraph(Protocol):
+    """The questions a transfer placement asks of a graph, whatever its nodes are."""
+
+    order: list
+    original_index_by_node: dict
+
+    def waits_of(self, node) -> list:
+        """The waits on ``node``'s result, in program order."""
+
+    def is_link_collective(self, node) -> bool:
+        """Whether ``node`` launches a collective that can queue on a shared link stream."""
+
+    def earliest_legal_index(self, moving_nodes) -> int:
+        """First index after every producer the moving nodes read, outside themselves."""
+
+    def last_user_index(self, moving_nodes, waits) -> int:
+        """The last node still reading what the moving nodes or their waits produce."""
+
+    def rebuild_node_order(self, tasks, launch_index_by_anchor: Mapping) -> list:
+        """The order with every placed task moved to its launch index."""
+
+    def is_topological_order(self, new_order: list) -> bool:
+        """Whether every producer still precedes its readers in ``new_order``."""
+
+    def commit_order(self, new_order: list) -> None:
+        """Make ``new_order`` the order the graph runs in."""
 
 
 class SnodeGraph:
@@ -62,6 +93,12 @@ class SnodeGraph:
         for d in snode.unmet_dependencies:
             if not _is_fake_dep(d):
                 yield self.producer_by_buffer.get(d.name)
+
+    def is_link_collective(self, snode: BaseSchedulerNode) -> bool:
+        return link_collective_node(snode) is not None
+
+    def commit_order(self, new_order: list[BaseSchedulerNode]) -> None:
+        self.order[:] = new_order
 
     def unpacks_of(self, snode: BaseSchedulerNode) -> list[BaseSchedulerNode]:
         """The ``MultiOutput`` snodes ``snode``'s result reaches its readers through, in program order."""
@@ -178,34 +215,33 @@ class SnodeGraph:
         return last_index
 
     def rebuild_node_order(self, tasks, launch_index_by_anchor: Mapping[BaseSchedulerNode, int]) -> list[BaseSchedulerNode]:
-        """Apply every placed task in ONE stable sort.
-
-        Launch indices are in the original index space, so incremental moves
-        would shift them.  A task's moving nodes sort to ``launch_index - 0.5`` --
-        just before the node originally there -- members keep their internal
-        order, and everything else keeps its original index.  Tasks without a
-        launch index stay put; a snode moving with two tasks follows the earlier
-        one (``tasks`` in program order).
-        """
-        launch_index_by_member: dict = {}
-        for task in reversed(tasks):
-            launch_index = launch_index_by_anchor.get(task.anchor)
-            if launch_index is None:
-                continue
-            for member in task.moving_nodes:
-                launch_index_by_member[member] = launch_index
-        return order_by_launch_index(self.order, self.original_index_by_node, launch_index_by_member)
+        return rebuild_node_order(self.order, self.original_index_by_node, tasks, launch_index_by_anchor)
 
 
-def order_by_launch_index(order: list, original_index_by_node: Mapping, launch_index_by_node: Mapping) -> list:
-    """``order`` with each node in ``launch_index_by_node`` just before the node originally at its launch index.
+def rebuild_node_order(order: list, original_index_by_node: Mapping, tasks, launch_index_by_anchor: Mapping) -> list:
+    """Apply every placed task in ONE stable sort.
 
-    Nodes sharing a launch index keep their original order; every other node keeps its original index.
+    Launch indices are in the original index space, so incremental moves
+    would shift them.  A task's moving nodes sort to ``launch_index - 0.5`` --
+    just before the node originally there -- members keep their internal
+    order, and everything else keeps its original index.  Tasks without a
+    launch index stay put; a node moving with two tasks follows the earlier
+    one (``tasks`` in program order).
     """
+    launch_index_by_member: dict = {}
+    for task in reversed(tasks):
+        launch_index = launch_index_by_anchor.get(task.anchor)
+        if launch_index is None:
+            continue
+        for member in task.moving_nodes:
+            launch_index_by_member[member] = launch_index
 
-    def sort_key(node) -> tuple:
+    def _sort_key(node):
         original_index = original_index_by_node[node]
-        launch_index = launch_index_by_node.get(node)
-        return (original_index, 0.0) if launch_index is None else (launch_index - 0.5, original_index)
+        launch_index = launch_index_by_member.get(node)
+        if launch_index is None:
+            return (original_index, 0.0)
+        # Members keep their internal order through the original index.
+        return (launch_index - 0.5, original_index)
 
-    return sorted(order, key=sort_key)
+    return sorted(order, key=_sort_key)

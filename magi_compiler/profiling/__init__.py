@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+from .fx_runtime_estimator import FxProfilingRuntimeEstimator
 from .materialize_inputs import (
     apply_materialize_inputs,
     get_materialize_inputs_hook,
@@ -22,6 +23,7 @@ from .materialize_inputs import (
 from .runtime_estimator import ProfilingRuntimeEstimator
 
 __all__ = [
+    "FxProfilingRuntimeEstimator",
     "ProfilingRuntimeEstimator",
     "register_materialize_inputs",
     "get_materialize_inputs_hook",

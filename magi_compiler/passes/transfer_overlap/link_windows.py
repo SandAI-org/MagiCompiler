@@ -28,13 +28,9 @@ from __future__ import annotations
 
 import enum
 from bisect import bisect_right
-from typing import Collection, Iterable, NamedTuple, Sequence
+from typing import Callable, Collection, Sequence
 
-from torch._inductor.scheduler import BaseSchedulerNode
-
-from ..snode_utils import link_collective_node
-from .cost import CostView
-from .graph import SnodeGraph
+from .graph import TransferGraph
 
 
 class LinkSharing(enum.Enum):
@@ -53,49 +49,29 @@ class LinkSharing(enum.Enum):
         return self is LinkSharing.PCIE
 
 
-class LinkCollective(NamedTuple):
-    """One collective on the link, by its index in the order the compute time axis was built on."""
-
-    launch_index: int
-    link_ns: float  # how long it holds the link
-    first_wait_index: int | None  # None: nothing waits on it in this graph
-
-
-def busy_spans_ns(collectives: Iterable[LinkCollective], compute_prefix_ns: Sequence[float]) -> list[tuple[float, float]]:
-    """Where each collective occupies the link on the compute time axis.
+def link_busy_spans_ns(
+    graph: TransferGraph, cost: Callable[..., float], compute_prefix_ns: Sequence[float], *, excluded_snodes: Collection = ()
+) -> list[tuple[float, float]]:
+    """Where each link collective, other than ``excluded_snodes``, occupies the link on the compute time axis.
 
     The collectives run back to back in program order, each from its launch for its
-    ``link_ns``.  A span ends at the collective's first wait at the latest: compute
+    profiled time.  A span ends at the collective's first wait at the latest: compute
     stalls there until the collective is done, so its remainder takes no compute time.
     """
     busy_spans = []
     link_free_ns = 0.0
-    for collective in collectives:
-        start_ns = max(compute_prefix_ns[collective.launch_index], link_free_ns)
-        end_ns = start_ns + collective.link_ns
-        if collective.first_wait_index is not None:
-            end_ns = max(start_ns, min(end_ns, compute_prefix_ns[collective.first_wait_index]))
+    for snode in graph.order:
+        if snode in excluded_snodes or not graph.is_link_collective(snode):
+            continue
+        start_ns = max(compute_prefix_ns[graph.original_index_by_node[snode]], link_free_ns)
+        end_ns = start_ns + cost(snode)
+        waits = graph.waits_of(snode)
+        if waits:
+            first_wait_ns = compute_prefix_ns[graph.original_index_by_node[waits[0]]]
+            end_ns = max(start_ns, min(end_ns, first_wait_ns))
         busy_spans.append((start_ns, end_ns))
         link_free_ns = end_ns
     return busy_spans
-
-
-def link_busy_spans_ns(
-    graph: SnodeGraph,
-    cost: CostView,
-    compute_prefix_ns: Sequence[float],
-    *,
-    excluded_snodes: Collection[BaseSchedulerNode] = (),
-) -> list[tuple[float, float]]:
-    """``busy_spans_ns`` of every link collective in ``graph`` other than ``excluded_snodes``, at its profiled time."""
-    collectives = []
-    for snode in graph.order:
-        if snode in excluded_snodes or link_collective_node(snode) is None:
-            continue
-        waits = graph.waits_of(snode)
-        first_wait_index = graph.original_index_by_node[waits[0]] if waits else None
-        collectives.append(LinkCollective(graph.original_index_by_node[snode], cost(snode), first_wait_index))
-    return busy_spans_ns(collectives, compute_prefix_ns)
 
 
 def free_time_axis(
@@ -105,7 +81,7 @@ def free_time_axis(
 
     A span collapses to a point on the free axis; as a blocked window it ends the
     gap a transfer hides in, since on one stream the collective waits for it.
-    ``busy_spans`` must be sorted and disjoint, as ``busy_spans_ns`` returns them.
+    ``busy_spans`` must be sorted and disjoint, as ``link_busy_spans_ns`` returns them.
     """
     span_starts = [start_ns for start_ns, _ in busy_spans]
     busy_ns_before_span = [0.0]
