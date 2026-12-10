@@ -467,7 +467,8 @@ def test_offload_cache_reuse_across_processes(tmp_path: Path, sidecar_failure: s
         ), f"rebuild failed\nstdout:\n{rebuild_result.stdout}\nstderr:\n{rebuild_result.stderr}"
         rebuild_report = json.loads(rebuild_report_path.read_text())
         assert rebuild_report["resident_bytes"] == cold_run_report["resident_bytes"]
-        assert rebuild_report["fx_graph_cache_hits"] == 0
+        # A compile reloads the artifact it saved, one hit per miss; a warm entry would add a hit without a miss.
+        assert rebuild_report["fx_graph_cache_hits"] == rebuild_report["fx_graph_cache_misses"]
         assert rebuild_report["autograd_cache_hits"] == 0
         assert rebuild_report["fx_graph_cache_misses"] > 0
         rebuilt_sidecar = ast.literal_eval(sidecars[0].read_text())
