@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import torch.fx as fx
 
-from ...eager_utils import is_eager_h2d_load, traced_tensor
+from ... import eager_utils
+from ...eager_utils import traced_tensor
 from ...transfer_overlap import EagerGraph
 
 
@@ -26,7 +27,7 @@ class EagerH2dLoadGraph(EagerGraph):
     """``EagerGraph`` plus what ``H2dLoadReorder`` asks about the loads in it."""
 
     def h2d_loads(self) -> list[fx.Node]:
-        return [node for node in self.order if is_eager_h2d_load(node) and traced_tensor(node) is not None]
+        return [node for node in self.order if eager_utils.is_h2d_load(node) and traced_tensor(node) is not None]
 
     def moving_nodes_of(self, load: fx.Node) -> list[fx.Node]:
         return [load]

@@ -40,25 +40,25 @@ def traced_tensor(node: fx.Node) -> torch.Tensor | None:
     return value if isinstance(value, torch.Tensor) else None
 
 
-def is_eager_h2d_load(node: fx.Node) -> bool:
+def is_h2d_load(node: fx.Node) -> bool:
     # Deferred like snode_utils.is_h2d_load: weight_offload imports the overlap core, which imports this.
     from .weight_offload.runtime.h2d_op import H2D_LOAD
 
     return node.op == "call_function" and node.target is H2D_LOAD
 
 
-def eager_link_collective_op(node: fx.Node) -> torch._ops.OpOverload | None:
+def link_collective_op(node: fx.Node) -> torch._ops.OpOverload | None:
     """The collective in ``LINK_COLLECTIVE_OPS`` this FX node calls, as Dynamo (overload packet) or AOT traced it."""
     op = _called_op(node)
     return op if op is not None and op in LINK_COLLECTIVE_OPS else None
 
 
-def issues_eager_comm(node: fx.Node) -> bool:
+def issues_comm(node: fx.Node) -> bool:
     """``snode_utils.issues_comm`` for FX: True if this node talks to peer GPUs, through NCCL or a copy-engine gather."""
     op = _called_op(node)
     return issues_nccl(node) or (op is not None and op in ce_ag_ops())
 
 
-def is_eager_compute(node: fx.Node) -> bool:
+def is_compute(node: fx.Node) -> bool:
     """True if this node's runtime is compute a transfer can hide behind; ``snode_utils.is_compute`` for FX."""
-    return node.target is not WAIT_TENSOR and not is_eager_h2d_load(node) and not issues_fx_collective(node)
+    return node.target is not WAIT_TENSOR and not is_h2d_load(node) and not issues_fx_collective(node)
