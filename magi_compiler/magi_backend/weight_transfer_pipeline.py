@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Whole-graph weight rewrites ahead of the graph split, and the scheduler passes they need.
+"""Whole-graph weight rewrites ahead of the graph split, and the passes that place them.
 
 FSDP lowers weight redistributes to explicit gathers; graph weight offload binds
 weights to host slots and splices in ``magi::h2d_load``.  Either way the
-transfers are then placed behind compute by Inductor reorder passes.
+transfers are then placed behind compute on each split piece, when the backend
+compiles it: by Inductor reorder passes, or by ``FxH2dLoadReorder`` under eager.
 """
 
 from __future__ import annotations
@@ -270,7 +271,8 @@ class WeightTransferPipeline:
     def rewrite_graph_and_build_scheduler_passes(
         self, graph: fx.GraphModule, example_inputs, *, default_passes: list | None
     ) -> list | None:
-        """Rewrite ``graph`` in place; return its scheduler passes, or None to leave Inductor's own."""
+        """Rewrite ``graph`` in place; return the passes the backend runs on each split piece, or None to leave
+        Inductor's own.  Inductor's scheduler runs them on its nodes; ``EagerAdaptor`` on the FX piece."""
         if self._lowers_weight_gathers:
             lower_prim_redistribute_to_collectives(graph)
         if self._fsdp_config.enable_overlap:
@@ -280,30 +282,37 @@ class WeightTransferPipeline:
                 self._fsdp_config.bucket_mode,
             )
         h2d_loads_inserted = self._rewrite_weight_transfers(graph=graph, example_inputs=example_inputs)
-        passes = build_transfer_overlap_passes(
-            fsdp_config=self._fsdp_config,
-            offload_config=self._offload_config,
-            transfer_link_sharing=self._transfer_link_sharing,
-            loads_inserted=h2d_loads_inserted,
-            default_passes=default_passes,
-        )
+        if self._backend == "eager":
+            passes = self._build_eager_graph_passes(loads_inserted=h2d_loads_inserted)
+        else:
+            passes = build_transfer_overlap_passes(
+                fsdp_config=self._fsdp_config,
+                offload_config=self._offload_config,
+                transfer_link_sharing=self._transfer_link_sharing,
+                loads_inserted=h2d_loads_inserted,
+                default_passes=default_passes,
+            )
+            if passes is not None:
+                _allow_reorder_without_process_group()
         if self._offload_config.graph_weight_offload:
             # The compilation interpreter runs next and must not read storage-free weights.
             _make_weights_without_h2d_load_resident(example_inputs)
-        if passes is not None:
-            _allow_reorder_without_process_group()
-            if self._backend == "eager":
-                self._route_collectives_in_fx(graph)
         return passes
 
-    @functools.cached_property
-    def _link_sharing(self) -> LinkSharing:
-        return _resolve_link_sharing(self._transfer_link_sharing)
-
-    def _route_collectives_in_fx(self, graph: fx.GraphModule) -> None:
-        # Inductor routes them at codegen (RouteCollectivesToLinkStream); eager runs this FX graph as is.
-        if self._link_sharing.collectives_take_turns:
-            route_collectives_to_link_stream_in_fx(graph, self._link_sharing)
+    def _build_eager_graph_passes(self, *, loads_inserted: bool) -> list | None:
+        """``build_transfer_overlap_passes`` for the eager backend: what it places, on the FX piece."""
+        any_rank_inserted_loads = _any_rank_inserted_loads(offload_config=self._offload_config, loads_inserted=loads_inserted)
+        if not (self._fsdp_config.enable_overlap or any_rank_inserted_loads):
+            return None
+        link_sharing = _resolve_link_sharing(self._transfer_link_sharing)
+        passes: list = []
+        if any_rank_inserted_loads:
+            reorder = _h2d_load_reorder(offload_config=self._offload_config, link_sharing=link_sharing)
+            passes.append(FxH2dLoadReorder(reorder, sync_across_ranks=self.compiles_in_rank_lockstep))
+        if link_sharing.collectives_take_turns:
+            # Inductor routes them at codegen (RouteCollectivesToLinkStream); eager retargets the FX nodes.
+            passes.append(functools.partial(route_collectives_to_link_stream_in_fx, link_sharing=link_sharing))
+        return passes
 
     def _rewrite_weight_transfers(self, graph: fx.GraphModule, example_inputs) -> bool:
         """Rewrite copy-engine gathers or host-offload transfers; return True when H2D loads were inserted."""
@@ -324,17 +333,28 @@ class WeightTransferPipeline:
         if bound_weight_count == 0:
             return False
         insert_h2d_loads(graph)
-        if self._backend == "eager":
-            self._hoist_loads_in_fx(graph)
         return True
 
-    def _hoist_loads_in_fx(self, graph: fx.GraphModule) -> None:
-        # Inductor runs H2dLoadReorder in its scheduler; eager runs this FX graph as is, so the pass runs on it here.
-        load_graph = FxLoadGraph(graph)
-        if not load_graph.h2d_loads():
-            return
-        reorder = _h2d_load_reorder(offload_config=self._offload_config, link_sharing=self._link_sharing)
-        estimator = FxProfilingRuntimeEstimator(
-            sync_across_ranks=self.compiles_in_rank_lockstep, link_bandwidth_bytes_per_ns=reorder.bandwidth_bytes_per_ns
+
+class FxH2dLoadReorder:
+    """``SnodeCostProfile`` then ``H2dLoadReorder`` on an FX piece, as Inductor runs them on the piece's snodes.
+
+    One instance serves every piece of a graph, so an op the pieces share is profiled once.
+    """
+
+    def __init__(self, reorder: H2dLoadReorder, *, sync_across_ranks: bool) -> None:
+        self._reorder = reorder
+        self._sync_across_ranks = sync_across_ranks
+        self._estimator = FxProfilingRuntimeEstimator(
+            sync_across_ranks=sync_across_ranks, link_bandwidth_bytes_per_ns=reorder.bandwidth_bytes_per_ns
         )
-        reorder.run(load_graph, FxCostView(estimator.runtime_ns_by_node(load_graph.order)))
+
+    def __call__(self, graph: fx.GraphModule) -> None:
+        load_graph = FxLoadGraph(graph)
+        has_loads = bool(load_graph.h2d_loads())
+        # In lockstep a rank profiles every piece, loads or not: the other ranks wait for it at each collective.
+        if not (has_loads or self._sync_across_ranks):
+            return
+        runtime_ns_by_node = self._estimator.runtime_ns_by_node(load_graph.order)
+        if has_loads:
+            self._reorder.run(load_graph, FxCostView(runtime_ns_by_node))

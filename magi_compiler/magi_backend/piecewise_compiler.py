@@ -538,6 +538,11 @@ class InductorStandaloneAdaptor(CompilerInterface):
         return compiled_graph_wrapper
 
 
+EAGER_GRAPH_PASSES_KEY = "magi_eager_graph_passes"
+"""``inductor_compile_config`` key of the ``fx.GraphModule -> None`` passes ``EagerAdaptor`` runs on each
+piece, where Inductor's scheduler runs ``reorder_for_compute_comm_overlap_passes`` on its nodes."""
+
+
 class EagerAdaptor(CompilerInterface):
     name = "eager"
 
@@ -551,6 +556,10 @@ class EagerAdaptor(CompilerInterface):
         key: str | None = None,
     ) -> tuple[Callable | None, CacheHandle | None]:
         compilation_counter.num_eager_compiles += 1
+        # Every runtime shape runs this same graph, so its passes run once, on the general-shape compile.
+        if runtime_shape is None:
+            for graph_pass in (inductor_compile_config or {}).get(EAGER_GRAPH_PASSES_KEY, ()):
+                graph_pass(graph)
         # we don't need to compile the graph, just return the graph itself.
         # It does not support caching, return None for the handle.
         return graph, None

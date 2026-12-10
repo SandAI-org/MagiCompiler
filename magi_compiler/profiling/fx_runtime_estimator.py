@@ -68,31 +68,34 @@ class FxProfilingRuntimeEstimator:
         self._sync_across_ranks = sync_across_ranks
         self._link_bandwidth_bytes_per_ns = max(1e-6, link_bandwidth_bytes_per_ns)
         self._unmeasured_ops: list[str] = []
+        self._ns_by_key: dict = {}  # across calls: graph pieces share most of their ops
 
     def runtime_ns_by_node(self, nodes: list[fx.Node]) -> dict[fx.Node, float]:
         key_by_node = {node: _op_key(node) for node in nodes if _is_priced(node)}
-        node_by_key = {}
+        new_node_by_key = {}
         for node, key in key_by_node.items():
-            node_by_key.setdefault(key, node)
+            if key not in self._ns_by_key:
+                new_node_by_key.setdefault(key, node)
         local_nodes, nccl_nodes = {}, {}
-        for key, node in node_by_key.items():
+        for key, node in new_node_by_key.items():
             if _issues_nccl(node):
                 nccl_nodes[key] = node
             else:
                 local_nodes[key] = node
 
-        ns_by_key = {key: self._measure_locally(node) for key, node in local_nodes.items()}
-        ns_by_key.update(self._price_nccl_ops(nccl_nodes))
+        self._unmeasured_ops = []
+        self._ns_by_key.update({key: self._measure_locally(node) for key, node in local_nodes.items()})
+        self._ns_by_key.update(self._price_nccl_ops(nccl_nodes))
         magi_logger.info(
-            "fx profiling: %d op node(s), %d distinct op(s), %d issuing NCCL (%s); %d unmeasured, priced 0: %s",
+            "fx profiling: %d op node(s), %d new distinct op(s), %d issuing NCCL (%s); %d unmeasured, priced 0: %s",
             len(key_by_node),
-            len(node_by_key),
+            len(new_node_by_key),
             len(nccl_nodes),
             "measured in rank lockstep" if self._sync_across_ranks else "priced without replay",
             len(self._unmeasured_ops),
             ", ".join(self._unmeasured_ops[:8]),
         )
-        return {node: ns_by_key[key] for node, key in key_by_node.items()}
+        return {node: self._ns_by_key[key] for node, key in key_by_node.items()}
 
     def _measure_locally(self, node: fx.Node) -> float:
         try:
