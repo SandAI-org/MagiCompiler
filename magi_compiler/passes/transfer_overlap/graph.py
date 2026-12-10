@@ -62,11 +62,11 @@ class TransferGraph(Protocol):
     def earliest_legal_index(self, moving_nodes) -> int:
         """First index after every producer the moving nodes read, outside themselves."""
 
-    def last_user_index(self, moving_nodes, waits) -> int:
-        """The last node still reading what the moving nodes or their waits produce."""
+    def free_after_index(self, moving_nodes, waits) -> int:
+        """The last node still reading what the moving nodes or their waits produce: their buffer frees after it."""
 
     # -- writing the order: apply the placement --------------------------------
-    def is_topological_order(self, new_order: list) -> bool:
+    def is_dependency_safe(self, new_order: list) -> bool:
         """Whether every producer still precedes its readers in ``new_order``."""
 
     def commit_order(self, new_order: list) -> None:
@@ -162,7 +162,7 @@ class SnodeGraph:
                 earliest_index = max(earliest_index, self.original_index_by_node.get(producer, 0) + 1)
         return earliest_index
 
-    def is_topological_order(self, new_order: list[BaseSchedulerNode]) -> bool:
+    def is_dependency_safe(self, new_order: list[BaseSchedulerNode]) -> bool:
         """Whether every real producer still precedes its readers in ``new_order``."""
         new_index_by_node = {node: index for index, node in enumerate(new_order)}
         for node in new_order:
@@ -210,7 +210,7 @@ class SnodeGraph:
                     pending_buffer_names.extend(user.get_buffer_names())
         return classified_users
 
-    def last_user_index(self, moving_nodes: list[BaseSchedulerNode], waits: list[BaseSchedulerNode]) -> int:
+    def free_after_index(self, moving_nodes: list[BaseSchedulerNode], waits: list[BaseSchedulerNode]) -> int:
         """The last snode still reading what the moving nodes or their waits produce."""
         last_index = max(self.original_index_by_node[w] for w in waits)
         moving_node_set = set(moving_nodes)
@@ -252,7 +252,7 @@ class EagerGraph:
         ]
         return max([self._first_op_index, *after_producers])
 
-    def last_user_index(self, moving_nodes: list[fx.Node], waits: list[fx.Node]) -> int:
+    def free_after_index(self, moving_nodes: list[fx.Node], waits: list[fx.Node]) -> int:
         """The last node reading what the head moving node produces, through every view of its storage.
 
         ``waits`` goes unused: the waits read the head, so this walk already reaches them.
@@ -272,7 +272,7 @@ class EagerGraph:
                     pending.append(user)
         return last_index
 
-    def is_topological_order(self, new_order: list[fx.Node]) -> bool:
+    def is_dependency_safe(self, new_order: list[fx.Node]) -> bool:
         index_by_node = {node: index for index, node in enumerate(new_order)}
         return all(index_by_node[arg] < index_by_node[node] for node in new_order for arg in node.all_input_nodes)
 

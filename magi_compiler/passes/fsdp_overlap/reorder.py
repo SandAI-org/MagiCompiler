@@ -136,7 +136,7 @@ class FsdpOverlapReorder(OverlapPass):
                     anchor=launch,
                     moving_nodes=tuple(moving_nodes),
                     earliest_launch_index=earliest_launch_index,
-                    deadline_index=original_index_by_node[launch] + 1,
+                    ready_by_index=original_index_by_node[launch] + 1,
                     required_overlap_ns=transfer_duration_ns * self.comm_overlap_window_scale
                     + self.comm_overlap_window_margin_ns,
                 )

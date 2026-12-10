@@ -166,19 +166,19 @@ def test_a_collective_occupies_the_link_only_until_compute_stalls_on_its_wait():
     assert link_busy_spans_ns(graph, cost, cost.compute_prefix_ns(order), excluded_snodes={order[5]}) == [(1e6, 1.4e6)]
 
 
-def _task(name, *, deadline_index, required_overlap_ns, earliest_launch_index=0):
+def _task(name, *, ready_by_index, required_overlap_ns, earliest_launch_index=0):
     return TransferTask(
         anchor=FakeSnode(name, _Compute()),
         moving_nodes=(),
         earliest_launch_index=earliest_launch_index,
-        deadline_index=deadline_index,
+        ready_by_index=ready_by_index,
         required_overlap_ns=required_overlap_ns,
-        last_user_index=deadline_index,
+        free_after_index=ready_by_index,
     )
 
 
 def test_a_transfer_finishes_before_a_blocked_window_rather_than_straddling_it():
-    task = _task("ld", deadline_index=4, required_overlap_ns=100.0)
+    task = _task("ld", ready_by_index=4, required_overlap_ns=100.0)
     prefix_ns = [0.0, 700.0, 850.0, 960.0, 1000.0]
     original_index_by_node = {task.anchor: 3}
 
@@ -193,7 +193,7 @@ def test_a_transfer_finishes_before_a_blocked_window_rather_than_straddling_it()
 
 
 def test_a_transfer_released_inside_a_blocked_window_starts_after_it():
-    task = _task("ld", deadline_index=4, required_overlap_ns=100.0, earliest_launch_index=2)
+    task = _task("ld", ready_by_index=4, required_overlap_ns=100.0, earliest_launch_index=2)
     prefix_ns = [0.0, 700.0, 920.0, 960.0, 1000.0]
 
     result = schedule_transfers_alap([task], prefix_ns, {task.anchor: 3}, float("inf"), blocked_windows_ns=[(900.0, 950.0)])
@@ -301,8 +301,8 @@ def test_a_load_longer_than_every_gap_starts_in_the_attention_gap_and_runs_into_
 def test_loads_longer_than_every_gap_each_run_into_one_window_without_pushing_the_rest_back():
     """Windows every 18 ns leave 18 ns gaps; each 30 ns load hides 18 ns and exposes 12 ns.
     The overrun holds back one collective and does not cascade into the next load."""
-    early = _task("early", deadline_index=10, required_overlap_ns=30.0)
-    late = _task("late", deadline_index=20, required_overlap_ns=30.0)
+    early = _task("early", ready_by_index=10, required_overlap_ns=30.0)
+    late = _task("late", ready_by_index=20, required_overlap_ns=30.0)
     prefix_ns = [10.0 * index for index in range(21)]
     windows_ns = [(18.0 * index, 18.0 * index) for index in range(1, 12)]
 
@@ -320,7 +320,7 @@ def test_loads_longer_than_every_gap_each_run_into_one_window_without_pushing_th
 def _hoist_bound_result(axis_end_ns):
     """A 40 ns load due at 200: gaps of 120, 30, 30 and 10 ns lie before it, split by windows at 120, 150, 180, 190.
     Only the first gap hides it whole, 80 ns of compute before the next-best one."""
-    task = _task("ld", deadline_index=20, required_overlap_ns=40.0)
+    task = _task("ld", ready_by_index=20, required_overlap_ns=40.0)
     prefix_ns = [10.0 * index for index in range(int(axis_end_ns // 10) + 1)]
     windows_ns = [(120.0, 120.0), (150.0, 150.0), (180.0, 180.0), (190.0, 190.0)]
     result = schedule_transfers_alap([task], prefix_ns, {task.anchor: 19}, float("inf"), blocked_windows_ns=windows_ns)
@@ -362,7 +362,7 @@ def _place_gather_across_an_all_to_all(link_sharing: LinkSharing) -> int:
     ]
     gather = order[6]
     task = TransferTask(
-        anchor=gather, moving_nodes=(gather,), earliest_launch_index=0, deadline_index=7, required_overlap_ns=1e6
+        anchor=gather, moving_nodes=(gather,), earliest_launch_index=0, ready_by_index=7, required_overlap_ns=1e6
     )
     reorder = FsdpOverlapReorder(comm_overlap_window_margin_ns=0.0, runtime_ns_fn=_runtime_ns, link_sharing=link_sharing)
     graph = SnodeGraph(order)
