@@ -164,14 +164,11 @@ def build_transfer_overlap_passes(
     return passes
 
 
-def _h2d_bandwidth_bytes_per_ns(offload_config: OffloadConfig) -> float:
-    return get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(offload_config.offload_h2d_bandwidth_gbps)
-
-
 def _h2d_load_reorder(*, offload_config: OffloadConfig, link_sharing: LinkSharing, runtime_ns_fn=None) -> H2dLoadReorder:
     """The one load placement both backends run: Inductor on its scheduler nodes, eager on its FX graph."""
+    store = get_global_host_weight_store()
     return H2dLoadReorder(
-        bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(offload_config),
+        bandwidth_bytes_per_ns=store.h2d_bandwidth_bytes_per_ns(offload_config.offload_h2d_bandwidth_gbps),
         weight_budget_bytes=_mib_to_bytes(offload_config.offload_max_device_weight_mib),
         runtime_ns_fn=runtime_ns_fn,
         share_link_with_collectives=link_sharing.loads_take_turns_with_collectives,
@@ -335,9 +332,8 @@ class WeightTransferPipeline:
         load_graph = FxLoadGraph(graph)
         if not load_graph.h2d_loads():
             return
+        reorder = _h2d_load_reorder(offload_config=self._offload_config, link_sharing=self._link_sharing)
         estimator = FxProfilingRuntimeEstimator(
-            sync_across_ranks=self.compiles_in_rank_lockstep,
-            link_bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(self._offload_config),
+            sync_across_ranks=self.compiles_in_rank_lockstep, link_bandwidth_bytes_per_ns=reorder.bandwidth_bytes_per_ns
         )
-        cost = FxCostView(estimator.runtime_ns_by_node(load_graph.order))
-        _h2d_load_reorder(offload_config=self._offload_config, link_sharing=self._link_sharing).run(load_graph, cost)
+        reorder.run(load_graph, FxCostView(estimator.runtime_ns_by_node(load_graph.order)))
