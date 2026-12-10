@@ -14,7 +14,7 @@
 
 """Price an eager FX piece once before ``H2dLoadReorder``, as ``snode_cost`` prices Inductor's snodes.
 
-``FxCostProfile`` fills a shared ``FxCostTable`` keyed by FX nodes.  Waits and
+``EagerCostProfile`` fills a shared ``EagerCostTable`` keyed by FX nodes.  Waits and
 loads take no time here; ``H2dLoadReorder`` prices loads from bytes and bandwidth.
 """
 
@@ -24,13 +24,13 @@ from typing import Mapping
 
 import torch.fx as fx
 
-from magi_compiler.profiling import FxProfilingRuntimeEstimator
+from magi_compiler.profiling import EagerProfilingRuntimeEstimator
 
-from .fx_utils import is_fx_h2d_load
+from .eager_utils import is_eager_h2d_load
 from .transfer_overlap import rank_sync
 
 
-class FxCostTable:
+class EagerCostTable:
     """Callable FX-node-to-nanoseconds table; a node without an entry costs 0."""
 
     def __init__(self) -> None:
@@ -46,10 +46,10 @@ class FxCostTable:
         return self._runtime_ns_by_node.get(node, 0.0)
 
 
-class FxCostProfile:
+class EagerCostProfile:
     """Pass that measures an FX piece and never reorders.  Install it first."""
 
-    def __init__(self, table: FxCostTable, estimator: FxProfilingRuntimeEstimator) -> None:
+    def __init__(self, table: EagerCostTable, estimator: EagerProfilingRuntimeEstimator) -> None:
         self.table = table
         self.estimator = estimator
 
@@ -66,7 +66,7 @@ class FxCostProfile:
         ``SnodeCostProfile``: a rank without loads here still joins the
         lockstep measurement if any peer has them.
         """
-        needs_local_profile = any(is_fx_h2d_load(node) for node in graph.graph.nodes)
+        needs_local_profile = any(is_eager_h2d_load(node) for node in graph.graph.nodes)
         if self.estimator.sync_across_ranks:
             return rank_sync.any_rank_has_flag(needs_local_profile)
         return needs_local_profile

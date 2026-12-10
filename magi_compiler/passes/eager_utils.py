@@ -19,7 +19,7 @@ from __future__ import annotations
 import torch
 import torch.fx as fx
 
-from magi_compiler.profiling.fx_runtime_estimator import issues_fx_collective
+from magi_compiler.profiling.eager_runtime_estimator import issues_fx_collective
 
 from .snode_utils import LINK_COLLECTIVE_OPS
 
@@ -31,14 +31,14 @@ def traced_tensor(node: fx.Node) -> torch.Tensor | None:
     return value if isinstance(value, torch.Tensor) else None
 
 
-def is_fx_h2d_load(node: fx.Node) -> bool:
+def is_eager_h2d_load(node: fx.Node) -> bool:
     # Deferred like snode_utils.is_h2d_load: weight_offload imports the overlap core, which imports this.
     from .weight_offload.runtime.h2d_op import H2D_LOAD
 
     return node.op == "call_function" and node.target is H2D_LOAD
 
 
-def fx_link_collective_op(node: fx.Node) -> torch._ops.OpOverload | None:
+def eager_link_collective_op(node: fx.Node) -> torch._ops.OpOverload | None:
     """The collective in ``LINK_COLLECTIVE_OPS`` this FX node calls, as Dynamo (overload packet) or AOT traced it."""
     if node.op != "call_function":
         return None
@@ -46,6 +46,6 @@ def fx_link_collective_op(node: fx.Node) -> torch._ops.OpOverload | None:
     return target if target in LINK_COLLECTIVE_OPS else None
 
 
-def is_fx_compute(node: fx.Node) -> bool:
+def is_eager_compute(node: fx.Node) -> bool:
     """True if this node's runtime is compute a transfer can hide behind; ``snode_utils.is_compute`` for FX."""
-    return node.target is not WAIT_TENSOR and not is_fx_h2d_load(node) and not issues_fx_collective(node)
+    return node.target is not WAIT_TENSOR and not is_eager_h2d_load(node) and not issues_fx_collective(node)

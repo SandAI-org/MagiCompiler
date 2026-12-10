@@ -21,7 +21,7 @@ collectives on the comm stream; they are advisory, and the passes exist to
 cross them (see ``SnodeGraph.earliest_legal_index``).
 
 ``TransferGraph`` is what ``OverlapPass.run`` asks: ``SnodeGraph`` answers it for
-Inductor's scheduler nodes, ``FxGraph`` for an eager FX piece Inductor never lowers.
+Inductor's scheduler nodes, ``EagerGraph`` for an eager FX piece Inductor never lowers.
 """
 
 from __future__ import annotations
@@ -37,9 +37,9 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from magi_compiler.utils import magi_logger
 
-from ..fx_utils import WAIT_TENSOR, fx_link_collective_op, traced_tensor
+from ..eager_utils import WAIT_TENSOR, eager_link_collective_op, traced_tensor
 from ..snode_utils import is_multi_output, issues_comm, link_collective_node
-from .cost import CostView, FxCostView
+from .cost import CostView, EagerCostView
 
 UserClassifier = Callable[[BaseSchedulerNode], "tuple[str | None, bool]"]
 
@@ -224,10 +224,10 @@ class SnodeGraph:
         return rebuild_node_order(self.order, self.original_index_by_node, tasks, launch_index_by_anchor)
 
 
-class FxGraph:
+class EagerGraph:
     """``SnodeGraph`` for an eager FX piece; committing an order relinks its nodes and recompiles it."""
 
-    cost_view_type = FxCostView  # how ``OverlapPass`` prices these nodes
+    cost_view_type = EagerCostView  # how ``OverlapPass`` prices these nodes
 
     def __init__(self, graph_module: fx.GraphModule) -> None:
         self.graph_module = graph_module
@@ -242,7 +242,7 @@ class FxGraph:
         return sorted(waits, key=self.original_index_by_node.__getitem__)
 
     def is_link_collective(self, node: fx.Node) -> bool:
-        return fx_link_collective_op(node) is not None
+        return eager_link_collective_op(node) is not None
 
     def earliest_legal_index(self, moving_nodes: list[fx.Node]) -> int:
         members = set(moving_nodes)

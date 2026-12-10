@@ -32,6 +32,7 @@ import torch.fx as fx
 from torch.distributed.tensor import DTensor
 
 from magi_compiler.config import CudaGraphMode, FSDPConfig, OffloadConfig
+from magi_compiler.passes.eager_cost import EagerCostProfile, EagerCostTable
 from magi_compiler.passes.fsdp_overlap import (
     FsdpAutoBucket,
     FsdpOverlapReorder,
@@ -39,7 +40,6 @@ from magi_compiler.passes.fsdp_overlap import (
     lower_prim_redistribute_to_collectives,
     rewrite_weight_ag_to_copy_engine,
 )
-from magi_compiler.passes.fx_cost import FxCostProfile, FxCostTable
 from magi_compiler.passes.snode_cost import SnodeCostProfile, SnodeCostTable
 from magi_compiler.passes.transfer_overlap import LinkSharing, rank_sync
 from magi_compiler.passes.weight_offload import (
@@ -50,9 +50,8 @@ from magi_compiler.passes.weight_offload import (
     bind_host_slots_to_graph,
     get_global_host_weight_store,
     insert_h2d_loads,
-    route_collectives_to_link_stream_in_fx,
 )
-from magi_compiler.profiling import FxProfilingRuntimeEstimator, ProfilingRuntimeEstimator
+from magi_compiler.profiling import EagerProfilingRuntimeEstimator, ProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.device import has_active_nvlink
 
@@ -161,6 +160,34 @@ def build_transfer_overlap_passes(
         passes.append(_h2d_load_reorder(offload_config=offload_config, link_sharing=link_sharing, runtime_ns_fn=costs))
     if link_sharing.collectives_take_turns:
         # After every placement: it rewrites only the kernel name the wrapper emits.
+        passes.append(RouteCollectivesToLinkStream(link_sharing))
+    return passes
+
+
+def build_eager_transfer_overlap_passes(
+    *, fsdp_config: FSDPConfig, offload_config: OffloadConfig, transfer_link_sharing: str, loads_inserted: bool
+) -> list | None:
+    """``build_transfer_overlap_passes`` for the eager backend: the passes ``EagerAdaptor`` runs on each FX piece.
+
+    ``EagerCostProfile`` runs first and fills the cost table ``H2dLoadReorder`` reads.
+    FSDP's reorders run under Inductor only.
+    """
+    any_rank_inserted_loads = _any_rank_inserted_loads(offload_config=offload_config, loads_inserted=loads_inserted)
+    if not (fsdp_config.enable_overlap or any_rank_inserted_loads):
+        return None
+
+    link_sharing = _resolve_link_sharing(transfer_link_sharing)
+    passes: list = []
+    if any_rank_inserted_loads:
+        costs = EagerCostTable()
+        reorder = _h2d_load_reorder(offload_config=offload_config, link_sharing=link_sharing, runtime_ns_fn=costs)
+        # One estimator for every piece of the graph, so an op the pieces share is profiled once.
+        estimator = EagerProfilingRuntimeEstimator(
+            sync_across_ranks=_compiles_in_rank_lockstep(fsdp_config=fsdp_config, offload_config=offload_config),
+            link_bandwidth_bytes_per_ns=reorder.bandwidth_bytes_per_ns,
+        )
+        passes += [EagerCostProfile(costs, estimator), reorder]
+    if link_sharing.collectives_take_turns:
         passes.append(RouteCollectivesToLinkStream(link_sharing))
     return passes
 
@@ -283,7 +310,12 @@ class WeightTransferPipeline:
             )
         h2d_loads_inserted = self._rewrite_weight_transfers(graph=graph, example_inputs=example_inputs)
         if self._backend == "eager":
-            passes = self._build_eager_graph_passes(loads_inserted=h2d_loads_inserted)
+            passes = build_eager_transfer_overlap_passes(
+                fsdp_config=self._fsdp_config,
+                offload_config=self._offload_config,
+                transfer_link_sharing=self._transfer_link_sharing,
+                loads_inserted=h2d_loads_inserted,
+            )
         else:
             passes = build_transfer_overlap_passes(
                 fsdp_config=self._fsdp_config,
@@ -297,26 +329,6 @@ class WeightTransferPipeline:
         if self._offload_config.graph_weight_offload:
             # The compilation interpreter runs next and must not read storage-free weights.
             _make_weights_without_h2d_load_resident(example_inputs)
-        return passes
-
-    def _build_eager_graph_passes(self, *, loads_inserted: bool) -> list | None:
-        """``build_transfer_overlap_passes`` for the eager backend: what it places, on the FX piece."""
-        any_rank_inserted_loads = _any_rank_inserted_loads(offload_config=self._offload_config, loads_inserted=loads_inserted)
-        if not (self._fsdp_config.enable_overlap or any_rank_inserted_loads):
-            return None
-        link_sharing = _resolve_link_sharing(self._transfer_link_sharing)
-        passes: list = []
-        if any_rank_inserted_loads:
-            costs = FxCostTable()
-            reorder = _h2d_load_reorder(offload_config=self._offload_config, link_sharing=link_sharing, runtime_ns_fn=costs)
-            # One estimator for every piece of the graph, so an op the pieces share is profiled once.
-            estimator = FxProfilingRuntimeEstimator(
-                sync_across_ranks=self.compiles_in_rank_lockstep, link_bandwidth_bytes_per_ns=reorder.bandwidth_bytes_per_ns
-            )
-            passes += [FxCostProfile(costs, estimator), reorder]
-        if link_sharing.collectives_take_turns:
-            # Inductor routes them at codegen (RouteCollectivesToLinkStream); eager retargets the FX nodes.
-            passes.append(functools.partial(route_collectives_to_link_stream_in_fx, link_sharing=link_sharing))
         return passes
 
     def _rewrite_weight_transfers(self, graph: fx.GraphModule, example_inputs) -> bool:

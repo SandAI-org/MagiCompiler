@@ -46,7 +46,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 
 from magi_compiler.utils import magi_logger
 
-from ...fx_utils import is_fx_h2d_load
+from ...eager_utils import is_eager_h2d_load
 from ...snode_utils import is_h2d_load
 from ...transfer_overlap import (
     DEFAULT_WINDOW_MARGIN_NS,
@@ -63,7 +63,7 @@ from ...transfer_overlap import (
     unhoisted_index,
     weight_storage_peak_bytes,
 )
-from .fx_load_graph import FxLoadGraph
+from .h2d_eager import EagerLoadGraph
 from .h2d_snode import SnodeLoadGraph
 
 _MAX_BUDGET_SPLIT_ROUNDS = 5
@@ -77,7 +77,7 @@ _MAX_DENSITY_BRACKET_HALVINGS = 32
 
 
 class H2dLoadGraph(TransferGraph, Protocol):
-    """A ``TransferGraph`` and the loads in it: ``SnodeLoadGraph`` under Inductor, ``FxLoadGraph`` under eager."""
+    """A ``TransferGraph`` and the loads in it: ``SnodeLoadGraph`` under Inductor, ``EagerLoadGraph`` under eager."""
 
     def h2d_loads(self) -> list:
         """Every ``magi::h2d_load`` in program order."""
@@ -132,7 +132,7 @@ def _unhoisted_inflight_peak_bytes(tasks) -> int:
 
 
 def _is_h2d_load_node(node: BaseSchedulerNode | fx.Node) -> bool:
-    return is_fx_h2d_load(node) if isinstance(node, fx.Node) else is_h2d_load(node)
+    return is_eager_h2d_load(node) if isinstance(node, fx.Node) else is_h2d_load(node)
 
 
 def _link_transfer_bytes(tasks, resident_anchors) -> int:
@@ -147,8 +147,8 @@ class H2dLoadReorder(OverlapPass):
 
     log_prefix = "h2d load reorder"
     call_state_type = H2dLoadCallState
-    graph_type = SnodeLoadGraph
-    fx_graph_type = FxLoadGraph
+    inductor_graph_type = SnodeLoadGraph
+    eager_graph_type = EagerLoadGraph
 
     def __init__(
         self,

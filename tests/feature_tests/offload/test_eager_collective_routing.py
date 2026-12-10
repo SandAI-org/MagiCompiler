@@ -18,7 +18,7 @@ import torch
 import torch.fx as fx
 
 from magi_compiler.passes.transfer_overlap import LinkSharing
-from magi_compiler.passes.weight_offload import route_collectives_to_link_stream_in_fx
+from magi_compiler.passes.weight_offload import RouteCollectivesToLinkStream
 
 _FUNCOL = torch.ops._c10d_functional
 
@@ -35,7 +35,7 @@ def _all_to_all_graph() -> fx.GraphModule:
 
 def test_all_to_alls_queue_on_the_pcie_link_stream_and_waits_stay():
     graph_module = _all_to_all_graph()
-    route_collectives_to_link_stream_in_fx(graph_module, LinkSharing.PCIE)
+    RouteCollectivesToLinkStream(LinkSharing.PCIE)(graph_module)
     targets = [node.target for node in graph_module.graph.nodes if node.op == "call_function"]
     link_all_to_all = torch.ops.magi.link_all_to_all_single.pcie
     assert targets == [link_all_to_all, _FUNCOL.wait_tensor, link_all_to_all, _FUNCOL.wait_tensor]

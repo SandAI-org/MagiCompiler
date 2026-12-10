@@ -23,7 +23,7 @@ transfers exist and how to place them; this class owns the rest:
     -> rebuild_node_order + is_topological_order -> can_commit_order -> on_commit -> log_reorder_summary
 
 ``run`` is that template on any ``TransferGraph``.  The eager backend never lowers
-its FX graph, so ``EagerAdaptor`` calls a pass with ``fx_graph_type`` on each FX piece.
+its FX graph, so ``EagerAdaptor`` calls a pass with ``eager_graph_type`` on each FX piece.
 
 ``build_transfer_tasks`` returning ``None`` leaves the graph untouched.
 ``assign_launch_indices`` returns the placement, anchor -> launch index; the
@@ -63,12 +63,12 @@ class OverlapPass:
 
     log_prefix = "overlap reorder"
     call_state_type: type[OverlapCallState] = OverlapCallState
-    graph_type: type[SnodeGraph] = SnodeGraph  # what ``__call__`` wraps Inductor's snodes in
-    fx_graph_type: type | None = None  # what it wraps an eager FX piece in; None: Inductor's snodes only
+    inductor_graph_type: type[SnodeGraph] = SnodeGraph  # what ``__call__`` wraps Inductor's snodes in
+    eager_graph_type: type | None = None  # what it wraps an eager FX piece in; None: Inductor's snodes only
 
     def __init__(self, runtime_ns_fn=None) -> None:
         # node -> ns.  Normally the table the profile pass ahead of this one fills (SnodeCostProfile,
-        # or FxCostProfile under eager); Inductor's estimate_op_runtime when run alone.
+        # or EagerCostProfile under eager); Inductor's estimate_op_runtime when run alone.
         self._runtime_ns_fn = runtime_ns_fn if runtime_ns_fn is not None else default_runtime_ns_fn()
 
     # -- the template -------------------------------------------------------
@@ -76,14 +76,14 @@ class OverlapPass:
         """Inductor's scheduler passes a piece's snodes and takes the order back;
         ``EagerAdaptor`` passes the FX piece, which a commit relinks in place."""
         if isinstance(nodes, fx.GraphModule):
-            assert self.fx_graph_type is not None, f"{type(self).__name__} runs on Inductor's snodes only"
-            graph = self.fx_graph_type(nodes)
+            assert self.eager_graph_type is not None, f"{type(self).__name__} runs on Inductor's snodes only"
+            graph = self.eager_graph_type(nodes)
             if self.has_transfer_candidates(graph.order):
                 self.run(graph, graph.cost_view_type(self._runtime_ns_fn))
             return nodes
         order = list(nodes)
         if self.has_transfer_candidates(order):
-            graph = self.graph_type(order)
+            graph = self.inductor_graph_type(order)
             self.run(graph, graph.cost_view_type(self._runtime_ns_fn))
         return order
 

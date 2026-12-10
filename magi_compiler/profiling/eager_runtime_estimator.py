@@ -61,7 +61,7 @@ def issues_fx_collective(node: fx.Node) -> bool:
     return node.op == "call_function" and _qualified_op_name(node.target).startswith("_c10d_functional::")
 
 
-class FxProfilingRuntimeEstimator:
+class EagerProfilingRuntimeEstimator:
     """``runtime_ns_by_node(nodes)``: nanoseconds per op node, measured at compile time (see module docstring)."""
 
     def __init__(self, *, sync_across_ranks: bool, link_bandwidth_bytes_per_ns: float) -> None:

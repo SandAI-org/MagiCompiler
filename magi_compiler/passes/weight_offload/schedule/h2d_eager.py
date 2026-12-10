@@ -12,21 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""H2D load FX nodes: the ``FxLoadGraph`` view ``H2dLoadReorder`` runs on under eager, as ``h2d_snode`` under Inductor."""
+"""H2D loads in an eager FX piece: the ``EagerLoadGraph`` view ``H2dLoadReorder`` runs on, as ``h2d_snode`` under Inductor."""
 
 from __future__ import annotations
 
 import torch.fx as fx
 
-from ...fx_utils import is_fx_h2d_load, traced_tensor
-from ...transfer_overlap import FxGraph
+from ...eager_utils import is_eager_h2d_load, traced_tensor
+from ...transfer_overlap import EagerGraph
 
 
-class FxLoadGraph(FxGraph):
-    """``FxGraph`` plus what ``H2dLoadReorder`` asks about the loads in it."""
+class EagerLoadGraph(EagerGraph):
+    """``EagerGraph`` plus what ``H2dLoadReorder`` asks about the loads in it."""
 
     def h2d_loads(self) -> list[fx.Node]:
-        return [node for node in self.order if is_fx_h2d_load(node) and traced_tensor(node) is not None]
+        return [node for node in self.order if is_eager_h2d_load(node) and traced_tensor(node) is not None]
 
     def moving_nodes_of(self, load: fx.Node) -> list[fx.Node]:
         return [load]

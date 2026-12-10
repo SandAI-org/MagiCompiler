@@ -25,7 +25,7 @@ Layout, in the order a compile meets it:
 * ``deferred_materialization`` -- copy deferred weights once compilation has picked the residents.
 * ``graph/``      -- FX weight pipeline: bind parked weights, splice loads in.
 * ``schedule/``   -- Inductor scheduler pass: place each load, buy residency;
-  ``fx_load_graph`` lets that pass run on each FX piece the eager backend compiles.
+  ``h2d_eager`` lets that pass run on each FX piece the eager backend compiles.
 * ``cache/``      -- host-slot sidecar next to the piecewise compile cache.
 * ``runtime/``    -- what the compiled graph calls: host weight slots, the pinned slab pool, ``magi::h2d_load``,
   and ``magi::link_*``, which queues NCCL collectives on a shared link stream.
@@ -37,7 +37,7 @@ from .graph.bind import bind_host_slots_to_graph, insert_h2d_loads
 from .graph.weight_source import FsdpShardSource, PlainParamSource
 from .node_meta import is_host_offloaded
 from .runtime.host_weights import get_global_host_weight_store
-from .schedule.collective_routing import RouteCollectivesToLinkStream, route_collectives_to_link_stream_in_fx
+from .schedule.collective_routing import RouteCollectivesToLinkStream
 from .schedule.h2d_reorder import H2dLoadReorder
 from .weight_lifecycle import install_host_first_hooks, reject_pending_handoff
 
@@ -47,7 +47,6 @@ __all__ = [
     "OffloadCache",
     "H2dLoadReorder",
     "RouteCollectivesToLinkStream",
-    "route_collectives_to_link_stream_in_fx",
     "FsdpShardSource",
     "PlainParamSource",
     "get_global_host_weight_store",

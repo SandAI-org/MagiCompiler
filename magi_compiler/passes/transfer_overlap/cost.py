@@ -14,7 +14,7 @@
 
 """Read node runtimes in nanoseconds and clamp negative estimates to zero.
 
-``CostView`` reads Inductor's snodes, ``FxCostView`` an eager FX piece's nodes.
+``CostView`` reads Inductor's snodes, ``EagerCostView`` an eager FX piece's nodes.
 Measurement failures belong to the estimator or profiling table; unexpected
 cost-query errors propagate to the caller.
 """
@@ -25,7 +25,7 @@ import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.utils import contains_wait
 
-from ..fx_utils import is_fx_compute
+from ..eager_utils import is_eager_compute
 from ..snode_utils import is_compute, is_multi_output
 
 
@@ -72,7 +72,7 @@ class CostView:
         return self(snode) <= 1.0
 
 
-class FxCostView:
+class EagerCostView:
     """``CostView`` over FX nodes: nonnegative ns per node; only compute hides a transfer."""
 
     def __init__(self, runtime_ns_fn) -> None:
@@ -85,6 +85,6 @@ class FxCostView:
         """Element ``i``: ns of compute that runs before node ``i``; waits, loads and collectives hide nothing."""
         compute_prefix_ns = [0.0] * (len(order) + 1)
         for i, node in enumerate(order):
-            compute_ns = self(node) if is_fx_compute(node) else 0.0
+            compute_ns = self(node) if is_eager_compute(node) else 0.0
             compute_prefix_ns[i + 1] = compute_prefix_ns[i] + compute_ns
         return compute_prefix_ns
