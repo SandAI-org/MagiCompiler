@@ -150,6 +150,8 @@ def test_static_symbolic_dim_keyed_by_hint():
         def size_hint(self, sym, fallback=0):
             return sym.hint
 
+        optimization_hint = size_hint
+
     class _FakeGraph:
         sizevars = _FakeSizevars()
 
