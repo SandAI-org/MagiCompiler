@@ -18,14 +18,17 @@ from types import SimpleNamespace
 from torch._dynamo.symbolic_convert import TensorifyState
 
 from magi_compiler._api import _compilation_context
+from magi_compiler.config import magi_cache_dump_path
+from magi_compiler.magi_backend.float_specializations import FloatSpecializations
 
 
 def test_compilation_context_neither_reads_nor_leaves_float_specializations(tmp_path):
     """A float specialization another compile left set must not reach this one, and this one's must not outlive it:
     Dynamo names every frame's floats from "zf0", so a stale entry specializes the next frame's on its first attempt."""
     state = SimpleNamespace(
-        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path)),
+        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path), enable_magi_depyf=False),
         model_tag="tensorify_state",
+        float_specializations=FloatSpecializations(magi_cache_dump_path(str(tmp_path), "tensorify_state")),
         traced_files=set(),
         original_code_for_hook=test_compilation_context_neither_reads_nor_leaves_float_specializations.__code__,
     )
@@ -39,6 +42,23 @@ def test_compilation_context_neither_reads_nor_leaves_float_specializations(tmp_
         TensorifyState.clear()
 
 
+def test_compilation_context_seeds_the_floats_its_cache_recorded(tmp_path):
+    """A compile starts from the floats the last one under its model's cache directory restarted for."""
+    state = SimpleNamespace(
+        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path), enable_magi_depyf=False),
+        model_tag="tensorify_seed",
+        float_specializations=FloatSpecializations(magi_cache_dump_path(str(tmp_path), "tensorify_seed")),
+        traced_files=set(),
+        original_code_for_hook=test_compilation_context_seeds_the_floats_its_cache_recorded.__code__,
+    )
+    model_cache_dir = magi_cache_dump_path(str(tmp_path), state.model_tag)
+    model_cache_dir.mkdir(parents=True)
+    (model_cache_dir / FloatSpecializations.FILE_NAME).write_text('{"hash": "h", "names": ["zf3"]}')
+    with _compilation_context(state):
+        assert TensorifyState.force_specializations == {"zf3"}
+    assert TensorifyState.empty()
+
+
 def test_compilation_context_preserves_unrelated_env_vars_set_inside(tmp_path, monkeypatch):
     """Unrelated env vars set during compilation (e.g. by lazy imports) must survive context exit,
     while the cache env vars managed by _compilation_context are still restored."""
@@ -46,8 +66,9 @@ def test_compilation_context_preserves_unrelated_env_vars_set_inside(tmp_path, m
     monkeypatch.delenv(sentinel_key, raising=False)
     monkeypatch.delenv("TRITON_CACHE_AUTOTUNING", raising=False)
     state = SimpleNamespace(
-        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path)),
+        compile_config=SimpleNamespace(cache_root_dir=str(tmp_path), enable_magi_depyf=False),
         model_tag="env_isolation",
+        float_specializations=FloatSpecializations(magi_cache_dump_path(str(tmp_path), "env_isolation")),
         traced_files=set(),
         original_code_for_hook=test_compilation_context_preserves_unrelated_env_vars_set_inside.__code__,
     )

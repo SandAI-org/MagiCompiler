@@ -120,17 +120,10 @@ def _record_float_specializations() -> list[str]:
     return names
 
 
-def _force_float_specializations(names: list[str]) -> None:
-    """Dynamo specializes these floats on its first trace, as a stale TensorifyState entry made it do."""
-    should_specialize = TensorifyState.should_specialize.__func__
-    TensorifyState.should_specialize = classmethod(lambda cls, index: index in names or should_specialize(cls, index))
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
     parser.add_argument("--tags", default="", help="comma-separated model tags, built and called in order")
-    parser.add_argument("--force-float-specializations", default="", help="comma-separated float symbol names")
     args = parser.parse_args()
 
     config = get_compile_config()
@@ -139,8 +132,6 @@ def main() -> None:
 
     torch._dynamo.reset()
     float_specializations = _record_float_specializations()
-    if args.force_float_specializations:
-        _force_float_specializations(args.force_float_specializations.split(","))
 
     x = torch.randn(SEQ_LEN, HIDDEN, device=DEVICE, dtype=DTYPE, generator=torch.Generator(DEVICE).manual_seed(2026))
     group0 = SEQ_LEN // 2

@@ -20,7 +20,7 @@ from typing import Any
 
 import torch.fx as fx
 
-from .core import emit_event
+from .core import emit_event, is_timeline_recording
 from .formatters import graph_files
 from .naming import lifecycle_event_name, sanitize_event_fragment, scope_attributes
 from .registry import get_attrs_resolver
@@ -38,6 +38,18 @@ def _split_attrs_and_files(attrs: dict[str, Any] | None) -> tuple[dict[str, Any]
     return (resolved or None), extra_files
 
 
+def _only_while_recording(emit_fn: Callable[..., None]) -> Callable[..., None]:
+    """Skips an emit, and the graphs it would render, when no timeline is recording."""
+
+    @functools.wraps(emit_fn)
+    def wrapped(*args, **kwargs) -> None:
+        if is_timeline_recording():
+            emit_fn(*args, **kwargs)
+
+    return wrapped
+
+
+@_only_while_recording
 def emit_before_lifecycle_run(
     lifecycle_name: str,
     runtime_shape: Any = None,
@@ -59,6 +71,7 @@ def emit_before_lifecycle_run(
     emit_event(name=lifecycle_event_name("before", lifecycle_name, subgraph_index), attributes=attributes, files=files)
 
 
+@_only_while_recording
 def emit_after_lifecycle_run(
     lifecycle_name: str,
     duration_ms: float,
@@ -82,6 +95,7 @@ def emit_after_lifecycle_run(
     emit_event(name=lifecycle_event_name("after", lifecycle_name, subgraph_index), attributes=attributes, files=files)
 
 
+@_only_while_recording
 def emit_skip_lifecycle_run(
     lifecycle_name: str,
     runtime_shape: Any = None,
@@ -96,6 +110,7 @@ def emit_skip_lifecycle_run(
     emit_event(name=lifecycle_event_name("skip", lifecycle_name, subgraph_index), attributes=attributes)
 
 
+@_only_while_recording
 def emit_lifecycle_run_failed(
     lifecycle_name: str,
     exception_type: str,
@@ -237,6 +252,10 @@ def observe_lifecycle(
     def decorator(call_fn: Callable[..., Any]):
         @functools.wraps(call_fn)
         def wrapped(*args, **kwargs):
+            # The resolvers below render graphs for the timeline: with none recording, just run the call.
+            if not is_timeline_recording():
+                return call_fn(*args, **kwargs)
+
             def resolve_lifecycle_name() -> str:
                 if callable(lifecycle_name):
                     return lifecycle_name(args, kwargs)

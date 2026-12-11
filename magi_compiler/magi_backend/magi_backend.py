@@ -42,6 +42,7 @@ from magi_compiler.utils.visualize import save_fx_graph_visualization
 from ._cache_data_cls import CacheEntry, CacheHandle
 from .compile_artifacts import MagiSerializableFunction
 from .cuda_graph_mgr import gen_wrap_func_for_cudagraph
+from .float_specializations import FloatSpecializations
 from .partition_rules import resolve_defined_ops
 from .piecewise_backend import PiecewiseBackend
 from .piecewise_compiler import CompilerInterface, EagerAdaptor, InductorStandaloneAdaptor
@@ -91,7 +92,6 @@ class CompilerManager:
 
     def __init__(self, compile_config: CompileConfig):
         self.cache: dict[CacheEntry, CacheHandle] = dict()
-        self._remaining_restart_skips: dict[int, int] = {}
         self.compile_config = compile_config
         self.compiler = make_compiler(compile_config)
         self.disable_cache = compile_config.disable_cache
@@ -102,9 +102,7 @@ class CompilerManager:
         return self.compiler.hash
 
     @contextmanager
-    def compile_context(
-        self, runtime_shape: int | None = None, graph_index: int | None = None, expect_restart_analysis: bool = False
-    ):
+    def compile_context(self, runtime_shape: int | None = None, graph_index: int | None = None):
         """Provide compilation context for the duration of compilation to set
         any torch global properties we want to scope to a single Inductor
         compilation (e.g. pass context)."""
@@ -120,7 +118,7 @@ class CompilerManager:
         with (
             torch_cache_context,
             observe_lifecycle_context("pass_context", runtime_shape=runtime_shape, subgraph_index=graph_index),
-            pass_context(runtime_shape, graph_index, expect_restart_analysis),
+            pass_context(runtime_shape, graph_index),
         ):
             yield
 
@@ -161,10 +159,6 @@ class CompilerManager:
                     cache_entry = CacheEntry(*entry)
                     cache_handle = CacheHandle(*handle)
                     self.cache[cache_entry] = cache_handle
-        else:
-            # No persisted cache on disk -- clear any ghost restart-skip state
-            # left by a prior (incomplete) compilation in the same process.
-            self._remaining_restart_skips = {}
 
         self.compiler.initialize_cache(cache_dir=self.cache_dir)
 
@@ -172,10 +166,7 @@ class CompilerManager:
         if self.disable_cache:
             return
         # serialize to a literal-friendly dict
-        serializable = {
-            (e.runtime_shape, e.graph_index, e.backend_name): (h.key, h.path, h.restart_analysis_count)
-            for e, h in self.cache.items()
-        }
+        serializable = {(e.runtime_shape, e.graph_index, e.backend_name): (h.key, h.path) for e, h in self.cache.items()}
         printer = pprint.PrettyPrinter(indent=4)
         data = printer.pformat(serializable)
         with self.cache_file_path.open("w") as f:
@@ -197,7 +188,6 @@ class CompilerManager:
         reason = self.offload_cache.prepare_graph_replay(graph, sync_across_ranks=sync_across_ranks)
         if reason is not None:
             self.cache.clear()
-            self._remaining_restart_skips = {}
             if self.compile_config.assert_cache_hit:
                 raise RuntimeError(
                     f"MAGI_COMPILE_ASSERT_CACHE_HIT: {self._unbaked_cache_dir() or reason}. Re-bake the compile cache."
@@ -228,18 +218,6 @@ class CompilerManager:
         if not artifact_dir.exists():
             magi_logger.warning("Stale cache entry removed (artifact dir missing): %s", cache_handle.path)
             del self.cache[cache_entry]
-            return None
-
-        if cache_entry.graph_index not in self._remaining_restart_skips:
-            self._remaining_restart_skips[cache_entry.graph_index] = cache_handle.restart_analysis_count
-        remaining = self._remaining_restart_skips[cache_entry.graph_index]
-        if remaining > 0:
-            remaining_after = remaining - 1
-            self._remaining_restart_skips[cache_entry.graph_index] = remaining_after
-            magi_logger.info(
-                "skip artifact load due to prior RestartAnalysis: "
-                f"{cache_handle.key=} {cache_entry.runtime_shape=} {cache_entry.graph_index=} {remaining_after=}"
-            )
             return None
 
         _print_with_shape_and_time(
@@ -274,7 +252,6 @@ class CompilerManager:
         if compiled_graph is not None:
             return compiled_graph
 
-        expect_restart_analysis = False
         if self.compile_config.assert_cache_hit:
             if cache_entry not in self.cache:
                 if unbaked := self._unbaked_cache_dir():
@@ -283,33 +260,19 @@ class CompilerManager:
                     f"MAGI_COMPILE_ASSERT_CACHE_HIT: cache miss for runtime_shape={runtime_shape} "
                     f"graph_index={graph_index}. The pre-baked compile cache does not cover this subgraph."
                 )
-            cache_handle = self.cache[cache_entry]
-            if cache_handle.restart_analysis_count == 0:
-                raise RuntimeError(
-                    f"MAGI_COMPILE_ASSERT_CACHE_HIT: cache load failed for runtime_shape={runtime_shape} "
-                    f"graph_index={graph_index}. Cache entry exists but artifact could not be loaded "
-                    f"(restart_analysis_count=0)."
-                )
-            # restart_analysis_count > 0 — restart-analysis replay in progress.
-            # Fall through to normal compile path: standalone_compile will trigger
-            # TensorifyScalarRestartAnalysis (same as bake), dynamo re-traces, and
-            # on retry load() succeeds (graph shape matches cached artifact).
-            expect_restart_analysis = True
+            raise RuntimeError(
+                f"MAGI_COMPILE_ASSERT_CACHE_HIT: cache load failed for runtime_shape={runtime_shape} "
+                f"graph_index={graph_index}. Cache entry exists but artifact could not be loaded."
+            )
 
         # Step2: Compile the graph
         key = f"artifact_shape_{runtime_shape}_subgraph_{graph_index}"
 
-        with self.compile_context(runtime_shape, graph_index, expect_restart_analysis):
+        with self.compile_context(runtime_shape, graph_index):
             compiled_graph, cache_handle = self.compiler.compile(
                 graph, example_inputs, inductor_compile_config, runtime_shape, key
             )
             assert compiled_graph is not None, "Failed to compile the graph"
-        if expect_restart_analysis:
-            # An Inductor cache hit skips the post-grad passes, so the PostGradPassManager check never ran.
-            raise RuntimeError(
-                f"MAGI_COMPILE_ASSERT_CACHE_HIT: expected a restart-analysis replay for runtime_shape={runtime_shape} "
-                f"graph_index={graph_index} but the compile returned without restarting."
-            )
 
         # Step3: Store the artifact in the cache
         self._maybe_store_cache_entry(cache_entry, cache_handle, runtime_shape, key)
@@ -430,6 +393,7 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
         self.compile_submod_names = compile_submod_names
         self.compile_config = compile_config
         self.inductor_config = inductor_config
+        self.last_graph_compiled = False
         # extra_traceback is attribute of torch.fx.Interpreter, when it is True, it annoyingly dumps the torch.fx.Graph on errors.
         self.extra_traceback = False
 
@@ -554,15 +518,21 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
 
         return type(output)(outputs) if is_tuple else outputs[0]
 
+    def run_node(self, n: torch.fx.Node) -> Any:
+        # Past the last submodule to compile, nodes only build the graph output, which nothing reads.
+        return None if self.last_graph_compiled else super().run_node(n)
+
     def call_module(
         self, target: torch.fx.node.Target, args: tuple[torch.fx.node.Argument, ...], kwargs: dict[str, Any]
     ) -> Any:
         assert isinstance(target, str)
-        output = super().call_module(target, args, kwargs)
         if target not in self.compile_submod_names:
-            return output
+            return super().call_module(target, args, kwargs)
 
         index = self.compile_submod_names.index(target)
+        is_last_graph = index == len(self.compile_submod_names) - 1
+        # Fake outputs feed the next submodules to compile; nothing reads the last one's, and running it costs seconds.
+        output = None if is_last_graph else super().call_module(target, args, kwargs)
         submod = self.fetch_attr(target)
         sym_shape_indices = [i for i, x in enumerate(args) if isinstance(x, torch.SymInt)]
         magi_logger.info(f"Compiling {target=}, {sym_shape_indices=}, {args=}")
@@ -603,6 +573,7 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
                 f"[PIECEWISE mode, first_graph={piecewise_backend.is_first_graph}, last_graph={piecewise_backend.is_last_graph}]"
             )
 
+        self.last_graph_compiled = is_last_graph
         return output
 
 
@@ -626,11 +597,14 @@ class MagiBackend:
         traced_files: "OrderedSet",
         inductor_compile_config: dict[str, Any],
         compile_obj: object | None = None,
+        float_specializations: FloatSpecializations | None = None,
     ):
         self.compile_config = compile_config
         self.model_tag = model_tag
         # The @magi_compile'd module or function, whose deferred host weights complete after its first compile.
         self.compile_obj = compile_obj
+        # None when the graph comes traced already (an AOT replay): nothing seeded its trace, nothing to record.
+        self.float_specializations = float_specializations
         self.traced_files = traced_files
         self.inductor_compile_config = inductor_compile_config
         self._configure_custom_passes()
@@ -777,6 +751,8 @@ class MagiBackend:
         compilation_counter.num_graphs_seen += 1
 
         self._init_cache(graph=graph, example_inputs=example_inputs)
+        if self.float_specializations is not None:
+            self.float_specializations.check(self.local_magi_cache_path.name)
 
         mark_python_scalar_inputs(graph)
         self.full_graph_pass_manager(graph)
@@ -805,6 +781,8 @@ class MagiBackend:
             # Placement has fixed the resident weights, and Dynamo runs the graph on real inputs right after.
             materialize_deferred_host_weights(module=self.compile_obj, region_label=self.model_tag)
 
+        if self.float_specializations is not None and not self.compiler_manager.disable_cache:
+            self.float_specializations.record(self.local_magi_cache_path.name)
         self._called_once = True
 
         # TODO: Support DBO (Dynamic Batching Orchestration) and NAT here.
@@ -828,6 +806,7 @@ def init_backend(
     traced_files: "OrderedSet",
     inductor_config: dict[str, Any],
     compile_obj: object | None = None,
+    float_specializations: FloatSpecializations | None = None,
 ) -> str | Callable:
     """
     Initialize the backend based on CompileConfig.
@@ -844,6 +823,13 @@ def init_backend(
         return compile_config.backend
     elif compile_config.compile_mode == CompileMode.MAGI_COMPILE:
         assert compile_config.backend in ["eager", "inductor"], f"Invalid backend for MagiCompiler: {compile_config.backend}"
-        return MagiBackend(compile_config, model_tag, traced_files, inductor_config, compile_obj=compile_obj)
+        return MagiBackend(
+            compile_config,
+            model_tag,
+            traced_files,
+            inductor_config,
+            compile_obj=compile_obj,
+            float_specializations=float_specializations,
+        )
     else:
         raise ValueError(f"Invalid compile mode: {compile_config.compile_mode}")
