@@ -194,8 +194,8 @@ class HostWeightStore:
         return entry
 
     def is_device_only(self, slot: int) -> bool:
-        """Resident with no host copy: a deferred weight that settled on the device."""
-        return self._weight_for_slot(slot).host_buffer is None
+        """Resident with no host copy: a deferred weight that settled on the device (False for unbound slots)."""
+        return 0 <= slot < len(self._weights_by_slot) and self._weights_by_slot[slot].host_buffer is None
 
     def host_sharing_group_size(self, slot: int) -> int:
         """Ranks sharing one host copy for ``slot`` (1 for rank-private or unbound slots)."""
