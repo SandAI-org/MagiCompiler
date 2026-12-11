@@ -340,7 +340,7 @@ class HostWeightStore:
 
         self._bandwidth_bytes_per_ns = measure_h2d_bandwidth_bytes_per_ns()
         magi_logger.info(
-            "host offload: measured H2D bandwidth %.1f GB/s (pinned, %d MiB probe, fastest of %d rounds, this rank alone)",
+            "host offload: measured H2D bandwidth %.1f GB/s (pinned, %d MiB probe, median of %d rounds)",
             self._bandwidth_bytes_per_ns,
             H2D_PROBE_BYTES // 2**20,
             H2D_PROBE_ROUNDS,

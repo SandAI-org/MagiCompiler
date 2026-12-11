@@ -22,6 +22,8 @@ load, and whether its cache is warm, differ across ranks.
 
 from __future__ import annotations
 
+import statistics
+
 import torch
 
 H2D_PROBE_BYTES = 64 << 20
@@ -34,11 +36,13 @@ reorder pass hoist further than needed -- slower but never incorrect."""
 
 H2D_PROBE_ITERATIONS = 20
 
-H2D_PROBE_ROUNDS = 5
-"""Timed rounds, of which the fastest counts.  Ranks sharing a host link probe at
-the same time without being lined up, so a round may share the link with another
-rank's copies, by a different amount on every start.  The fastest round is the
-least disturbed one, which keeps the result steady across starts."""
+H2D_PROBE_ROUNDS = 11
+"""Timed rounds, of which the median counts.  Ranks sharing a host link reach the
+probe together, as their compiles run in step, so most rounds share the link the
+way the loads will at run time.  A rank's first or last rounds may run before the
+others start or after they finish and see the link alone, which is faster than
+any load will; the median drops those.  Enough rounds keep the shared ones the
+majority however far apart the ranks start."""
 
 
 def _allocate_probe_buffers() -> tuple[torch.Tensor, torch.Tensor]:
@@ -64,15 +68,15 @@ def _measure_copy_time_ns(host_source: torch.Tensor, device_destination: torch.T
 
 
 def measure_h2d_bandwidth_bytes_per_ns() -> float:
-    """Pinned H2D bandwidth in bytes per nanosecond, as this rank sees it alone:
-    the fastest of ``H2D_PROBE_ROUNDS`` rounds.
+    """Pinned H2D bandwidth in bytes per nanosecond, as ranks sharing the host
+    link see it while they all copy: the median of ``H2D_PROBE_ROUNDS`` rounds.
 
-    The result can exceed the bandwidth ranks get when they all load at once;
-    set ``offload_h2d_bandwidth_gbps`` to pin it."""
+    A rank that probes while the others do not sees the link alone and reads
+    high; set ``offload_h2d_bandwidth_gbps`` to pin it."""
     if not torch.cuda.is_available():
         return FALLBACK_H2D_BYTES_PER_NS
     buffers = _allocate_probe_buffers()
-    elapsed_ns = min(_measure_copy_time_ns(*buffers) for _ in range(H2D_PROBE_ROUNDS))
+    elapsed_ns = statistics.median(_measure_copy_time_ns(*buffers) for _ in range(H2D_PROBE_ROUNDS))
     if elapsed_ns <= 0:
         raise RuntimeError(f"host offload: H2D bandwidth probe returned a non-positive duration: {elapsed_ns} ns")
     return H2D_PROBE_BYTES * H2D_PROBE_ITERATIONS / elapsed_ns

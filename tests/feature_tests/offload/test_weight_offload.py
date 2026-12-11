@@ -649,8 +649,8 @@ def test_bandwidth_probe_issues_no_collective(monkeypatch, probe_case):
     assert collectives == []
 
 
-def test_bandwidth_probe_keeps_the_fastest_round(monkeypatch):
-    """Another rank's copies can slow any round, by a different amount on every start: only the fastest round counts."""
+def test_bandwidth_probe_takes_the_median_round(monkeypatch):
+    """A rank's first or last rounds can see the link alone and read fast; the median keeps the rounds it shares."""
     from magi_compiler.passes.weight_offload.runtime import bandwidth
 
     round_ns = [4e6, 1e6, 3e6, 2e6, 5e6]
@@ -662,7 +662,7 @@ def test_bandwidth_probe_keeps_the_fastest_round(monkeypatch):
 
     probed = bandwidth.measure_h2d_bandwidth_bytes_per_ns()
 
-    assert probed == pytest.approx(bandwidth.H2D_PROBE_BYTES * bandwidth.H2D_PROBE_ITERATIONS / min(round_ns))
+    assert probed == pytest.approx(bandwidth.H2D_PROBE_BYTES * bandwidth.H2D_PROBE_ITERATIONS / 3e6)
     assert next(rounds, None) is None
 
 
