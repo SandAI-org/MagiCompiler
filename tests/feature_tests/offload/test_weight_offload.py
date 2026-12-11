@@ -433,26 +433,30 @@ def test_align_propagates_a_failed_group_collective(monkeypatch):
 # ---------------------------------------------------------------- host pool
 
 
-def test_pinned_reservation_failure_is_not_downgraded(monkeypatch):
-    """A failed pinned reservation must raise instead of returning pageable storage."""
-    from magi_compiler.passes.weight_offload.runtime.host_memory_pool import HostMemPool
+def test_a_refused_pin_falls_back_to_pageable_once(monkeypatch):
+    """A refused pin returns pageable storage and clears the runtime's error once; later requests skip the pin."""
+    from magi_compiler.passes.weight_offload.runtime import host_memory_pool
     from magi_compiler.passes.weight_offload.runtime.host_weights import HostWeightStore
 
     original_empty = torch.empty
-    failure = RuntimeError("pinned allocation failed")
+    pin_attempts, clears = [], []
 
     def fail_pinned(*args, pin_memory=False, **kwargs):
         if pin_memory:
-            raise failure
+            pin_attempts.append(args)
+            raise RuntimeError("pinned allocation failed")
         return original_empty(*args, pin_memory=False, **kwargs)
 
     monkeypatch.setattr(torch, "empty", fail_pinned)
-    store = HostWeightStore(pool=HostMemPool(pinned=True, slab_bytes=1024))
-    with pytest.raises(RuntimeError, match="pinned allocation failed") as caught:
-        store.reserve_host_buffer(shape=(8,), dtype=torch.float32, parameter_name="weight")
-    assert caught.value is failure
+    monkeypatch.setattr(host_memory_pool, "_clear_runtime_error", lambda: clears.append(True))
+    store = HostWeightStore(pool=host_memory_pool.HostMemPool(pinned=True, slab_bytes=1024))
+    first = store.reserve_host_buffer(shape=(8,), dtype=torch.float32, parameter_name="weight")
+    second = store.reserve_host_buffer(shape=(2, 2), dtype=torch.float32, parameter_name="bias")
 
-    pageable = HostMemPool(pinned=False, slab_bytes=1024).alloc(shape=(8,), dtype=torch.float32)
+    assert not first.is_pinned() and first.shape == (8,) and second.shape == (2, 2)
+    assert len(pin_attempts) == 1 and len(clears) == 1
+
+    pageable = host_memory_pool.HostMemPool(pinned=False, slab_bytes=1024).alloc(shape=(8,), dtype=torch.float32)
     assert not pageable.is_pinned()
     assert pageable.shape == (8,)
 
@@ -469,8 +473,8 @@ def test_large_pinned_requests_register_through_torchs_cuda_runtime(monkeypatch)
 
 
 @requires_cuda
-def test_a_failed_host_registration_is_not_downgraded(monkeypatch):
-    """A cudaHostRegister error must raise instead of returning pageable storage."""
+def test_a_refused_host_registration_falls_back_to_pageable(monkeypatch):
+    """A cudaHostRegister error leaves the exact-size region pageable instead of failing the request."""
     from magi_compiler.passes.weight_offload.runtime import host_memory_pool
 
     cuda_runtime = torch.cuda.cudart()
@@ -482,8 +486,24 @@ def test_a_failed_host_registration_is_not_downgraded(monkeypatch):
             return cuda_runtime.cudaError(2)
 
     monkeypatch.setattr(host_memory_pool.torch.cuda, "cudart", lambda: _FailingRuntime())
-    with pytest.raises(RuntimeError, match="cudaHostRegister .* failed with error code 2"):
-        host_memory_pool.HostMemPool(pinned=True).alloc(shape=(host_memory_pool.EXACT_PINNED_MIN_BYTES,), dtype=torch.uint8)
+    region = host_memory_pool.HostMemPool(pinned=True).alloc(
+        shape=(host_memory_pool.EXACT_PINNED_MIN_BYTES,), dtype=torch.uint8
+    )
+    assert not region.is_pinned() and region.numel() == host_memory_pool.EXACT_PINNED_MIN_BYTES
+
+
+@requires_cuda
+def test_clearing_a_refused_registration_keeps_the_next_kernel_launch_clean():
+    """A refused cudaHostRegister leaves its error for the next launch check to raise unless it is cleared."""
+    from magi_compiler.passes.weight_offload.runtime import host_memory_pool
+
+    device_tensor = torch.ones(4, device="cuda")
+    already_pinned = torch.empty(1 << 20, dtype=torch.uint8).pin_memory()
+    error = torch.cuda.cudart().cudaHostRegister(already_pinned.data_ptr(), 1 << 20, 0)
+    assert error != torch.cuda.cudart().cudaError.success
+
+    host_memory_pool._clear_runtime_error()
+    assert (device_tensor * 2).sum().item() == 8
 
 
 @requires_cuda
