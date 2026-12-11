@@ -20,13 +20,15 @@ replaces at codegen (see ``RouteCollectivesToLinkStream``), with one overload pe
 * ``.pcie``   -- queued on the H2D load stream: without NVLink, loads, gathers and all-to-alls share PCIe;
 * ``.nvlink`` -- queued on one stream all collectives share: they share NVLink, loads do not.
 
-``magi::link_all_to_all_single`` issues the functional op itself, so a CUDA kernel a
-model registers for ``_c10d_functional::all_to_all_single`` runs on the link stream too.
+Standard c10d collectives allocate outputs on the compute stream (paced via
+``retired_staging``) and launch directly on the high-priority link stream with
+``asyncOp=False`` so NCCL does not contend behind full-SM compute kernels on its
+default-priority internal stream. When a model registers a custom CUDA kernel for
+``_c10d_functional::all_to_all_single``, ``magi::link_all_to_all_single`` dispatches
+through that functional op on the link stream instead.
 
-The collective is issued while the link stream is current, so NCCL starts only after
-every transfer queued before it, and the link stream then waits for it, so transfers
-queued after it start once it is done.  The result is published through an
-``EventWork``: the graph's ``wait_tensor`` is unchanged.
+Each collective starts only after transfers queued before it on the link stream and
+publishes an ``EventWork`` so the graph's ``wait_tensor`` stays unchanged.
 """
 
 from __future__ import annotations
@@ -42,7 +44,8 @@ from magi_compiler.cuda.event_work import EventWork
 
 from ...snode_utils import ALL_GATHER_OP, ALL_TO_ALL_OP, COALESCED_ALL_GATHER_OP
 from ...transfer_overlap import LinkSharing
-from .h2d_op import get_h2d_stream, track_retired_staging, wait_for_retired_staging
+from .h2d_op import get_h2d_stream
+from .retired_staging import track_retired_staging, wait_for_retired_staging
 
 _LINK_COLLECTIVE_LIBRARY = torch.library.Library("magi", "FRAGMENT")
 
@@ -80,18 +83,14 @@ def _queue_behind_compute(link_stream: torch.cuda.Stream) -> None:
 
 
 def _publish_link_completion(
-    outputs: list[torch.Tensor],
-    link_stream: torch.cuda.Stream,
-    wait_for_collective: Callable[[], object],
-    *,
-    compute_stream: torch.cuda.Stream | None = None,
+    outputs: list[torch.Tensor], link_stream: torch.cuda.Stream, wait_for_collective: Callable[[], object] | None = None
 ) -> None:
     """Hold the link stream behind the collective, and hand the graph's ``wait_tensor`` an event after it."""
-    if compute_stream is None:
-        compute_stream = torch.cuda.current_stream(link_stream.device)
+    compute_stream = torch.cuda.current_stream(link_stream.device)
     with torch.cuda.stream(link_stream):
-        # The link stream, not compute, waits for NCCL here.
-        wait_for_collective()
+        if wait_for_collective is not None:
+            # The link stream, not compute, waits for NCCL here.
+            wait_for_collective()
         collective_done_event = torch.cuda.Event()
         collective_done_event.record(link_stream)
     track_retired_staging(
@@ -102,22 +101,21 @@ def _publish_link_completion(
 
 
 def _link_all_gather(link_stream: torch.cuda.Stream, shard: torch.Tensor, group_size: int, group_name: str) -> torch.Tensor:
-    # Wait for older retired staging waves so record_stream blocks recycle before allocating new buffers.
     wait_for_retired_staging()
     # Allocated on the compute stream, like the load outputs; record_stream keeps it until the link is past it.
     shard = shard.contiguous()
     gathered = torch.empty(_gathered_shape(shard, group_size), dtype=shard.dtype, device=shard.device)
     _queue_behind_compute(link_stream)
-    pg = _dist_c10d._resolve_process_group(group_name)
-    opts = _c10d.AllgatherOptions()
-    opts.asyncOp = False
+    process_group = _dist_c10d._resolve_process_group(group_name)
+    options = _c10d.AllgatherOptions()
+    options.asyncOp = False
     with torch.cuda.stream(link_stream):
         # asyncOp=False runs NCCL directly on link_stream (priority=-1) instead of ProcessGroupNCCL's
         # default priority=0 internal stream, preventing SM starvation behind full-SM compute kernels.
-        work = pg._allgather_base(gathered, shard, opts)
+        work = process_group._allgather_base(gathered, shard, options)
     shard.record_stream(link_stream)
     gathered.record_stream(link_stream)
-    _publish_link_completion([gathered], link_stream, wait_for_collective=(work.wait if work is not None else lambda: None))
+    _publish_link_completion([gathered], link_stream, work.wait if work is not None else None)
     return gathered
 
 
@@ -130,18 +128,16 @@ def _link_all_gather_coalesced(
     shards = [shard.contiguous() for shard in shards]
     gathered = [torch.empty(_gathered_shape(shard, group_size), dtype=shard.dtype, device=shard.device) for shard in shards]
     _queue_behind_compute(link_stream)
-    pg = _dist_c10d._resolve_process_group(group_name)
-    opts = _c10d.AllgatherOptions()
-    opts.asyncOp = False
+    process_group = _dist_c10d._resolve_process_group(group_name)
+    options = _c10d.AllgatherOptions()
+    options.asyncOp = False
     with torch.cuda.stream(link_stream):
-        with _dist_c10d._coalescing_manager(pg, device=shards[0].device, async_ops=False):
-            for out_tensor, shard in zip(gathered, shards):
-                pg._allgather_base(out_tensor, shard, opts)
-    for shard in shards:
-        shard.record_stream(link_stream)
-    for tensor in gathered:
+        with _dist_c10d._coalescing_manager(process_group, device=shards[0].device, async_ops=False):
+            for output_tensor, shard in zip(gathered, shards):
+                process_group._allgather_base(output_tensor, shard, options)
+    for tensor in (*shards, *gathered):
         tensor.record_stream(link_stream)
-    _publish_link_completion(gathered, link_stream, wait_for_collective=lambda: None)
+    _publish_link_completion(gathered, link_stream)
     return gathered
 
 
@@ -156,32 +152,32 @@ def _link_all_to_all_single(
     input_split_sizes: list[int],
     group_name: str,
 ) -> torch.Tensor:
-    compute_stream = torch.cuda.current_stream()
     send_tensor = send_tensor.contiguous()
     if _has_custom_all_to_all_cuda_kernel():
+        compute_stream = torch.cuda.current_stream()
         _queue_behind_compute(link_stream)
         with torch.cuda.stream(link_stream):
             # Model registered a custom CUDA kernel for the functional op: run it on the link stream.
             received = _FUNCTIONAL_ALL_TO_ALL(send_tensor, output_split_sizes, input_split_sizes, group_name)
         send_tensor.record_stream(link_stream)
         received.record_stream(compute_stream)
-        _publish_link_completion([received], link_stream, wait_for_collective=lambda: _FUNCTIONAL_WAIT(received))
+        _publish_link_completion([received], link_stream, lambda: _FUNCTIONAL_WAIT(received))
         return received
 
     # Standard c10d path: allocate on compute_stream (like _link_all_gather and H2D loads) to avoid
     # creating a separate, unshareable per-stream caching-allocator segment pool on link_stream.
     wait_for_retired_staging()
-    out_shape = _all_to_all_output_shape(send_tensor, output_split_sizes)
-    received = torch.empty(out_shape, dtype=send_tensor.dtype, device=send_tensor.device)
+    output_shape = _all_to_all_output_shape(send_tensor, output_split_sizes)
+    received = torch.empty(output_shape, dtype=send_tensor.dtype, device=send_tensor.device)
     _queue_behind_compute(link_stream)
-    pg = _dist_c10d._resolve_process_group(group_name)
-    opts = _c10d.AllToAllOptions()
-    opts.asyncOp = False
+    process_group = _dist_c10d._resolve_process_group(group_name)
+    options = _c10d.AllToAllOptions()
+    options.asyncOp = False
     with torch.cuda.stream(link_stream):
-        work = pg.alltoall_base(received, send_tensor, output_split_sizes, input_split_sizes, opts)
+        work = process_group.alltoall_base(received, send_tensor, output_split_sizes, input_split_sizes, options)
     send_tensor.record_stream(link_stream)
     received.record_stream(link_stream)
-    _publish_link_completion([received], link_stream, wait_for_collective=(work.wait if work is not None else lambda: None))
+    _publish_link_completion([received], link_stream, work.wait if work is not None else None)
     return received
 
 

@@ -130,6 +130,16 @@ def _link_transfer_bytes(tasks, resident_anchors) -> int:
     return sum(task.transfer_bytes for task in tasks if task.anchor not in resident_anchors)
 
 
+def _iter_inflight_budgets(start_bytes: int, limit_bytes: int, step_bytes: int):
+    """Step in-flight room upward by ``step_bytes`` until ``limit_bytes`` or the round cap."""
+    inflight_budget_bytes = start_bytes
+    for _ in range(_MAX_BUDGET_SPLIT_ROUNDS):
+        yield inflight_budget_bytes
+        if inflight_budget_bytes >= limit_bytes or step_bytes <= 0:
+            return
+        inflight_budget_bytes = min(limit_bytes, inflight_budget_bytes + step_bytes)
+
+
 class H2dLoadReorder(OverlapPass):
     """Callable reorder pass.  Run me after ``FsdpOverlapReorder``."""
 
@@ -285,20 +295,17 @@ class H2dLoadReorder(OverlapPass):
 
     def _iter_budget_splits(self, tasks):
         """Try residency-first splits, starting at the unhoisted floor or twice the largest load.
-        Further splits trade one load's worth of residency for in-flight room."""
+        Further splits grow in-flight room by one largest load per round (trading residency when
+        ``weight_budget_bytes`` is set, or up to twice the unhoisted peak plus one load by default)."""
         minimum_inflight_bytes = _unhoisted_inflight_peak_bytes(tasks)
         largest_load_bytes = max((task.transfer_bytes for task in tasks), default=0)
         if self.weight_budget_bytes <= 0:
-            inflight_budget_bytes = self._effective_inflight_budget_bytes(tasks)
-            if self.max_inflight_bytes > 0 or largest_load_bytes <= 0:
+            initial_inflight_bytes = self._effective_inflight_budget_bytes(tasks)
+            limit_bytes = (
+                initial_inflight_bytes if self.max_inflight_bytes > 0 else 2 * minimum_inflight_bytes + largest_load_bytes
+            )
+            for inflight_budget_bytes in _iter_inflight_budgets(initial_inflight_bytes, limit_bytes, largest_load_bytes):
                 yield self.max_resident_bytes, inflight_budget_bytes
-                return
-            max_default_inflight = 2 * minimum_inflight_bytes + largest_load_bytes
-            for _ in range(_MAX_BUDGET_SPLIT_ROUNDS):
-                yield self.max_resident_bytes, inflight_budget_bytes
-                if inflight_budget_bytes >= max_default_inflight:
-                    return
-                inflight_budget_bytes = min(max_default_inflight, inflight_budget_bytes + largest_load_bytes)
             return
         weight_budget_bytes = self.weight_budget_bytes
         if minimum_inflight_bytes >= weight_budget_bytes:
@@ -309,12 +316,9 @@ class H2dLoadReorder(OverlapPass):
             )
             yield 0, minimum_inflight_bytes
             return
-        inflight_budget_bytes = min(weight_budget_bytes, max(minimum_inflight_bytes, 2 * largest_load_bytes))
-        for _ in range(_MAX_BUDGET_SPLIT_ROUNDS):
+        initial_inflight_bytes = min(weight_budget_bytes, max(minimum_inflight_bytes, 2 * largest_load_bytes))
+        for inflight_budget_bytes in _iter_inflight_budgets(initial_inflight_bytes, weight_budget_bytes, largest_load_bytes):
             yield weight_budget_bytes - inflight_budget_bytes, inflight_budget_bytes
-            if inflight_budget_bytes >= weight_budget_bytes or largest_load_bytes <= 0:
-                return
-            inflight_budget_bytes = min(weight_budget_bytes, inflight_budget_bytes + largest_load_bytes)
 
     def _effective_inflight_budget_bytes(self, tasks) -> int:
         """Never go below the unhoisted live-buffer peak.

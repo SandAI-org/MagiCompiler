@@ -764,7 +764,7 @@ def test_wait_tensor_is_what_synchronizes_the_load():
 @requires_cuda
 def test_h2d_load_paces_retired_loads_without_throttling_live_loads(monkeypatch):
     """Live hoisted loads stay unthrottled; only storage-freed loads enter the retired queue and pace future allocations."""
-    from magi_compiler.passes.weight_offload.runtime import h2d_op
+    from magi_compiler.passes.weight_offload.runtime import h2d_op, retired_staging
 
     # 1 MiB per weight shard.
     weights = [torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16) for _ in range(5)]
@@ -787,8 +787,8 @@ def test_h2d_load_paces_retired_loads_without_throttling_live_loads(monkeypatch)
     torch.cuda.synchronize()
     synchronized_events.clear()
 
-    tracker = h2d_op._RetiredLoads()
-    monkeypatch.setattr(h2d_op, "_RETIRED_LOADS", tracker)
+    tracker = retired_staging._RetiredStagingTracker()
+    monkeypatch.setattr(retired_staging, "_RETIRED_STAGING", tracker)
 
     # Hold the compute and load streams behind a ~250 ms sleep so no device event finishes while the host queues work.
     sleep_cycles = 500_000_000
@@ -838,7 +838,7 @@ def test_h2d_load_paces_retired_loads_without_throttling_live_loads(monkeypatch)
 @requires_cuda
 def test_h2d_load_coalesces_same_wave_retirements_and_keeps_latest_load_event(monkeypatch):
     """Multi-tensor ops free several offloaded tensors together; they must coalesce into one wave without draining the GPU."""
-    from magi_compiler.passes.weight_offload.runtime import h2d_op
+    from magi_compiler.passes.weight_offload.runtime import h2d_op, retired_staging
 
     weights = [torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16) for _ in range(4)]
     expected = [w.clone() for w in weights]
@@ -868,8 +868,8 @@ def test_h2d_load_coalesces_same_wave_retirements_and_keeps_latest_load_event(mo
     synchronized_events.clear()
     recorded_copy_events.clear()
 
-    tracker = h2d_op._RetiredLoads()
-    monkeypatch.setattr(h2d_op, "_RETIRED_LOADS", tracker)
+    tracker = retired_staging._RetiredStagingTracker()
+    monkeypatch.setattr(retired_staging, "_RETIRED_STAGING", tracker)
 
     torch.cuda._sleep(500_000_000)
     live_outputs = [h2d_op.H2D_LOAD(weight, slot) for weight, slot in zip(weights, slots)]
