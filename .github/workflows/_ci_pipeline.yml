@@ -188,7 +188,7 @@ jobs:
     #   feature-fsdp       – FSDP overlap (torchrun subprocess tests)
     #   feature-offload    – H2D weight offload (torchrun subprocess tests)
     #   feature-cache      – cache invariant / topology / artifact management
-    #   feature-cache-dist – multi-process cache tests (offload cache, DTensor save)
+    #   feature-cache-e2e  – cache reuse end to end in fresh processes (offload cache, DTensor save)
     #   feature-pass       – inductor passes (CUTLASS EVT → separate ci:evt workflow)
     #   feature-runtime    – CUDA graph, symbolic shapes, profiling, offload
     #   depyf              – mostly CPU-only bytecode decompile roundtrips
@@ -213,9 +213,9 @@ jobs:
                 -   shard: feature-offload
                     paths: tests/feature_tests/offload/
                 -   shard: feature-cache
-                    paths: tests/feature_tests/cache/ --ignore=tests/feature_tests/cache/test_offload_cache.py --ignore=tests/feature_tests/cache/test_dtensor_cache_save.py
-                -   shard: feature-cache-dist
-                    paths: tests/feature_tests/cache/test_offload_cache.py tests/feature_tests/cache/test_dtensor_cache_save.py
+                    paths: tests/feature_tests/cache/ --ignore=tests/feature_tests/cache/e2e
+                -   shard: feature-cache-e2e
+                    paths: tests/feature_tests/cache/e2e/
                 -   shard: feature-pass
                     paths: tests/feature_tests/pass/ --ignore=tests/feature_tests/pass/test_matmul_epilogue_fusion.py
                 -   shard: feature-runtime
