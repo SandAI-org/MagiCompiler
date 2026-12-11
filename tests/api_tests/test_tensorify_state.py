@@ -14,12 +14,47 @@
 
 import os
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import torch
+from torch import nn
+from torch._dynamo.output_graph import OutputGraph
 from torch._dynamo.symbolic_convert import TensorifyState
 
 from magi_compiler._api import _compilation_context
 from magi_compiler.config import magi_cache_dump_path
-from magi_compiler.magi_backend.float_specializations import FloatSpecializations
+from magi_compiler.magi_backend.float_specializations import FloatSpecializations, remove_frozen_float_inputs
+
+
+def test_remove_frozen_float_inputs_drops_only_the_floats_the_trace_fixed():
+    """LayerNorm's eps reaches a C++ argument, which fixes it while Dynamo traces; ``scale`` only scales a tensor,
+    which tensorify_python_scalars keeps dynamic, so it stays an input."""
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = nn.LayerNorm(8)
+            self.scale = 0.5
+
+        def forward(self, x):
+            return self.norm(x) * self.scale
+
+    inputs = []
+
+    def backend(gm, example_inputs):
+        inputs.extend(node.name for node in gm.graph.find_nodes(op="placeholder"))
+        return gm
+
+    torch._dynamo.reset()
+    with patch.object(torch._dynamo.config, "assume_static_by_default", False), patch.object(
+        OutputGraph, "remove_tensorify_specialized_graphargs", remove_frozen_float_inputs
+    ):
+        try:
+            torch.compile(Model(), backend=backend, fullgraph=True)(torch.randn(4, 8))
+        finally:
+            TensorifyState.clear()
+    assert "l_self_scale" in inputs
+    assert "l_self_modules_norm_eps" not in inputs
 
 
 def test_compilation_context_neither_reads_nor_leaves_float_specializations(tmp_path):

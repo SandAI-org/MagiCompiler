@@ -43,14 +43,22 @@ class TwoGroupDispatcher:
         return torch.cat([a, b], dim=0)[self.inv_permute]
 
 
+# A float tensorify_python_scalars can neither keep dynamic (clamp takes no tensor bound) nor find fixed by the trace
+# (LayerNorm's eps is), so it specializes it after AOT tracing and restarts the trace. None: no restart.
+CLAMP_MAX: float | None = 4.0
+
+
 class TinyBlock(nn.Module):
     def __init__(self):
         super().__init__()
         self.norm = nn.LayerNorm(HIDDEN, dtype=DTYPE, device=DEVICE)
         self.fc = nn.Linear(HIDDEN, HIDDEN, dtype=DTYPE, device=DEVICE)
+        self.clamp_max = CLAMP_MAX
 
     def forward(self, x: torch.Tensor, use_boundary: bool) -> torch.Tensor:
         y = self.fc(self.norm(x))
+        if self.clamp_max is not None:
+            y = y.clamp(max=self.clamp_max)
         if use_boundary:
             y = _boundary_identity(y)
         return x + y
@@ -124,7 +132,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
     parser.add_argument("--tags", default="", help="comma-separated model tags, built and called in order")
+    parser.add_argument("--no-clamp", action="store_true", help="leave out the float that restarts the trace")
     args = parser.parse_args()
+    if args.no_clamp:
+        global CLAMP_MAX
+        CLAMP_MAX = None
 
     config = get_compile_config()
     cache_root = Path(config.cache_root_dir)
