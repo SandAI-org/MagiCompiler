@@ -46,9 +46,8 @@ def test_remove_frozen_float_inputs_drops_only_the_floats_the_trace_fixed():
         return gm
 
     torch._dynamo.reset()
-    with (
-        patch.object(torch._dynamo.config, "assume_static_by_default", False),
-        patch.object(OutputGraph, "remove_tensorify_specialized_graphargs", remove_frozen_float_inputs),
+    with patch.object(torch._dynamo.config, "assume_static_by_default", False), patch.object(
+        OutputGraph, "remove_tensorify_specialized_graphargs", remove_frozen_float_inputs
     ):
         try:
             torch.compile(Model(), backend=backend, fullgraph=True)(torch.randn(4, 8))
