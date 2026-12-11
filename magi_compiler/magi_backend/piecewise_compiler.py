@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 import torch
 import torch.fx as fx
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from magi_compiler.magi_depyf.timeline import observe_lifecycle
@@ -541,6 +542,11 @@ class InductorStandaloneAdaptor(CompilerInterface):
         return _load_artifact(graph, cache_handle.path)
 
 
+EAGER_GRAPH_PASSES_KEY = "magi_eager_graph_passes"
+"""``inductor_compile_config`` key of the passes ``EagerAdaptor`` calls with each FX piece, editing it in
+place, where Inductor's scheduler runs ``reorder_for_compute_comm_overlap_passes`` on its nodes."""
+
+
 class EagerAdaptor(CompilerInterface):
     name = "eager"
 
@@ -554,6 +560,12 @@ class EagerAdaptor(CompilerInterface):
         key: str | None = None,
     ) -> tuple[Callable | None, CacheHandle | None]:
         compilation_counter.num_eager_compiles += 1
+        # Every runtime shape runs this same graph, so its passes run once, on the general-shape compile.
+        if runtime_shape is None:
+            # The split interpreter calls this under fake mode; the passes time real kernels and exchange with peers.
+            with unset_fake_temporarily():
+                for graph_pass in (inductor_compile_config or {}).get(EAGER_GRAPH_PASSES_KEY, ()):
+                    graph_pass(graph)
         # we don't need to compile the graph, just return the graph itself.
         # It does not support caching, return None for the handle.
         return graph, None

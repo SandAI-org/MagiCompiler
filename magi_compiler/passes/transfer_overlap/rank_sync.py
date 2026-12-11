@@ -60,6 +60,9 @@ compiles turn it off.
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
 | Inductor      | H2D load placement                    | none       | --                             | rank-local       |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
+| eager piece   | ``EagerCostProfile`` and              | WORLD      | ``_compiles_in_rank_lockstep`` | compiling ranks  |
+|               | ``measure_shared_keys_in_lockstep``   |            |                                |                  |
++---------------+---------------------------------------+------------+--------------------------------+------------------+
 
 What follows from it:
 
@@ -69,7 +72,8 @@ What follows from it:
 * Once graph_weight_offload or enable_overlap is on, every rank compiles the same
   graphs in the same order, including ranks that offload or gather nothing.
 * Inductor rows reach only cache-miss ranks, so ranks must agree on the cache
-  verdict whenever one of them can fire.  ``_compiles_in_rank_lockstep`` in
+  verdict whenever one of them can fire.  The eager backend caches nothing: its
+  rows reach every compiling rank.  ``_compiles_in_rank_lockstep`` in
   weight_transfer_pipeline is the one predicate for that sync and for the
   estimator's lockstep mode.
 * The verdict is OR-ed only for offload graphs, whose host-slot sidecar can miss

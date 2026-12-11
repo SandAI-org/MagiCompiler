@@ -22,8 +22,9 @@ transfers exist and how to place them; this class owns the rest:
     has_transfer_candidates -> build_transfer_tasks -> assign_launch_indices
     -> rebuild_node_order + is_topological_order -> can_commit_order -> on_commit -> log_reorder_summary
 
-``run`` is that template on any ``TransferGraph``; ``__call__`` wraps Inductor's snodes
-in the pass's ``snode_graph_type``.
+``run`` is that template on any ``TransferGraph``.  ``__call__`` wraps Inductor's snodes
+in the pass's ``snode_graph_type``, and the FX piece ``EagerAdaptor`` hands it (the
+eager backend never lowers its graph) in its ``eager_graph_type``.
 
 ``build_transfer_tasks`` returning ``None`` leaves the graph untouched.
 ``assign_launch_indices`` returns the placement, anchor -> launch index; the
@@ -37,12 +38,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping
 
+import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 
 from magi_compiler.utils import magi_logger
 
 from .cost import SnodeCostView, default_runtime_ns_fn
-from .graph import SnodeGraph, TransferGraph, rebuild_node_order
+from .graph import EagerGraph, SnodeGraph, TransferGraph, rebuild_node_order
 from .task import TransferTask
 
 DEFAULT_WINDOW_MARGIN_NS = 5_000.0
@@ -63,18 +65,27 @@ class OverlapPass:
     log_prefix = "overlap reorder"
     call_state_type: type[OverlapCallState] = OverlapCallState
     snode_graph_type: type[SnodeGraph] = SnodeGraph  # the view ``__call__`` wraps Inductor's snodes in
+    eager_graph_type: type[EagerGraph] | None = None  # the view it wraps an eager FX piece in; None: snodes only
 
     def __init__(self, runtime_ns_fn=None) -> None:
-        # snode -> ns.  Normally the SnodeCostTable filled by the SnodeCostProfile
-        # pass ahead of this one; Inductor's estimate_op_runtime when run alone.
+        # node -> ns.  Normally the table the profile pass ahead of this one fills (SnodeCostProfile,
+        # or EagerCostProfile under eager); Inductor's estimate_op_runtime when run alone.
         self._runtime_ns_fn = runtime_ns_fn if runtime_ns_fn is not None else default_runtime_ns_fn()
 
     # -- the template -------------------------------------------------------
-    def __call__(self, snodes: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
-        graph = self.snode_graph_type(list(snodes))
+    def __call__(self, nodes: list[BaseSchedulerNode] | fx.GraphModule):
+        """Inductor's scheduler passes a piece's snodes and takes the order back;
+        ``EagerAdaptor`` passes the FX piece, which a commit relinks in place."""
+        graph = self._graph_view(nodes)
         if self.has_transfer_candidates(graph.order):
             self.run(graph)
-        return graph.order
+        return nodes if isinstance(nodes, fx.GraphModule) else graph.order
+
+    def _graph_view(self, nodes: list[BaseSchedulerNode] | fx.GraphModule) -> TransferGraph:
+        if not isinstance(nodes, fx.GraphModule):
+            return self.snode_graph_type(list(nodes))
+        assert self.eager_graph_type is not None, f"{type(self).__name__} runs on Inductor's snodes only"
+        return self.eager_graph_type(nodes)
 
     def run(self, graph: TransferGraph) -> None:
         """The template on any ``TransferGraph``."""

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+from .eager_runtime_estimator import EagerProfilingRuntimeEstimator
 from .materialize_inputs import (
     apply_materialize_inputs,
     get_materialize_inputs_hook,
@@ -22,6 +23,7 @@ from .materialize_inputs import (
 from .runtime_estimator import SnodeProfilingRuntimeEstimator
 
 __all__ = [
+    "EagerProfilingRuntimeEstimator",
     "SnodeProfilingRuntimeEstimator",
     "register_materialize_inputs",
     "get_materialize_inputs_hook",

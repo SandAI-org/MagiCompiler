@@ -24,7 +24,8 @@ Layout, in the order a compile meets it:
 * ``weight_lifecycle`` -- model materialization, host handoff, and device residency.
 * ``deferred_materialization`` -- copy deferred weights once compilation has picked the residents.
 * ``graph/``      -- FX weight pipeline: bind parked weights, splice loads in.
-* ``schedule/``   -- Inductor scheduler pass: place each load, buy residency.
+* ``schedule/``   -- Inductor scheduler pass: place each load, buy residency;
+  ``h2d_eager`` lets that pass run on each FX piece the eager backend compiles.
 * ``cache/``      -- host-slot sidecar next to the piecewise compile cache.
 * ``runtime/``    -- what the compiled graph calls: host weight slots, the pinned slab pool, ``magi::h2d_load``,
   and ``magi::link_*``, which queues NCCL collectives on a shared link stream.

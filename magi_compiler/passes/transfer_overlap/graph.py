@@ -20,26 +20,31 @@ against REAL data dependencies only.  Inductor's fake ``WeakDep`` edges order
 collectives on the comm stream; they are advisory, and the passes exist to
 cross them (see ``SnodeGraph.earliest_legal_index``).
 
-``TransferGraph`` is what ``OverlapPass.run`` asks; ``SnodeGraph`` answers it for
-Inductor's scheduler nodes, deriving the dependency walks from a few per-node
-primitives in ``DependencyGraph``.
+``TransferGraph`` is what ``OverlapPass.run`` asks: ``SnodeGraph`` answers it for
+Inductor's scheduler nodes, ``EagerGraph`` for an eager FX piece Inductor never lowers.
+Both derive the dependency walks from a few per-node primitives in ``DependencyGraph``.
 """
 
 from __future__ import annotations
 
+import operator
 from collections import defaultdict
 from typing import Callable, Iterable, Mapping, Protocol
 
+import torch.fx as fx
 from torch._inductor.comms import _is_fake_dep
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.utils import contains_wait
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from magi_compiler.utils import magi_logger
 
+from .. import eager_utils
+from ..eager_utils import traced_tensor
 from ..snode_utils import is_multi_output
 from ..snode_utils import issues_comm as snode_issues_comm
 from ..snode_utils import link_collective_node
-from .cost import SnodeCostView
+from .cost import EagerCostView, SnodeCostView
 
 UserClassifier = Callable[[object], "tuple[str | None, bool]"]
 
@@ -77,7 +82,7 @@ class TransferGraph(Protocol):
 
 
 class DependencyGraph:
-    """The dependency walks a graph view answers the same way whatever its nodes, from a few per-node primitives.
+    """What ``SnodeGraph`` and ``EagerGraph`` answer the same way, from a few per-node primitives.
 
     A subclass sets ``order``, ``original_index_by_node`` and ``first_movable_index``,
     and says which nodes produce what a node reads (``producers_of``), which nodes
@@ -243,6 +248,68 @@ class SnodeGraph(DependencyGraph):
         """The last snode still reading what the moving nodes or their waits produce."""
         users = {user for source in (*moving_nodes, *waits) for user in self.users_of(source)}
         return max(self.original_index_by_node[node] for node in users.difference(moving_nodes) | set(waits))
+
+
+class EagerGraph(DependencyGraph):
+    """``SnodeGraph`` for an eager FX piece; committing an order relinks its nodes and recompiles it."""
+
+    def __init__(self, graph_module: fx.GraphModule) -> None:
+        self.graph_module = graph_module
+        self.order = list(graph_module.graph.nodes)
+        self.original_index_by_node = {node: index for index, node in enumerate(self.order)}
+        self.first_movable_index = next(
+            (index for index, node in enumerate(self.order) if node.op != "placeholder"), len(self.order)
+        )
+
+    def producers_of(self, node: fx.Node) -> list[fx.Node]:
+        return [producer for producer in node.all_input_nodes if producer.op not in ("placeholder", "get_attr")]
+
+    def users_of(self, node: fx.Node) -> Iterable[fx.Node]:
+        return node.users
+
+    def is_wait(self, node: fx.Node) -> bool:
+        return eager_utils.is_wait(node)
+
+    def is_unpack(self, node: fx.Node) -> bool:
+        return node.target is operator.getitem
+
+    def issues_comm(self, node: fx.Node) -> bool:
+        return eager_utils.issues_comm(node)
+
+    def is_link_collective(self, node: fx.Node) -> bool:
+        return eager_utils.link_collective_op(node) is not None
+
+    def cost_view(self, runtime_ns_fn) -> EagerCostView:
+        return EagerCostView(runtime_ns_fn)
+
+    def last_user_index(self, moving_nodes: list[fx.Node], waits: list[fx.Node]) -> int:
+        """The last node reading what the head moving node produces, through every view of its storage.
+
+        ``waits`` goes unused: the waits read the head, so this walk already reaches them.
+        """
+        head = moving_nodes[0]
+        storage = StorageWeakRef(traced_tensor(head).untyped_storage())
+        last_index = self.original_index_by_node[head]
+        pending, visited = [head], {head}
+        while pending:
+            users = [user for user in pending.pop().users if user not in visited]
+            visited.update(users)
+            last_index = max([last_index, *(self.original_index_by_node[user] for user in users)])
+            pending.extend(user for user in users if _views_storage(user, storage))
+        return last_index
+
+    def commit_order(self, new_order: list[fx.Node]) -> None:
+        for previous, node in zip(new_order, new_order[1:]):
+            previous.append(node)
+        self.order[:] = new_order
+        self.graph_module.graph.lint()
+        self.graph_module.recompile()
+
+
+def _views_storage(node: fx.Node, storage: StorageWeakRef) -> bool:
+    """Whether ``node``'s traced result is a view of ``storage``."""
+    value = traced_tensor(node)
+    return value is not None and StorageWeakRef(value.untyped_storage()) == storage
 
 
 def rebuild_node_order(order: list, original_index_by_node: Mapping, tasks, launch_index_by_anchor: Mapping) -> list:

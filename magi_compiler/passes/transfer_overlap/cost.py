@@ -12,17 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read snode runtimes in nanoseconds and clamp negative estimates to zero.
+"""Read node runtimes in nanoseconds and clamp negative estimates to zero.
 
+``SnodeCostView`` reads Inductor's snodes, ``EagerCostView`` an eager FX piece's nodes.
 Measurement failures belong to the estimator or profiling table; unexpected
 cost-query errors propagate to the caller.
 """
 
 from __future__ import annotations
 
+import torch.fx as fx
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.utils import contains_wait
 
+from .. import eager_utils
 from ..snode_utils import is_compute, is_multi_output
 
 
@@ -67,3 +70,21 @@ class SnodeCostView:
         if contains_wait(snode) or is_multi_output(snode):
             return True
         return self(snode) <= 1.0
+
+
+class EagerCostView:
+    """``SnodeCostView`` over FX nodes: nonnegative ns per node; only compute hides a transfer."""
+
+    def __init__(self, runtime_ns_fn) -> None:
+        self.runtime_ns_fn = runtime_ns_fn
+
+    def __call__(self, node: fx.Node) -> float:
+        return max(0.0, float(self.runtime_ns_fn(node)))
+
+    def compute_prefix_ns(self, order: list[fx.Node]) -> list[float]:
+        """Element ``i``: ns of compute that runs before node ``i``; waits, loads and collectives hide nothing."""
+        compute_prefix_ns = [0.0] * (len(order) + 1)
+        for i, node in enumerate(order):
+            compute_ns = self(node) if eager_utils.is_compute(node) else 0.0
+            compute_prefix_ns[i + 1] = compute_prefix_ns[i] + compute_ns
+        return compute_prefix_ns
