@@ -65,6 +65,7 @@ from torch._inductor.virtualized import V
 
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.dist_utils import get_cpu_gloo_group
+from magi_compiler.utils.envs import IS_PT_212
 
 from .materialize_inputs import apply_materialize_inputs, get_materialize_inputs_hook, op_has_internal_collective
 
@@ -240,11 +241,16 @@ def _concrete_size(s, fallback: int = 1) -> int:
     if not _is_symbolic(s):
         return int(s)
     try:
-        return int(V.graph.sizevars.size_hint(s, fallback=fallback))
+        sizevars = V.graph.sizevars
+        hint = sizevars.optimization_hint if IS_PT_212 else sizevars.size_hint
+        return int(hint(s, fallback=fallback))
     except Exception:  # noqa: BLE001
         pass
     if isinstance(s, torch.SymInt):
-        from torch.fx.experimental.symbolic_shapes import hint_int
+        if IS_PT_212:
+            from torch.fx.experimental.symbolic_shapes import optimization_hint as hint_int
+        else:
+            from torch.fx.experimental.symbolic_shapes import hint_int
 
         return hint_int(s, fallback=fallback)
     return fallback

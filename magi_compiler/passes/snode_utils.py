@@ -26,6 +26,8 @@ from torch._inductor.scheduler import BaseSchedulerNode, FusedSchedulerNode, Gro
 from torch._inductor.utils import contains_collective, contains_wait, is_collective
 from torch._inductor.virtualized import V
 
+from magi_compiler.utils.envs import IS_PT_212
+
 
 @lru_cache(maxsize=1)
 def ce_ag_ops() -> tuple:
@@ -113,11 +115,17 @@ def weight_gathers(order: list[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
     return [s for s in gathers if _tagged_as_weight(s)] or gathers
 
 
+def _size_hint(expr: sympy.Expr, fallback: int) -> int:
+    sizevars = V.graph.sizevars
+    hint = sizevars.optimization_hint if IS_PT_212 else sizevars.size_hint
+    return int(hint(expr, fallback=fallback))
+
+
 def ir_node_bytes(node: ir.IRNode) -> int:
     """Bytes of a single-tensor IR node; a symbolic dimension counts at its size hint."""
     numel = 1
     for d in node.get_size():
-        numel *= int(d) if isinstance(d, (int, sympy.Integer)) else int(V.graph.sizevars.size_hint(d, fallback=0))
+        numel *= int(d) if isinstance(d, (int, sympy.Integer)) else _size_hint(d, fallback=0)
     return numel * node.get_dtype().itemsize
 
 
