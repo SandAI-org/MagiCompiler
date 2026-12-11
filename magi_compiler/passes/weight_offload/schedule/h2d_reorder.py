@@ -286,11 +286,21 @@ class H2dLoadReorder(OverlapPass):
     def _iter_budget_splits(self, tasks):
         """Try residency-first splits, starting at the unhoisted floor or twice the largest load.
         Further splits trade one load's worth of residency for in-flight room."""
+        minimum_inflight_bytes = _unhoisted_inflight_peak_bytes(tasks)
+        largest_load_bytes = max((task.transfer_bytes for task in tasks), default=0)
         if self.weight_budget_bytes <= 0:
-            yield self.max_resident_bytes, self._effective_inflight_budget_bytes(tasks)
+            inflight_budget_bytes = self._effective_inflight_budget_bytes(tasks)
+            if self.max_inflight_bytes > 0 or largest_load_bytes <= 0:
+                yield self.max_resident_bytes, inflight_budget_bytes
+                return
+            max_default_inflight = 2 * minimum_inflight_bytes + largest_load_bytes
+            for _ in range(_MAX_BUDGET_SPLIT_ROUNDS):
+                yield self.max_resident_bytes, inflight_budget_bytes
+                if inflight_budget_bytes >= max_default_inflight:
+                    return
+                inflight_budget_bytes = min(max_default_inflight, inflight_budget_bytes + largest_load_bytes)
             return
         weight_budget_bytes = self.weight_budget_bytes
-        minimum_inflight_bytes = _unhoisted_inflight_peak_bytes(tasks)
         if minimum_inflight_bytes >= weight_budget_bytes:
             magi_logger.warning(
                 "h2d load reorder: device-weight budget %.0f MiB <= unhoisted peak %.1f MiB; residency disabled",
@@ -299,7 +309,6 @@ class H2dLoadReorder(OverlapPass):
             )
             yield 0, minimum_inflight_bytes
             return
-        largest_load_bytes = max((task.transfer_bytes for task in tasks), default=0)
         inflight_budget_bytes = min(weight_budget_bytes, max(minimum_inflight_bytes, 2 * largest_load_bytes))
         for _ in range(_MAX_BUDGET_SPLIT_ROUNDS):
             yield weight_budget_bytes - inflight_budget_bytes, inflight_budget_bytes

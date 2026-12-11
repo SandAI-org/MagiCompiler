@@ -54,7 +54,7 @@ def get_h2d_stream() -> torch.cuda.Stream:
     engines would not go faster for being asked twice at once anyway.
     Without NVLink, NCCL collectives that share the PCIe link queue here too (``link_collective_op``).
     """
-    return torch.cuda.Stream()
+    return torch.cuda.Stream(priority=-1)
 
 
 class _RetiredLoadWave:
@@ -140,6 +140,33 @@ class _RetiredLoads:
 
 
 _RETIRED_LOADS = _RetiredLoads()
+
+
+def wait_for_retired_staging() -> None:
+    """Pace staging allocations against older retired waves so record_stream blocks recycle promptly."""
+    _RETIRED_LOADS.wait_before_alloc()
+
+
+def track_retired_staging(
+    tensors: list[torch.Tensor],
+    *,
+    compute_stream: torch.cuda.Stream,
+    transfer_stream: torch.cuda.Stream,
+    done_event: torch.cuda.Event,
+) -> None:
+    """Register finalizers so host-freed cross-stream staging outputs join the next retirement wave."""
+    load_order = _RETIRED_LOADS.next_load_order()
+    for tensor in tensors:
+        if tensor.nbytes > 0:
+            finalizer = weakref.finalize(
+                tensor.untyped_storage(),
+                _RETIRED_LOADS.record_retired_load,
+                compute_stream=compute_stream,
+                copy_stream=transfer_stream,
+                load_order=load_order,
+                load_done_event=done_event,
+            )
+            finalizer.atexit = False
 
 
 def _h2d_load(shard: torch.Tensor, slot: int) -> torch.Tensor:

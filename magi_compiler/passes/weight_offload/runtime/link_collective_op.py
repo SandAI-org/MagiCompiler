@@ -36,17 +36,16 @@ from typing import Callable
 
 import torch
 import torch._C._distributed_c10d as _c10d
+import torch.distributed.distributed_c10d as _dist_c10d
 
 from magi_compiler.cuda.event_work import EventWork
 
 from ...snode_utils import ALL_GATHER_OP, ALL_TO_ALL_OP, COALESCED_ALL_GATHER_OP
 from ...transfer_overlap import LinkSharing
-from .h2d_op import get_h2d_stream
+from .h2d_op import get_h2d_stream, track_retired_staging, wait_for_retired_staging
 
 _LINK_COLLECTIVE_LIBRARY = torch.library.Library("magi", "FRAGMENT")
 
-_FUNCTIONAL_ALL_GATHER_OUT = torch.ops._c10d_functional.all_gather_into_tensor_out.default
-_FUNCTIONAL_ALL_GATHER_COALESCED = torch.ops._c10d_functional.all_gather_into_tensor_coalesced.default
 _FUNCTIONAL_ALL_TO_ALL = torch.ops._c10d_functional.all_to_all_single.default
 _FUNCTIONAL_WAIT = torch.ops._c10d_functional.wait_tensor.default
 
@@ -54,7 +53,7 @@ _FUNCTIONAL_WAIT = torch.ops._c10d_functional.wait_tensor.default
 @lru_cache(maxsize=1)
 def get_nvlink_stream() -> torch.cuda.Stream:
     """The stream every collective queues on when the collectives share NVLink."""
-    return torch.cuda.Stream()
+    return torch.cuda.Stream(priority=-1)
 
 
 _LINK_STREAM_GETTER_BY_LINK: dict[LinkSharing, Callable[[], torch.cuda.Stream]] = {
@@ -81,46 +80,73 @@ def _queue_behind_compute(link_stream: torch.cuda.Stream) -> None:
 
 
 def _publish_link_completion(
-    outputs: list[torch.Tensor], link_stream: torch.cuda.Stream, wait_for_collective: Callable[[], object]
+    outputs: list[torch.Tensor],
+    link_stream: torch.cuda.Stream,
+    wait_for_collective: Callable[[], object],
+    *,
+    compute_stream: torch.cuda.Stream | None = None,
 ) -> None:
     """Hold the link stream behind the collective, and hand the graph's ``wait_tensor`` an event after it."""
+    if compute_stream is None:
+        compute_stream = torch.cuda.current_stream(link_stream.device)
     with torch.cuda.stream(link_stream):
         # The link stream, not compute, waits for NCCL here.
         wait_for_collective()
         collective_done_event = torch.cuda.Event()
         collective_done_event.record(link_stream)
+    track_retired_staging(
+        outputs, compute_stream=compute_stream, transfer_stream=link_stream, done_event=collective_done_event
+    )
     for tensor in outputs:
         _c10d._register_work(tensor, EventWork(collective_done_event))
 
 
 def _link_all_gather(link_stream: torch.cuda.Stream, shard: torch.Tensor, group_size: int, group_name: str) -> torch.Tensor:
+    # Wait for older retired staging waves so record_stream blocks recycle before allocating new buffers.
+    wait_for_retired_staging()
     # Allocated on the compute stream, like the load outputs; record_stream keeps it until the link is past it.
+    shard = shard.contiguous()
     gathered = torch.empty(_gathered_shape(shard, group_size), dtype=shard.dtype, device=shard.device)
     _queue_behind_compute(link_stream)
+    pg = _dist_c10d._resolve_process_group(group_name)
+    opts = _c10d.AllgatherOptions()
+    opts.asyncOp = False
     with torch.cuda.stream(link_stream):
-        _FUNCTIONAL_ALL_GATHER_OUT(shard, group_size, group_name, out=gathered)
+        # asyncOp=False runs NCCL directly on link_stream (priority=-1) instead of ProcessGroupNCCL's
+        # default priority=0 internal stream, preventing SM starvation behind full-SM compute kernels.
+        work = pg._allgather_base(gathered, shard, opts)
     shard.record_stream(link_stream)
     gathered.record_stream(link_stream)
-    _publish_link_completion([gathered], link_stream, wait_for_collective=lambda: _FUNCTIONAL_WAIT(gathered))
+    _publish_link_completion([gathered], link_stream, wait_for_collective=(work.wait if work is not None else lambda: None))
     return gathered
 
 
 def _link_all_gather_coalesced(
     link_stream: torch.cuda.Stream, shards: list[torch.Tensor], group_size: int, group_name: str
 ) -> list[torch.Tensor]:
-    compute_stream = torch.cuda.current_stream()
+    if not shards:
+        return []
+    wait_for_retired_staging()
+    shards = [shard.contiguous() for shard in shards]
+    gathered = [torch.empty(_gathered_shape(shard, group_size), dtype=shard.dtype, device=shard.device) for shard in shards]
     _queue_behind_compute(link_stream)
+    pg = _dist_c10d._resolve_process_group(group_name)
+    opts = _c10d.AllgatherOptions()
+    opts.asyncOp = False
     with torch.cuda.stream(link_stream):
-        # No out variant exists: outputs come from the link stream's pool and must outlive their compute readers.
-        gathered = list(_FUNCTIONAL_ALL_GATHER_COALESCED(shards, group_size, group_name))
+        with _dist_c10d._coalescing_manager(pg, device=shards[0].device, async_ops=False):
+            for out_tensor, shard in zip(gathered, shards):
+                pg._allgather_base(out_tensor, shard, opts)
     for shard in shards:
         shard.record_stream(link_stream)
     for tensor in gathered:
-        tensor.record_stream(compute_stream)
-    _publish_link_completion(
-        gathered, link_stream, wait_for_collective=lambda: [_FUNCTIONAL_WAIT(tensor) for tensor in gathered]
-    )
+        tensor.record_stream(link_stream)
+    _publish_link_completion(gathered, link_stream, wait_for_collective=lambda: None)
     return gathered
+
+
+def _has_custom_all_to_all_cuda_kernel() -> bool:
+    return torch._C._dispatch_has_kernel_for_dispatch_key("_c10d_functional::all_to_all_single", "CUDA")
 
 
 def _link_all_to_all_single(
@@ -132,14 +158,30 @@ def _link_all_to_all_single(
 ) -> torch.Tensor:
     compute_stream = torch.cuda.current_stream()
     send_tensor = send_tensor.contiguous()
+    if _has_custom_all_to_all_cuda_kernel():
+        _queue_behind_compute(link_stream)
+        with torch.cuda.stream(link_stream):
+            # Model registered a custom CUDA kernel for the functional op: run it on the link stream.
+            received = _FUNCTIONAL_ALL_TO_ALL(send_tensor, output_split_sizes, input_split_sizes, group_name)
+        send_tensor.record_stream(link_stream)
+        received.record_stream(compute_stream)
+        _publish_link_completion([received], link_stream, wait_for_collective=lambda: _FUNCTIONAL_WAIT(received))
+        return received
+
+    # Standard c10d path: allocate on compute_stream (like _link_all_gather and H2D loads) to avoid
+    # creating a separate, unshareable per-stream caching-allocator segment pool on link_stream.
+    wait_for_retired_staging()
+    out_shape = _all_to_all_output_shape(send_tensor, output_split_sizes)
+    received = torch.empty(out_shape, dtype=send_tensor.dtype, device=send_tensor.device)
     _queue_behind_compute(link_stream)
+    pg = _dist_c10d._resolve_process_group(group_name)
+    opts = _c10d.AllToAllOptions()
+    opts.asyncOp = False
     with torch.cuda.stream(link_stream):
-        # The graph's own op rather than c10d's: whichever kernel backs it is what the cost profile measured.
-        received = _FUNCTIONAL_ALL_TO_ALL(send_tensor, output_split_sizes, input_split_sizes, group_name)
+        work = pg.alltoall_base(received, send_tensor, output_split_sizes, input_split_sizes, opts)
     send_tensor.record_stream(link_stream)
-    # Allocated from the link stream's pool, like a coalesced gather's outputs.
-    received.record_stream(compute_stream)
-    _publish_link_completion([received], link_stream, wait_for_collective=lambda: _FUNCTIONAL_WAIT(received))
+    received.record_stream(link_stream)
+    _publish_link_completion([received], link_stream, wait_for_collective=(work.wait if work is not None else lambda: None))
     return received
 
 
