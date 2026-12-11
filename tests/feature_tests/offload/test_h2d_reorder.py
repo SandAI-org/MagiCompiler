@@ -994,8 +994,8 @@ def test_scheduler_rebases_bus_after_exposed_deadline_stall():
     orig_idx = {a: i for i, a in enumerate(anchors)}
     result = scheduler.schedule_transfers_alap(tasks, prefix_ns, orig_idx, float("inf"))
 
-    assert result.unhidden_ns_by_anchor[anchors[0]] == pytest.approx(34e6)
-    assert result.unhidden_ns_by_anchor[anchors[1]] == pytest.approx(0.0)
-    assert result.unhidden_ns_by_anchor[anchors[2]] == pytest.approx(0.0)
+    assert result.exposed_ns_by_anchor[anchors[0]] == pytest.approx(34e6)
+    assert result.exposed_ns_by_anchor[anchors[1]] == pytest.approx(0.0)
+    assert result.exposed_ns_by_anchor[anchors[2]] == pytest.approx(0.0)
     assert result.launch_index_by_anchor[anchors[1]] == 1
     assert result.launch_index_by_anchor[anchors[2]] == 2
