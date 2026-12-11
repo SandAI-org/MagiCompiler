@@ -347,7 +347,7 @@ def test_residency_budget_applies_even_to_fully_hideable_loads(resident_mib, exp
 @pytest.mark.usefixtures("reset_host_weight_store")
 def test_the_residency_budget_buys_out_the_transfer_nothing_can_hide():
     """When two loads exceed one compute window, residency must remove exposed H2D work.
-    Without residency, the later load stays at its wait when hoisting cannot help."""
+    Without residency, the earlier load claims c0 and the later load launches after w0."""
     from magi_compiler.passes.weight_offload import get_global_host_weight_store
 
     def run(resident):
@@ -363,7 +363,7 @@ def test_the_residency_budget_buys_out_the_transfer_nothing_can_hide():
     out, resident = run(0)
     assert not any(resident), "an empty budget buys nothing"
     assert out.index("ld0") < out.index("c0"), "the earlier deadline claims the only window"
-    assert out.index("ld1") + 1 == out.index("w1"), "the one that loses it is not hoisted for nothing"
+    assert out.index("w0") < out.index("ld1") < out.index("u0"), "the later load launches after w0 to overlap u0"
 
     out, resident = run(10 * BYTES_PER_MIB)
     assert resident == [True, False], "the budget takes one of the two off the bus"
@@ -913,3 +913,89 @@ def test_search_resident_weights_brackets_below_one_256th_on_compute_rich_graphs
     )
     resident_bytes = sum(t.transfer_bytes for t in tasks if t.anchor in resident_anchors)
     assert resident_bytes == 40 * BYTES_PER_MIB
+
+
+def test_cold_start_stall_does_not_cascade_into_later_layers():
+    """An exposed cold-start load stalls compute at its own wait and settles its debt there;
+    later layers whose compute hides their loads must still hoist and overlap immediately."""
+    # 20 MiB at 10 GB/s = 2.097 ms per load; 0.1 ms cold-start compute -> ~2.0 ms exposed on L0.
+    # Each following layer has 2.5 ms compute (> 2.097 ms), so L1..L4 must overlap completely.
+    order = [_compute_node("c0", 1e5)]
+    prev_dep = "c0"
+    for i in range(5):
+        order += [
+            _load_node(f"l{i}", 20, slot=i),
+            _wait_node(f"w{i}", f"l{i}"),
+            _compute_node(f"u{i}", 2.5e6, deps=[prev_dep, f"w{i}"]),
+        ]
+        prev_dep = f"u{i}"
+
+    out = _reordered_node_names(order, bandwidth_bytes_per_ns=10.0, max_inflight_bytes=64 * BYTES_PER_MIB)
+
+    # Every layer after L0 must hoist ahead of the previous layer's compute instead of staying serialized.
+    for i in range(1, 5):
+        assert out.index(f"l{i}") < out.index(f"u{i - 1}"), f"l{i} failed to hoist ahead of u{i - 1}: {out}"
+
+
+def test_sustained_bus_deficit_keeps_hoisting_each_layer_instead_of_serializing():
+    """When every layer's load slightly exceeds its compute, each layer should still hoist ahead
+    of the preceding compute and expose only the incremental deficit rather than collapsing to serial."""
+    # 20 MiB at 10 GB/s = 2.097 ms per load vs 1.8 ms compute per layer (~0.3 ms deficit/layer).
+    order = [_compute_node("c0", 1.8e6)]
+    prev_dep = "c0"
+    for i in range(6):
+        order += [
+            _load_node(f"l{i}", 20, slot=i),
+            _wait_node(f"w{i}", f"l{i}"),
+            _compute_node(f"u{i}", 1.8e6, deps=[prev_dep, f"w{i}"]),
+        ]
+        prev_dep = f"u{i}"
+
+    out = _reordered_node_names(order, bandwidth_bytes_per_ns=10.0, max_inflight_bytes=64 * BYTES_PER_MIB)
+
+    for i in range(1, 6):
+        assert out.index(f"l{i}") < out.index(f"u{i - 1}"), f"l{i} collapsed to unhoisted: {out}"
+
+
+def test_scheduler_rebases_bus_after_exposed_deadline_stall():
+    """Verify exact unhidden_ns accounting: a cold-start stall at L0 is exposed once and
+    settled at L0's deadline, leaving L1..L2 fully hidden with zero cascading exposure."""
+    from magi_compiler.passes.transfer_overlap.task import TransferTask
+
+    # prefix_ns: L0 deadline at idx 1 (2 ms), L1 at idx 2 (26 ms), L2 at idx 3 (50 ms)
+    prefix_ns = [0.0, 2e6, 26e6, 50e6, 74e6]
+    anchors = [FakeSnode(f"ld{i}", "load") for i in range(3)]
+    tasks = [
+        TransferTask(
+            anchor=anchors[0],
+            moving_nodes=(),
+            earliest_launch_index=0,
+            deadline_index=1,
+            required_overlap_ns=36e6,
+            last_user_index=2,
+        ),
+        TransferTask(
+            anchor=anchors[1],
+            moving_nodes=(),
+            earliest_launch_index=0,
+            deadline_index=2,
+            required_overlap_ns=23e6,
+            last_user_index=3,
+        ),
+        TransferTask(
+            anchor=anchors[2],
+            moving_nodes=(),
+            earliest_launch_index=0,
+            deadline_index=3,
+            required_overlap_ns=23e6,
+            last_user_index=4,
+        ),
+    ]
+    orig_idx = {a: i for i, a in enumerate(anchors)}
+    result = scheduler.schedule_transfers_alap(tasks, prefix_ns, orig_idx, float("inf"))
+
+    assert result.unhidden_ns_by_anchor[anchors[0]] == pytest.approx(34e6)
+    assert result.unhidden_ns_by_anchor[anchors[1]] == pytest.approx(0.0)
+    assert result.unhidden_ns_by_anchor[anchors[2]] == pytest.approx(0.0)
+    assert result.launch_index_by_anchor[anchors[1]] == 1
+    assert result.launch_index_by_anchor[anchors[2]] == 2

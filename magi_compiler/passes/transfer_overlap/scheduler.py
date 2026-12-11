@@ -61,7 +61,7 @@ class _GapPlacement:
 
     start_ns: float
     exposed_ns: float
-    link_free_ns: float  # when the next transfer may start: its own end, or once the collective it runs into is done
+    link_free_ns: float  # when the next transfer may start on the compute axis (rebased after a stall)
     runs_into_window: bool
 
 
@@ -136,7 +136,10 @@ def _place_from(
         if runs_into_window:
             link_free_ns = blocked_windows_ns[next_window_index][1]
         else:
-            link_free_ns = candidate_start_ns + duration_ns
+            # If the transfer overflows its own deadline, compute stalls at deadline_ns for
+            # exposed_ns; both compute and the link resume together at deadline_ns on the
+            # compute axis, so the stall does not carry phantom debt into later transfers.
+            link_free_ns = min(candidate_start_ns + duration_ns, max(candidate_start_ns, deadline_ns))
         if best_placement is None or exposed_ns < best_placement.exposed_ns:
             best_placement = _GapPlacement(candidate_start_ns, exposed_ns, link_free_ns, runs_into_window)
         if not runs_into_window:
