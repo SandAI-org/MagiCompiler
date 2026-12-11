@@ -178,20 +178,19 @@ jobs:
     # Covered: api_tests, example_inference, feature_tests,
     #          magi_depyf, model_tests, perf_tests, torch_native_tests
     #
-    # The matrix lists the longest shards first: runners are shared, and
-    # jobs are picked up roughly in matrix order.  No shard should take
-    # much more than ~8 min of tests; split one that grows past that.
+    # The slowest shard sets the wall time of a run; keep each shard under
+    # ~10 min of tests and split one that grows past that.
     #
     # Shard split rationale (10 shards):
+    #   perf               – GPU timing-sensitive, isolated for independent rerun
+    #   api                – magi_compile API surface (compile / nested / custom-op / dynamic)
+    #   model              - end-to-end training and inference
+    #   feature-fsdp       – FSDP overlap (torchrun subprocess tests)
+    #   feature-offload    – H2D weight offload (torchrun subprocess tests)
     #   feature-cache      – cache invariant / topology / artifact management
     #   feature-cache-dist – multi-process cache tests (offload cache, DTensor save)
-    #   feature-offload    – H2D weight offload (torchrun subprocess tests)
-    #   feature-fsdp       – FSDP overlap (torchrun subprocess tests)
-    #   feature-runtime    – CUDA graph, symbolic shapes, profiling, offload
-    #   api                – magi_compile API surface (compile / nested / custom-op / dynamic)
-    #   perf               – GPU timing-sensitive, isolated for independent rerun
-    #   model              - end-to-end training and inference
     #   feature-pass       – inductor passes (CUTLASS EVT → separate ci:evt workflow)
+    #   feature-runtime    – CUDA graph, symbolic shapes, profiling, offload
     #   depyf              – mostly CPU-only bytecode decompile roundtrips
 
     test:
@@ -203,24 +202,24 @@ jobs:
             fail-fast: false
             matrix:
                 include:
+                -   shard: perf
+                    paths: tests/perf_tests/
+                -   shard: api
+                    paths: tests/api_tests/
+                -   shard: model
+                    paths: tests/model_tests/ tests/example_inference/
+                -   shard: feature-fsdp
+                    paths: tests/feature_tests/fsdp/
+                -   shard: feature-offload
+                    paths: tests/feature_tests/offload/
                 -   shard: feature-cache
                     paths: tests/feature_tests/cache/ --ignore=tests/feature_tests/cache/test_offload_cache.py --ignore=tests/feature_tests/cache/test_dtensor_cache_save.py
                 -   shard: feature-cache-dist
                     paths: tests/feature_tests/cache/test_offload_cache.py tests/feature_tests/cache/test_dtensor_cache_save.py
-                -   shard: feature-offload
-                    paths: tests/feature_tests/offload/
-                -   shard: feature-fsdp
-                    paths: tests/feature_tests/fsdp/
-                -   shard: feature-runtime
-                    paths: tests/feature_tests/ tests/torch_native_tests/ --ignore=tests/feature_tests/fsdp --ignore=tests/feature_tests/offload --ignore=tests/feature_tests/cache --ignore=tests/feature_tests/pass
-                -   shard: api
-                    paths: tests/api_tests/
-                -   shard: perf
-                    paths: tests/perf_tests/
-                -   shard: model
-                    paths: tests/model_tests/ tests/example_inference/
                 -   shard: feature-pass
                     paths: tests/feature_tests/pass/ --ignore=tests/feature_tests/pass/test_matmul_epilogue_fusion.py
+                -   shard: feature-runtime
+                    paths: tests/feature_tests/ tests/torch_native_tests/ --ignore=tests/feature_tests/fsdp --ignore=tests/feature_tests/offload --ignore=tests/feature_tests/cache --ignore=tests/feature_tests/pass
                 -   shard: depyf
                     paths: tests/magi_depyf/
         container:
