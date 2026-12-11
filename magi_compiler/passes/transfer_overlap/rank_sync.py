@@ -63,6 +63,9 @@ compiles turn it off.
 | eager piece   | ``EagerCostProfile`` and              | WORLD      | ``_compiles_in_rank_lockstep`` | compiling ranks  |
 |               | ``measure_shared_keys_in_lockstep``   |            |                                |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
+| eager piece   | FSDP reorder                          | WORLD      | enable_overlap, any cost_mode  | compiling ranks  |
+|               | (negotiate / align / agree)           |            |                                |                  |
++---------------+---------------------------------------+------------+--------------------------------+------------------+
 
 What follows from it:
 

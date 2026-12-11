@@ -30,6 +30,7 @@ from unittest import mock
 import torch
 import torch.distributed as dist
 import torch.fx as fx
+from torch._inductor import config as inductor_config
 from torch.distributed.tensor import DTensor
 
 from magi_compiler.config import CudaGraphMode, FSDPConfig, OffloadConfig
@@ -38,6 +39,7 @@ from magi_compiler.passes.fsdp_overlap import (
     FsdpAutoBucket,
     FsdpOverlapReorder,
     bind_weights_for_copy_engine,
+    inline_checkpointed_redistributes,
     lower_prim_redistribute_to_collectives,
     rewrite_weight_ag_to_copy_engine,
 )
@@ -115,8 +117,7 @@ def build_transfer_overlap_passes(
 
     Inductor's scheduler runs them as ``reorder_for_compute_comm_overlap_passes`` on its nodes,
     ``EagerAdaptor`` on the FX graph.  The cost profile runs first and fills the cost table every
-    later pass reads.  FSDP's reorders run under Inductor only, so the eager backend measures
-    costs only for the load placement.
+    later pass reads.  Both backends run the same FSDP bucketing and reorder.
     """
     any_rank_inserted_loads = _any_rank_inserted_loads(offload_config=offload_config, loads_inserted=loads_inserted)
     if not (fsdp_config.enable_overlap or any_rank_inserted_loads):
@@ -127,11 +128,14 @@ def build_transfer_overlap_passes(
     passes: list = []
     if backend == "eager":
         costs = EagerCostTable()
-        if any_rank_inserted_loads:
-            estimator = EagerProfilingRuntimeEstimator(
-                sync_across_ranks=sync_across_ranks, link_bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(offload_config)
-            )
-            passes.append(EagerCostProfile(costs, estimator))
+        estimator = EagerProfilingRuntimeEstimator(
+            sync_across_ranks=sync_across_ranks, link_bandwidth_bytes_per_ns=_eager_link_bandwidth_bytes_per_ns(offload_config)
+        )
+        passes.append(EagerCostProfile(costs, estimator))
+        if fsdp_config.enable_overlap:
+            if fsdp_config.cost_mode == "analytical":
+                magi_logger.info("FSDP overlap on the eager backend: no analytical estimate for FX nodes; profiling instead")
+            passes += _fsdp_overlap_passes(fsdp_config=fsdp_config, link_sharing=link_sharing, costs=costs)
     else:
         costs = SnodeCostTable()
         # Custom ops count as internal collectives and stay at an analytical 0 until
@@ -167,6 +171,11 @@ def _inductor_reorders(
     """
     if not fsdp_config.enable_overlap:
         return list(default_passes or ())
+    return _fsdp_overlap_passes(fsdp_config=fsdp_config, link_sharing=link_sharing, costs=costs)
+
+
+def _fsdp_overlap_passes(*, fsdp_config: FSDPConfig, link_sharing: LinkSharing, costs) -> list:
+    """The gather bucketing and placement both backends run: Inductor on its scheduler nodes, eager on its FX graph."""
     passes: list = []
     if fsdp_config.bucket_mode == "auto":
         # Ahead of the FSDP reorder, which places the merged gathers;
@@ -192,6 +201,18 @@ def _inductor_reorders(
 def _h2d_bandwidth_bytes_per_ns(offload_config: OffloadConfig) -> float:
     """The configured H2D bandwidth, or this rank's probe of it (measured once per process)."""
     return get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(offload_config.offload_h2d_bandwidth_gbps)
+
+
+def _eager_link_bandwidth_bytes_per_ns(offload_config: OffloadConfig) -> float:
+    """What the eager estimator prices a collective it cannot replay at.
+
+    The H2D bandwidth when the graph offloads, as the collectives may share PCIe with
+    the loads; otherwise Inductor's intra-node bandwidth, the one its own NCCL estimate
+    uses, so a graph without offload never probes H2D.
+    """
+    if offload_config.graph_weight_offload:
+        return _h2d_bandwidth_bytes_per_ns(offload_config)
+    return float(inductor_config.intra_node_bw)  # GB/s, which is bytes/ns
 
 
 def _h2d_load_reorder(*, offload_config: OffloadConfig, link_sharing: LinkSharing, runtime_ns_fn=None) -> H2dLoadReorder:
@@ -301,6 +322,8 @@ class WeightTransferPipeline:
         """Rewrite ``graph`` in place; return the passes the backend runs on each split piece, or None to leave
         Inductor's own.  Inductor's scheduler runs them on its nodes; ``EagerAdaptor`` on the FX piece."""
         if self._lowers_weight_gathers:
+            if self._backend == "eager":
+                inline_checkpointed_redistributes(graph)
             lower_prim_redistribute_to_collectives(graph)
         if self._fsdp_config.enable_overlap:
             magi_logger.info(

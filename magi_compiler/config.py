@@ -301,7 +301,7 @@ class FSDPConfig(BaseModel):
     enable_overlap: bool = Field(
         False,
         description=(
-            "Bucket SimpleFSDP weight all-gathers during scheduling (bucket_mode) and install the "
+            "Bucket SimpleFSDP weight all-gathers at compile time (bucket_mode) and install the "
             "latest-safe-launch reorder pass that hoists each all-gather launch just far enough upstream for "
             "compute to hide it. Requires cudagraph_mode=NONE. Applies only to graphs compiled with "
             "disable_graph_split=True, which lower the gathers to explicit collectives whenever this or "
@@ -311,8 +311,8 @@ class FSDPConfig(BaseModel):
     bucket_mode: Literal["none", "auto"] = Field(
         "auto",
         description=(
-            "'none': one all-gather and wait per weight. 'auto': merge small weight gathers during Inductor "
-            "scheduling using the cost model and auto_bucket_overhead_ratio. Supports NCCL and copy-engine gathers."
+            "'none': one all-gather and wait per weight. 'auto': merge small weight gathers at compile time, on "
+            "either backend, using the cost model and auto_bucket_overhead_ratio. Supports NCCL and copy-engine gathers."
         ),
     )
     bucket_size_mib: int = Field(

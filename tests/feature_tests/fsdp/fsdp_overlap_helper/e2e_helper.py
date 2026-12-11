@@ -26,10 +26,10 @@ graph contains an opaque extern call alongside the
 weight ``prim_redistribute`` nodes the lowering pass rewrites.
 
 Run: torchrun --nproc_per_node=N tests/feature_tests/fsdp_overlap_helper/e2e_helper.py
-     [--cost-mode analytical|profile_sync]
+     [--cost-mode analytical|profile_sync] [--backend inductor|eager]
 
 Markers printed on rank 0 (grepped by the test):
-  E2E_CONFIG world=<n> cost_mode=<m>
+  E2E_CONFIG world=<n> cost_mode=<m> backend=<b>
   E2E_COMPILED            (compiled callable produced, forward ran)
   E2E_NUMERIC rel=<f> ok=<bool>   (compiled vs eager output)
   E2E_PASS / E2E_FAIL
@@ -89,6 +89,7 @@ class TinyModel(nn.Module):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cost-mode", default="analytical", choices=["analytical", "profile_sync"])
+    ap.add_argument("--backend", default="inductor", choices=["inductor", "eager"])
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--n-layers", type=int, default=4)
     args = ap.parse_args()
@@ -106,7 +107,7 @@ def main() -> None:
     os.environ.setdefault("MAGI_LOGGING_LEVEL", "INFO")
 
     if rank == 0:
-        print(f"E2E_CONFIG world={world_size} cost_mode={args.cost_mode}", flush=True)
+        print(f"E2E_CONFIG world={world_size} cost_mode={args.cost_mode} backend={args.backend}", flush=True)
 
     from torchtitan.experiments.simple_fsdp.simple_fsdp import data_parallel
 
@@ -128,6 +129,7 @@ def main() -> None:
     model = data_parallel(model, mesh, mode="fully_shard")
 
     def _patch(cfg):
+        cfg.backend = args.backend
         cfg.compile_mode = CompileMode.MAGI_COMPILE
         cfg.cudagraph_mode = CudaGraphMode.NONE
         cfg.disable_graph_split = True
