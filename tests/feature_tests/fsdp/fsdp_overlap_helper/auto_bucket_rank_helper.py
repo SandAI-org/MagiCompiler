@@ -101,9 +101,8 @@ def _check_candidate_negotiation() -> bool:
         seen["n"] = candidate_count
         return consensus
 
-    with (
-        patch.object(FsdpAutoBucket, "_collect_candidates", staticmethod(candidates)),
-        patch.object(rank_sync, "negotiate_placement_mode", negotiate),
+    with patch.object(FsdpAutoBucket, "_collect_candidates", staticmethod(candidates)), patch.object(
+        rank_sync, "negotiate_placement_mode", negotiate
     ):
         snodes = [_CandidateSnode() for _ in range(3)]
         out = FsdpAutoBucket(runtime_ns_fn=lambda s: 0.0)(snodes)
