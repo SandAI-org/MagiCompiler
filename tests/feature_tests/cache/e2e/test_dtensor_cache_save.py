@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 import torch
 
-_HELPER = Path(__file__).parent / "cache_reuse_helper" / "dtensor_cache_save_helper.py"
+_HELPER = Path(__file__).parents[1] / "cache_reuse_helper" / "dtensor_cache_save_helper.py"
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 requires_torchrun = pytest.mark.skipif(shutil.which("torchrun") is None, reason="requires torchrun")

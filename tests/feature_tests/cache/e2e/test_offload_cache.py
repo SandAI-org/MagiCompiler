@@ -426,7 +426,7 @@ def test_bind_miss_raises_when_assert_cache_hit(tmp_path: Path, baked_index: boo
 
 def _compile_then_replay(tmp_path: Path, helper: str, *args: str, **env: str) -> list[dict]:
     """Run ``helper`` twice on one cache, in fresh processes: the first compiles, the second replays."""
-    helper_path = Path(__file__).parent / "cache_reuse_helper" / helper
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / helper
     env = {**os.environ, "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache"), **env}
     reports = []
     for name in ("compile", "replay"):
@@ -474,7 +474,7 @@ def test_aot_retrace_caches_where_its_replay_looks(tmp_path: Path):
 @pytest.mark.parametrize("sidecar_failure", [None, "missing", "mismatch"])
 def test_offload_cache_reuse_across_processes(tmp_path: Path, sidecar_failure: str | None):
     """A sidecar miss must rebuild residency despite warm Torch caches, then allow artifact replay."""
-    helper_path = Path(__file__).parent / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
     cache_root = tmp_path / "cache"
     cold_run_report_path = tmp_path / "bake.json"
     replay_report_path = tmp_path / "verify.json"
@@ -546,7 +546,7 @@ def test_offload_cache_hits_after_bake_restart_analysis(tmp_path: Path):
     The retrace re-entered ``_init_cache`` with the overlap passes of the first trace in the Inductor config, whose
     ``str()`` holds object addresses: the bake saved under a per-process hash, and the verify missed its sidecar.
     """
-    helper_path = Path(__file__).parent / "cache_reuse_helper" / "offload_restart_analysis_helper.py"
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / "offload_restart_analysis_helper.py"
     cache_root = tmp_path / "cache"
     env = {**os.environ, "MAGI_LOGGING_LEVEL": "info", "MAGI_COMPILE_CACHE_ROOT_DIR": str(cache_root)}
 
@@ -585,7 +585,7 @@ def test_sidecar_miss_on_one_rank_recompiles_every_rank(tmp_path: Path, sidecar_
 
     Inductor issues WORLD collectives in both modes, so a rank replaying its artifact alone would hang its peer.
     """
-    helper_path = Path(__file__).parent / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
     cache_root = tmp_path / "cache"
     env = {**os.environ, "MAGI_LOGGING_LEVEL": "info", "MAGI_COMPILE_CACHE_ROOT_DIR": str(cache_root)}
 
