@@ -44,7 +44,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 from magi_compiler.utils import magi_logger
 
 from .cost import SnodeCostView, default_runtime_ns_fn
-from .graph import SnodeGraph, TransferGraph, rebuild_node_order
+from .graph import EagerGraph, SnodeGraph, TransferGraph, rebuild_node_order
 from .task import TransferTask
 
 DEFAULT_WINDOW_MARGIN_NS = 5_000.0
@@ -65,7 +65,7 @@ class OverlapPass:
     log_prefix = "overlap reorder"
     call_state_type: type[OverlapCallState] = OverlapCallState
     snode_graph_type: type[SnodeGraph] = SnodeGraph  # the view ``__call__`` wraps Inductor's snodes in
-    eager_graph_type: type | None = None  # the view it wraps an eager FX piece in; None: snodes only
+    eager_graph_type: type[EagerGraph] | None = None  # the view it wraps an eager FX piece in; None: snodes only
 
     def __init__(self, runtime_ns_fn=None) -> None:
         # node -> ns.  Normally the table the profile pass ahead of this one fills (SnodeCostProfile,
