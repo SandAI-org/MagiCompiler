@@ -61,7 +61,7 @@ class _GapPlacement:
 
     start_ns: float
     exposed_ns: float
-    link_free_ns: float  # when the next transfer may start: its own end, or once the collective it runs into is done
+    link_free_ns: float  # when the next transfer may start on the compute axis (rebased after a stall)
     runs_into_window: bool
 
 
@@ -136,7 +136,10 @@ def _place_from(
         if runs_into_window:
             link_free_ns = blocked_windows_ns[next_window_index][1]
         else:
-            link_free_ns = candidate_start_ns + duration_ns
+            # If the transfer overflows its own deadline, compute stalls at deadline_ns for
+            # exposed_ns; both compute and the link resume together at deadline_ns on the
+            # compute axis, so the stall does not carry phantom debt into later transfers.
+            link_free_ns = min(candidate_start_ns + duration_ns, max(candidate_start_ns, deadline_ns))
         if best_placement is None or exposed_ns < best_placement.exposed_ns:
             best_placement = _GapPlacement(candidate_start_ns, exposed_ns, link_free_ns, runs_into_window)
         if not runs_into_window:
@@ -196,35 +199,44 @@ def latest_legal_launch_index(
     return min(latest_index, max(earliest_index, previous_launch_index, launch_index))
 
 
+def _held_back_by_inflight_budget(
+    task: TransferTask, release_ns: float, placement: _GapPlacement, compute_prefix_ns: list[float]
+) -> bool:
+    """The in-flight floor is the limit only when relaxing it would have started the
+    transfer sooner; otherwise the link was full regardless."""
+    floor_delayed_release = release_ns > compute_prefix_ns[task.earliest_launch_index]
+    return floor_delayed_release and release_ns > placement.start_ns - task.required_overlap_ns
+
+
 def schedule_transfers_alap(
     tasks: list[TransferTask],
     compute_prefix_ns: list[float],
     original_index_by_node: dict,
     inflight_budget_bytes: float,
     *,
-    off_bus_anchors: frozenset = frozenset(),
+    resident_anchors: frozenset = frozenset(),
     blocked_windows_ns: Sequence = (),
 ) -> ScheduleResult:
     """Place transfers in deadline order on one serial resource, each as late as possible.
 
     Reserve each task's unhoisted live range before moving any task.
     A backward pass computes latest finishes;
-    a forward pass places launches within dependency, bus and live-byte limits.
-    Tasks whose anchor is in ``off_bus_anchors`` stay put and use no bus time or in-flight budget."""
-    tasks_on_bus = [t for t in tasks if t.anchor not in off_bus_anchors]
+    a forward pass places launches within dependency, link and live-byte limits.
+    Tasks whose anchor is in ``resident_anchors`` stay put and use no link time or in-flight budget."""
+    tasks_on_link = [t for t in tasks if t.anchor not in resident_anchors]
     inflight_memory = InflightMemoryBudget(inflight_budget_bytes)
-    for task in tasks_on_bus:
+    for task in tasks_on_link:
         inflight_memory.reserve_live_range(unhoisted_index(task), task.last_user_index, task.transfer_bytes)
 
-    tasks_by_deadline = sorted(tasks_on_bus, key=lambda t: (t.deadline_index, original_index_by_node[t.anchor]))
+    tasks_by_deadline = sorted(tasks_on_link, key=lambda t: (t.deadline_index, original_index_by_node[t.anchor]))
     finish_ns_by_anchor = latest_finish_times_ns(tasks_by_deadline, compute_prefix_ns, blocked_windows_ns)
     window_starts_ns = [window_start_ns for window_start_ns, _ in blocked_windows_ns]
 
     launch_index_by_anchor: dict = {}
-    unhidden_ns_by_anchor: dict = {}
+    exposed_ns_by_anchor: dict = {}
     inflight_budget_limited_anchors: set = set()
     window_straddling_anchors: set = set()
-    bus_available_ns = 0.0
+    link_free_ns = 0.0
     previous_launch_index = -1
     for task in tasks_by_deadline:
         inflight_memory.release_live_range(unhoisted_index(task), task.last_user_index, task.transfer_bytes)
@@ -236,33 +248,28 @@ def schedule_transfers_alap(
         release_ns = compute_prefix_ns[earliest_launch_index]
         requested_start_ns = max(release_ns, finish_ns_by_anchor[task.anchor] - task.required_overlap_ns)
         placement = _place_from(
-            max(requested_start_ns, bus_available_ns),
+            max(requested_start_ns, link_free_ns),
             compute_prefix_ns[task.deadline_index],
             task.required_overlap_ns,
             blocked_windows_ns,
             window_starts_ns,
         )
-        transfer_start_ns = placement.start_ns
-        bus_available_ns = placement.link_free_ns
-        unhidden_ns = placement.exposed_ns
-        unhidden_ns_by_anchor[task.anchor] = unhidden_ns
+        link_free_ns = placement.link_free_ns
+        exposed_ns_by_anchor[task.anchor] = placement.exposed_ns
         if placement.runs_into_window:
             window_straddling_anchors.add(task.anchor)
-        # The in-flight floor is the limit only when relaxing it would have
-        # started the transfer sooner; otherwise the resource was full regardless.
-        inflight_floor_delayed_release = release_ns > compute_prefix_ns[task.earliest_launch_index]
-        if unhidden_ns > 0 and inflight_floor_delayed_release and release_ns > transfer_start_ns - task.required_overlap_ns:
+        if placement.exposed_ns > 0 and _held_back_by_inflight_budget(task, release_ns, placement, compute_prefix_ns):
             inflight_budget_limited_anchors.add(task.anchor)
 
         launch_index = latest_legal_launch_index(
-            compute_prefix_ns, transfer_start_ns, earliest_launch_index, task.deadline_index, previous_launch_index
+            compute_prefix_ns, placement.start_ns, earliest_launch_index, task.deadline_index, previous_launch_index
         )
         launch_index_by_anchor[task.anchor] = launch_index
         previous_launch_index = launch_index
         inflight_memory.reserve_live_range(launch_index, task.last_user_index, task.transfer_bytes)
     return ScheduleResult(
         launch_index_by_anchor=launch_index_by_anchor,
-        unhidden_ns_by_anchor=unhidden_ns_by_anchor,
+        exposed_ns_by_anchor=exposed_ns_by_anchor,
         inflight_budget_limited_anchors=frozenset(inflight_budget_limited_anchors),
         window_straddling_anchors=frozenset(window_straddling_anchors),
     )

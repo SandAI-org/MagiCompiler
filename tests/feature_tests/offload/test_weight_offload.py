@@ -28,6 +28,7 @@ cases also cover ranks whose offload pass inserts no load. Runtime and integrati
 """
 
 import os
+import pickle
 
 import pytest
 import torch
@@ -1368,6 +1369,15 @@ def test_host_first_uses_the_current_class_apply_after_installation():
     assert module.weight.dtype is torch.float64
 
 
+def test_host_first_module_survives_a_pickle_round_trip():
+    """AOT guards pickle a guarded module with its ``__dict__``, the installed ``_apply`` included."""
+    module = pickle.loads(pickle.dumps(_install_host_first_hooks(torch.nn.Linear(4, 4, bias=False))))
+    module.double()
+
+    assert module._apply.args == (module,)
+    assert module.weight.dtype is torch.float64
+
+
 @requires_cuda
 @pytest.mark.parametrize("probe_stage", ["cpu_move", "cuda_move", "dtype"])
 @pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
@@ -1736,24 +1746,6 @@ def test_a_meta_built_module_called_before_its_handoff_is_rejected():
     module.to_empty(device="cuda")
     with pytest.raises(RuntimeError, match="still in the pageable staging"):
         module(torch.randn(8, 64, device="cuda"))
-
-
-def test_graph_weight_offload_refuses_aot_before_parking_anything():
-    """AOT replay cannot remap baked host slots, so the combination must fail at compile setup."""
-    from magi_compiler import magi_compile
-    from magi_compiler.config import CompileMode
-    from magi_compiler.passes.weight_offload.weight_lifecycle import get_offload_state
-
-    def patch(cfg):
-        cfg.compile_mode = CompileMode.MAGI_COMPILE
-        cfg.aot = True
-        cfg.offload_config.graph_weight_offload = True
-        return cfg
-
-    module = _CompiledWeightModule(rows=256, cols=64)
-    with pytest.raises(ValueError, match="does not support aot=True"):
-        magi_compile(module, config_patch=patch, dynamic_arg_dims={"x": 0})
-    assert get_offload_state(module) is None
 
 
 def test_graph_weight_offload_refuses_split_graphs_before_parking_anything():

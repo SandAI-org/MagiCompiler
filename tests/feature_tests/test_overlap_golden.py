@@ -202,9 +202,9 @@ _H2D_CASES = [
     ("h2d_inflight_s3", 3, 10, {"max_inflight_bytes": 24 * BYTES_PER_MIB}),
     ("h2d_resident_s5", 5, 10, {"max_resident_bytes": 24 * BYTES_PER_MIB}),
     ("h2d_device_s7", 7, 12, {"weight_budget_bytes": 64 * BYTES_PER_MIB}),
-    ("h2d_util_s9", 9, 10, {"bus_utilization": 0.6, "max_resident_bytes": 32 * BYTES_PER_MIB}),
+    ("h2d_util_s9", 9, 10, {"link_utilization": 0.6, "max_resident_bytes": 32 * BYTES_PER_MIB}),
     ("h2d_slowbus_s10", 10, 10, {"bandwidth_bytes_per_ns": 2.0, "max_resident_bytes": 40 * BYTES_PER_MIB}),
-    ("h2d_margin_s11", 11, 10, {"window_margin_ns": 2e5, "window_scale": 1.3}),
+    ("h2d_margin_s11", 11, 10, {"window_margin_ns": 2e5}),
 ]
 
 
@@ -306,7 +306,7 @@ def test_h2d_schedule_is_frozen(golden, key, seed, n, kwargs):
             shard.untyped_storage().resize_(0)
             slots.append(get_global_host_weight_store().bind_host_buffer(host, shard, parameter_name=f"w{i}"))
         order = _h2d_graph(seed, slots)
-        params = {"bandwidth_bytes_per_ns": 10.0, "window_margin_ns": 0.0, "bus_utilization": 0.9, **kwargs}
+        params = {"bandwidth_bytes_per_ns": 10.0, "window_margin_ns": 0.0, "link_utilization": 0.9, **kwargs}
         reorder = H2dLoadReorder(runtime_ns_fn=lambda s: s.runtime_ns, **params)
         names = [s.name for s in reorder(order)]
         resident = [i for i, slot in enumerate(slots) if get_global_host_weight_store().is_resident(slot)]
@@ -322,14 +322,14 @@ def test_h2d_schedule_is_frozen(golden, key, seed, n, kwargs):
 _GOLDEN = {
     "fsdp_coalesced_s1_1.0_5000": "ag0 mo0_0 mo0_1 mo0_2 embed w0_0 w0_1 w0_2 view0 mm0 pw0 ag1 mo1_0 mo1_1 mo1_2 attn0 w1_0 w1_1 w1_2 view1 mm1 pw1 ag2 mo2_0 mo2_1 attn1 w2_0 w2_1 view2 ag3 mo3_0 mo3_1 mm2 pw2 attn2 w3_0 w3_1 view3 mm3 pw3 ag4 mo4_0 mo4_1 attn3 w4_0 w4_1 view4 mm4 pw4 head",
     "fsdp_coalesced_s1_1.5_0": "ag0 mo0_0 mo0_1 mo0_2 embed w0_0 w0_1 w0_2 view0 mm0 pw0 ag1 mo1_0 mo1_1 mo1_2 attn0 w1_0 w1_1 w1_2 view1 mm1 pw1 ag2 mo2_0 mo2_1 attn1 w2_0 w2_1 view2 ag3 mo3_0 mo3_1 mm2 pw2 attn2 w3_0 w3_1 view3 mm3 pw3 ag4 mo4_0 mo4_1 attn3 w4_0 w4_1 view4 mm4 pw4 head",
-    "fsdp_plain_s1_1.0_5000": "ag0 embed w0 view0 ag1 mm0 pw0 w1 view1 ag2 mm1 pw1 w2 view2 ag3 mm2 pw2 w3 view3 mm3 ag4 pw3 w4 view4 mm4 pw4 head",
-    "fsdp_plain_s1_1.5_0": "ag0 embed w0 view0 ag1 mm0 pw0 w1 view1 mm1 pw1 ag2 w2 view2 ag3 mm2 pw2 w3 view3 mm3 pw3 ag4 w4 view4 mm4 pw4 head",
-    "fsdp_prep_s1_1.0_5000": "ld0 lw0 cast0 ag0 embed w0 view0 ld1 lw1 cast1 ag1 mm0 pw0 w1 view1 ld2 lw2 cast2 ag2 mm1 pw1 w2 view2 ld3 lw3 cast3 ag3 mm2 pw2 w3 view3 mm3 ld4 lw4 cast4 ag4 pw3 w4 view4 mm4 pw4 head",
-    "fsdp_prep_s1_1.5_0": "ld0 lw0 cast0 ag0 embed w0 view0 ld1 lw1 cast1 ag1 mm0 pw0 w1 view1 mm1 pw1 ld2 lw2 cast2 ag2 w2 view2 ld3 lw3 cast3 ag3 mm2 pw2 w3 view3 mm3 pw3 ld4 lw4 cast4 ag4 w4 view4 mm4 pw4 head",
+    "fsdp_plain_s1_1.0_5000": "ag0 embed w0 view0 ag1 ag2 mm0 pw0 w1 view1 mm1 pw1 w2 view2 ag3 mm2 pw2 w3 view3 mm3 ag4 pw3 w4 view4 mm4 pw4 head",
+    "fsdp_plain_s1_1.5_0": "ag0 embed w0 view0 ag1 mm0 pw0 w1 view1 ag2 mm1 pw1 w2 view2 ag3 mm2 pw2 w3 view3 mm3 ag4 pw3 w4 view4 mm4 pw4 head",
+    "fsdp_prep_s1_1.0_5000": "ld0 lw0 cast0 ag0 embed w0 view0 ld1 lw1 cast1 ag1 ld2 lw2 cast2 ag2 mm0 pw0 w1 view1 mm1 pw1 w2 view2 ld3 lw3 cast3 ag3 mm2 pw2 w3 view3 mm3 ld4 lw4 cast4 ag4 pw3 w4 view4 mm4 pw4 head",
+    "fsdp_prep_s1_1.5_0": "ld0 lw0 cast0 ag0 embed w0 view0 ld1 lw1 cast1 ag1 mm0 pw0 w1 view1 ld2 lw2 cast2 ag2 mm1 pw1 w2 view2 ld3 lw3 cast3 ag3 mm2 pw2 w3 view3 mm3 ld4 lw4 cast4 ag4 pw3 w4 view4 mm4 pw4 head",
     "h2d_default_s1": ("ld0 embed w0 mm0 pw0 ld1 attn0 w1 ld2 mm1 ld3 pw1 w2 mm2 pw2 w3 mm3 pw3 ld4 attn3 w4 ld5 mm4 pw4 w5 mm5 pw5 ld6 attn5 w6 mm6 pw6 ld7 attn6 w7 mm7 pw7 head", []),
     "h2d_device_s7": ("embed ld0 w0 mm0 pw0 attn0 ld1 w1 mm1 pw1 ld2 w2 mm2 pw2 attn2 ld3 w3 mm3 pw3 attn3 ld4 w4 ld5 mm4 pw4 w5 mm5 pw5 attn5 ld6 w6 mm6 pw6 ld7 attn6 w7 ld8 mm7 pw7 w8 ld9 mm8 pw8 w9 mm9 pw9 ld10 attn9 w10 ld11 mm10 pw10 w11 mm11 pw11 head", [0, 1, 2, 3, 4, 6]),
     "h2d_inflight_s3": ("ld0 embed w0 ld1 mm0 pw0 w1 mm1 pw1 ld2 attn1 w2 ld3 mm2 pw2 w3 ld4 mm3 pw3 w4 ld5 mm4 pw4 w5 ld6 mm5 pw5 w6 ld7 mm6 pw6 w7 mm7 pw7 ld8 attn7 w8 ld9 mm8 pw8 w9 mm9 pw9 head", []),
-    "h2d_margin_s11": ("ld0 embed w0 ld1 mm0 pw0 w1 mm1 pw1 ld2 attn1 w2 mm2 pw2 ld3 ld4 ld5 attn2 w3 mm3 pw3 w4 mm4 pw4 w5 mm5 pw5 ld6 attn5 w6 mm6 ld7 pw6 ld8 attn6 w7 mm7 pw7 w8 ld9 mm8 pw8 w9 mm9 pw9 head", []),
+    "h2d_margin_s11": ("ld0 embed w0 ld1 mm0 pw0 w1 mm1 pw1 ld2 attn1 w2 mm2 pw2 ld3 ld4 attn2 w3 ld5 mm3 pw3 w4 mm4 pw4 w5 mm5 pw5 ld6 attn5 w6 mm6 pw6 ld7 ld8 attn6 w7 mm7 pw7 w8 ld9 mm8 pw8 w9 mm9 pw9 head", []),
     "h2d_resident_s5": ("embed ld0 w0 mm0 pw0 ld1 w1 mm1 pw1 ld2 attn1 w2 mm2 pw2 ld3 w3 mm3 pw3 attn3 ld4 w4 mm4 pw4 ld5 attn4 w5 mm5 pw5 ld6 attn5 w6 mm6 pw6 ld7 attn6 w7 mm7 pw7 ld8 attn7 w8 ld9 mm8 pw8 w9 mm9 pw9 attn9 head", [0, 1, 3, 4]),
     "h2d_slowbus_s10": ("embed ld0 w0 mm0 pw0 attn0 ld1 w1 ld2 mm1 pw1 attn1 w2 mm2 pw2 ld3 w3 mm3 pw3 ld4 w4 ld5 mm4 pw4 attn4 w5 ld8 mm5 pw5 ld6 w6 mm6 pw6 ld7 w7 mm7 pw7 attn7 w8 mm8 pw8 ld9 w9 mm9 pw9 head", [0, 1, 3, 4, 6, 7, 9]),
     "h2d_util_s9": ("embed ld0 w0 mm0 pw0 ld1 w1 mm1 pw1 ld2 w2 ld3 mm2 pw2 w3 mm3 pw3 ld4 w4 mm4 pw4 ld5 attn4 w5 ld6 mm5 pw5 w6 ld7 mm6 pw6 w7 mm7 pw7 ld8 attn7 w8 mm8 pw8 ld9 attn8 w9 mm9 pw9 head", [0, 1, 2, 4]),

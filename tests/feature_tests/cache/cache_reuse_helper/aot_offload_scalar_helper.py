@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 from pathlib import Path
 
@@ -39,9 +40,35 @@ class FloatAttributeModule(nn.Module):
         return _add_scalar(x * self.weight, self.shift)
 
 
+def _passthrough(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+
+    return wrapper
+
+
+@magi_compile(dynamic_arg_dims={"x": 0}, config_patch=lambda c: c.model_copy(update={"aot": True}))
+class WrappedForwardModule(nn.Module):
+    """``FloatAttributeModule`` whose forward is a ``functools.wraps`` wrapper, as a profiling decorator makes it."""
+
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(8))
+        self.shift = 0.25
+
+    @_passthrough
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _add_scalar(x * self.weight, self.shift)
+
+
+MODELS = {"float_attribute": FloatAttributeModule, "wrapped_forward": WrappedForwardModule}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--model", choices=sorted(MODELS), default="float_attribute")
     args = parser.parse_args()
 
     events = {"aot_compile_error": None, "aot_loaded": False}
@@ -63,11 +90,14 @@ def main() -> None:
     MagiCompileState.load_aot_compile_artifacts = recording_load
 
     torch.manual_seed(0)
-    model = FloatAttributeModule().cuda()
+    model = MODELS[args.model]()
+    # Copied before the move: with graph weight offload, the moved weight is a stand-in for its host copy.
+    weight = model.weight.detach().cuda()
+    model = model.cuda()
     x = torch.randn(4, 8, device="cuda")
     with torch.no_grad():
         out = model(x)
-    events["correct"] = torch.allclose(out, x * model.weight.detach().cuda() + 0.25)
+    events["correct"] = torch.allclose(out, x * weight + 0.25)
     args.output.write_text(json.dumps(events))
 
 

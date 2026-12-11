@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from pyclbr import Class
 from types import CodeType
 from typing import Callable, Literal
+from unittest.mock import patch
 
 import torch
 
@@ -123,11 +124,13 @@ class MagiCompileState:
         """
         if self.compiled_entry is not None:
             return
+        # A copy, which the backend fills in (overlap passes among them): the backend of an AOT retrace after a
+        # TensorifyScalarRestartAnalysis keys its cache like the first one, as the AOT load's rebuilt backend does.
         backend = init_backend(
             self.compile_config,
             self.model_tag,
             self.traced_files,
-            self.inductor_compile_config,
+            dict(self.inductor_compile_config),
             compile_obj=self.obj,
             float_specializations=self.float_specializations,
         )
@@ -197,7 +200,7 @@ class MagiCompileState:
 
         magi_logger.info("AOT cache hit: loading compiled artifacts from %s", aot_path)
 
-        self.aot_compiled_fn = load_aot_artifacts(aot_path, f_globals=self._aot_f_globals())
+        self.aot_compiled_fn = load_aot_artifacts(aot_path, entry=self._entry_function())
         magi_logger.info("AOT cache loaded successfully from %s", aot_path)
         return True
 
@@ -211,9 +214,8 @@ class MagiCompileState:
         _save_source_checksum(self.aot_compilation_path, self.traced_files)
         magi_logger.info("AOT path: artifacts saved to %s", aot_path)
 
-    def _aot_f_globals(self) -> dict[str, object] | None:
-        entry = getattr(self.original_entry, "__func__", self.original_entry)
-        return getattr(entry, "__globals__", None)
+    def _entry_function(self):
+        return getattr(self.original_entry, "__func__", self.original_entry)
 
     _AOT_MAX_RETRIES = 3
 
@@ -242,7 +244,12 @@ class MagiCompileState:
         self._aot_retry_count = 0
         for attempt in range(self._AOT_MAX_RETRIES):
             try:
-                self.aot_compiled_fn = self.compiled_entry.aot_compile((args, kwargs))
+                # aot_compile_fullgraph binds the inputs, at this compile and every replay, by
+                # inspect.signature of the entry, which follows a functools.wraps entry's __wrapped__
+                # to parameters its traced code never binds; _apply_shape_marks needs the wrapped one.
+                fn = self._entry_function()
+                with patch.dict(fn.__dict__, __signature__=inspect.signature(fn, follow_wrapped=False)):
+                    self.aot_compiled_fn = self.compiled_entry.aot_compile((args, kwargs))
                 artifacts = extract_aot_artifacts_from_fn(self.aot_compiled_fn)
                 if artifacts is not None:
                     self.aot_compile_artifacts = artifacts

@@ -110,7 +110,7 @@ class SnodeCostProfile:
     """Reorder pass that measures and never reorders.  Install it first.
 
     ``estimator`` is ``None`` for Inductor's analytical estimate, or a
-    ``ProfilingRuntimeEstimator``; one built with ``sync_across_ranks=True`` is
+    ``SnodeProfilingRuntimeEstimator``; one built with ``sync_across_ranks=True`` is
     re-measured in rank lockstep by ``warm_and_sync`` before anything is recorded.
     """
 

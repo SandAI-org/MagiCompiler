@@ -52,7 +52,7 @@ compiles turn it off.
 |               | miss OR                               |            | ``_compiles_in_rank_lockstep`` |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
 | Inductor      | ``SnodeCostProfile`` and              | WORLD      | enable_overlap or              | cache-miss ranks |
-|               | ``ProfilingRuntimeEstimator.          |            | graph_weight_offload, with     |                  |
+|               | ``SnodeProfilingRuntimeEstimator.          |            | graph_weight_offload, with     |                  |
 |               | warm_and_sync``                       |            | cost_mode='profile_sync'       |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
 | Inductor      | FSDP reorder and auto-bucket          | WORLD      | enable_overlap, any cost_mode  | cache-miss ranks |
@@ -83,7 +83,7 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass
-from typing import Literal, Mapping
+from typing import Callable, Literal, Mapping
 
 import torch
 import torch.distributed as dist
@@ -272,13 +272,13 @@ def align_collective_slots(
     return aligned_launch_index_by_anchor
 
 
-def launch_floor_after_collectives(earliest_launch_index: int, anchor_index: int, order: list) -> int:
-    """Raise ``earliest_launch_index`` so a transfer cannot hop any NCCL-issuing
-    snode that originally precedes it."""
-    from magi_compiler.profiling.runtime_estimator import snode_issues_collective
-
+def launch_floor_after_collectives(
+    earliest_launch_index: int, anchor_index: int, order: list, issues_collective: Callable[[object], bool]
+) -> int:
+    """Raise ``earliest_launch_index`` so a transfer cannot hop any node that
+    ``issues_collective`` and originally precedes it."""
     floor_index = earliest_launch_index
     for index in range(earliest_launch_index, anchor_index):
-        if snode_issues_collective(order[index]):
+        if issues_collective(order[index]):
             floor_index = index + 1
     return floor_index

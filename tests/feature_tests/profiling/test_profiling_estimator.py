@@ -33,7 +33,7 @@ from torch._inductor.scheduler import (
 )
 from torch.fx.immutable_collections import immutable_list
 
-from magi_compiler.profiling import ProfilingRuntimeEstimator
+from magi_compiler.profiling import SnodeProfilingRuntimeEstimator
 from magi_compiler.profiling import runtime_estimator as re_mod
 from magi_compiler.profiling.runtime_estimator import (
     ProfileEntry,
@@ -182,10 +182,10 @@ def test_static_symbolic_dim_fallback_without_graph():
 
 
 # ---------------------------------------------------------------------------
-# ProfilingRuntimeEstimator -- memoization + deepcopy
+# SnodeProfilingRuntimeEstimator -- memoization + deepcopy
 # ---------------------------------------------------------------------------
 def test_table_property_and_initial_state():
-    est = ProfilingRuntimeEstimator()
+    est = SnodeProfilingRuntimeEstimator()
     assert est.table == {}
     assert est.n_measured == 0
     assert est.n_cache_hits == 0
@@ -195,13 +195,13 @@ def test_table_property_and_initial_state():
 def test_deepcopy_returns_clean_instance():
     """Inductor deep-copies the pass list into the fx-graph cache key; the estimator's
     __deepcopy__ must return a fresh instance WITHOUT the (FakeTensor-holding) table."""
-    est = ProfilingRuntimeEstimator()
+    est = SnodeProfilingRuntimeEstimator()
     est._sync_across_ranks = True
     est._table[("k",)] = ProfileEntry(ns=123.0, kind="extern", label="x", measured=True)
     est._key_snode[("k",)] = object()
 
     clone = copy.deepcopy(est)
-    assert isinstance(clone, ProfilingRuntimeEstimator)
+    assert isinstance(clone, SnodeProfilingRuntimeEstimator)
     assert clone._table == {}  # transient state dropped
     assert clone._key_snode == {}
     assert clone._sync_across_ranks is True  # flag preserved
@@ -291,7 +291,7 @@ def test_internal_collective_extern_not_measured_in_local_warmup(monkeypatch, sy
     register_materialize_inputs("aten::mm")
     monkeypatch.setattr(re_mod, "_measure_extern", _boom)
     try:
-        est = ProfilingRuntimeEstimator()
+        est = SnodeProfilingRuntimeEstimator()
         est._sync_across_ranks = sync
         snode = _make_fake_extern_snode()
         assert est(snode) == 123.0
@@ -387,7 +387,7 @@ class _Capture:
     (kind, est_ns) rows so a test can pick the op it cares about."""
 
     def __init__(self):
-        self.est = ProfilingRuntimeEstimator()
+        self.est = SnodeProfilingRuntimeEstimator()
         self.rows = []  # (kind, est_ns)
 
     def __call__(self, snodes):
@@ -870,7 +870,7 @@ def ce_measure_calls(monkeypatch):
 def test_isomorphic_ce_ag_gathers_are_measured_once(ce_measure_calls):
     """Every layer gathers the same shape.  Measuring each one would make compile
     time linear in depth for no new information."""
-    est = ProfilingRuntimeEstimator()
+    est = SnodeProfilingRuntimeEstimator()
 
     first = est(_ce_snode())
     second = est(_ce_snode())
@@ -884,7 +884,7 @@ def test_isomorphic_ce_ag_gathers_are_measured_once(ce_measure_calls):
 def test_ce_ag_cache_key_separates_shape_and_world_size(ce_measure_calls):
     """Sharing an entry across shapes would price a small gather like a large one
     and size its window from the wrong transfer."""
-    est = ProfilingRuntimeEstimator()
+    est = SnodeProfilingRuntimeEstimator()
     est(_ce_snode(shape=(_CE_ROWS, 64)))
     est(_ce_snode(shape=(_CE_ROWS, 32)))
     est(_ce_snode(shape=(_CE_ROWS, 64), group_size=8))
@@ -895,7 +895,7 @@ def test_ce_ag_cache_key_separates_shape_and_world_size(ce_measure_calls):
 
 
 def test_ce_ag_entry_is_tagged_as_a_copy_engine_gather(ce_measure_calls):
-    est = ProfilingRuntimeEstimator()
+    est = SnodeProfilingRuntimeEstimator()
     est(_ce_snode())
 
     (entry,) = est.table.values()
@@ -909,7 +909,7 @@ def test_ce_ag_sync_mode_defers_the_measurement_to_warm_and_sync(ce_measure_call
     """In profile_sync mode every rank must measure the same keys in the same
     order.  Measuring here instead would let a rank whose graph reaches the
     gather first run copies the others have not issued."""
-    est = ProfilingRuntimeEstimator()
+    est = SnodeProfilingRuntimeEstimator()
     est._sync_across_ranks = True
 
     ns = est(_ce_snode())
@@ -947,7 +947,7 @@ def test_collective_requery_preserves_measurement_policy_and_reuse_counts(monkey
         return 222.0
 
     monkeypatch.setattr(re_mod, "_measure_ce_ag", measure_local)
-    estimator = ProfilingRuntimeEstimator()
+    estimator = SnodeProfilingRuntimeEstimator()
     estimator._sync_across_ranks = sync_across_ranks
     expected_ns = 222.0 if transport == "ce" and not sync_across_ranks else 111.0
     assert estimator(snode) == expected_ns
