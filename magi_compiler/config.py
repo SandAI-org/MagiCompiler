@@ -246,7 +246,7 @@ class OffloadConfig(BaseModel):
             "Compile-time CPU weight offload for inference with SimpleFSDP (NCCL) or unsharded parameters. "
             "Use no_grad or inference_mode; gradients for offloaded weights are unsupported. "
             "Requires MAGI_COMPILE, disable_graph_split=True and cudagraph_mode=NONE; "
-            "incompatible with model_cpu_offload and aot. "
+            "incompatible with model_cpu_offload. "
             "For host-built models, load checkpoints and finish dtype conversion before the first CUDA move. "
             "For meta-built models, finish dtype conversion before to_empty, then load checkpoints before handoff. "
             "Once parked, dtype conversions are unsupported. Checkpoint reloads after handoff are rejected; "

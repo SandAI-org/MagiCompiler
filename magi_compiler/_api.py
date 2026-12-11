@@ -28,6 +28,7 @@ from unittest.mock import patch
 import torch
 from torch import distributed as dist
 from torch import nn
+from torch._dynamo.exc import TensorifyScalarRestartAnalysis
 from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
 from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, triton_cache_dump_path
@@ -147,9 +148,15 @@ def _run_orchestration(state: MagiCompileState, args, kwargs):
 
     # AOT Fast Path
     if state.compile_config.aot:
-        if state.aot_compiled_fn or state.load_aot_compile_artifacts():
-            with state.dispatch_to_compiled_fwd(mode="aot") as compiled_runtime_invoker:
-                return compiled_runtime_invoker(*args, **kwargs)
+        try:
+            with _compile_cache_env(state.compile_config.cache_root_dir):
+                if state.aot_compiled_fn or state.load_aot_compile_artifacts():
+                    with state.dispatch_to_compiled_fwd(mode="aot") as compiled_runtime_invoker:
+                        return compiled_runtime_invoker(*args, **kwargs)
+        except TensorifyScalarRestartAnalysis:
+            # A replay compiles only once the backend cache it rebuilds from is gone, and only Dynamo can retrace.
+            magi_logger.warning("AOT replay of %s missed its backend cache: compiling it again", state.original_code_for_hook)
+            state.aot_compiled_fn = None
 
     # First compilation
     _apply_shape_marks(state, args, kwargs)
@@ -187,14 +194,18 @@ def _run_orchestration(state: MagiCompileState, args, kwargs):
 
         if state.compile_config.aot:
             state.save_aot_compile_artifacts()
-            with state.dispatch_to_compiled_fwd(mode="aot") as compiled_runtime_invoker:
+            with (
+                _compile_cache_env(state.compile_config.cache_root_dir),
+                state.dispatch_to_compiled_fwd(mode="aot") as compiled_runtime_invoker,
+            ):
                 return compiled_runtime_invoker(*args, **kwargs)
     finally:
         CompileMonitor().end()
         state.traced_files.clear()
 
 
-# The tag names the object's cache dir, so it may name only one live object per process.
+# The tag names the object's cache dir, so it may name only one live object per process; an AOT replay's
+# rebuilt backend finds its object by it.
 _TAG_OWNERS: weakref.WeakValueDictionary[str, object] = weakref.WeakValueDictionary()
 
 
@@ -202,7 +213,7 @@ def _resolve_model_tag(model_tag: str | Callable[[object], str | None] | None, c
     """The given tag, else ``{call order}_{class/function name}``, unique by the call order."""
     tag = model_tag(compile_obj) if callable(model_tag) else model_tag
     if tag is None:
-        return f"{compilation_counter.num_models_seen}_{getattr(compile_obj, '__name__', type(compile_obj).__name__)}"
+        tag = f"{compilation_counter.num_models_seen}_{getattr(compile_obj, '__name__', type(compile_obj).__name__)}"
     owner = _TAG_OWNERS.setdefault(tag, compile_obj)
     if owner is not compile_obj:
         raise ValueError(f"model_tag {tag!r} is already used by another live {type(owner).__name__} in this process")
@@ -282,12 +293,6 @@ def _magi_compile_bound_method(
                 "host-first parks selected weights as empty CUDA stand-ins and only the Magi "
                 f"backend inserts magi::h2d_load. Got compile_mode={conf.compile_mode.value}. "
                 "TORCH_COMPILE and NONE skip that rewrite and would read the empty stand-in."
-            )
-        if conf.aot:
-            raise ValueError(
-                "offload_config.graph_weight_offload does not support aot=True: AOT artifacts keep "
-                "magi::h2d_load's process-local host slot integers but not the weight identity needed "
-                "to remap them, so a replay could load another weight."
             )
         if not conf.disable_graph_split:
             raise ValueError(
@@ -479,6 +484,30 @@ def _mark_static_shapes(bound, dynamic_records, owner=None):
 
 
 @contextmanager
+def _compile_cache_env(cache_root_dir: str):
+    """Point the Inductor and Triton caches into magi's managed cache tree.
+
+    Compiles run under it, and so do AOT loads and calls: those launch the kernels a compile built, and Triton builds a
+    custom op's kernels on their first launch, so outside of it they would miss what the compile cached.
+    """
+    with (
+        # Scope only the cache env vars; patch.dict(os.environ, ...) clears and restores the whole environ on exit,
+        # wiping unrelated env vars set by lazy imports during compilation.
+        envs.set_env_var("TORCHINDUCTOR_CACHE_DIR", inductor_cache_dump_path(cache_root_dir).as_posix()),
+        envs.set_env_var("TRITON_CACHE_DIR", triton_cache_dump_path(cache_root_dir).as_posix()),
+        # Enable Triton autotune result disk cache.  With
+        # autotune_at_compile_time=False, autotuning runs on the first
+        # forward pass.  This flag persists the selected configs as
+        # .autotune.json in TRITON_CACHE_DIR (which points to
+        # persistent AFS).  Subsequent cold starts (verify pods) read
+        # the cached results and skip benchmarking entirely,
+        # eliminating ~3-5 min first-forward overhead.
+        envs.set_env_var("TRITON_CACHE_AUTOTUNING", "1"),
+    ):
+        yield
+
+
+@contextmanager
 def _compilation_context(state: MagiCompileState):
     """Active only during first-time Dynamo tracing + inductor compilation.
 
@@ -511,16 +540,12 @@ def _compilation_context(state: MagiCompileState):
     - _hijack_inline_call: collect traced Python source files for
       compilation cache invalidation.
 
-    Inductor env:
-    - TORCHINDUCTOR_CACHE_DIR: redirect inductor cache into magi's
-      managed cache tree.
+    Inductor env: ``_compile_cache_env``.
     - explain_compilation: capture compilation debug artifacts.
     """
     from .magi_depyf.inspect import explain_compilation
 
     _debug_dump_path = debug_dump_path(state.compile_config.cache_root_dir, state.model_tag)
-    _inductor_cache_dump_path = inductor_cache_dump_path(state.compile_config.cache_root_dir)
-    _triton_cache_dump_path = triton_cache_dump_path(state.compile_config.cache_root_dir)
 
     with (
         _isolated_dynamo_config(),
@@ -529,18 +554,7 @@ def _compilation_context(state: MagiCompileState):
         patch.object(torch._dynamo.config, "force_nn_module_property_static_shapes", False),
         patch.object(torch._dynamo.config, "enable_aot_compile", True),
         _hijack_inline_call_to_collect_traced_files(state),
-        # Scope only the cache env vars; patch.dict(os.environ, ...) clears and restores the whole environ on exit,
-        # wiping unrelated env vars set by lazy imports during compilation.
-        envs.set_env_var("TORCHINDUCTOR_CACHE_DIR", _inductor_cache_dump_path.as_posix()),
-        envs.set_env_var("TRITON_CACHE_DIR", _triton_cache_dump_path.as_posix()),
-        # Enable Triton autotune result disk cache.  With
-        # autotune_at_compile_time=False, autotuning runs on the first
-        # forward pass.  This flag persists the selected configs as
-        # .autotune.json in TRITON_CACHE_DIR (which points to
-        # persistent AFS).  Subsequent cold starts (verify pods) read
-        # the cached results and skip benchmarking entirely,
-        # eliminating ~3-5 min first-forward overhead.
-        envs.set_env_var("TRITON_CACHE_AUTOTUNING", "1"),
+        _compile_cache_env(state.compile_config.cache_root_dir),
         explain_compilation(_debug_dump_path.as_posix()),
     ):
         TensorifyState.clear()
