@@ -21,14 +21,18 @@ a unified interface that works across both versions.
 
 from __future__ import annotations
 
+import dataclasses
+from typing import Callable
+
 from magi_compiler.utils.envs import IS_PT_212
 
 
-def load_aot_artifacts(aot_path: str, f_globals: dict | None = None):
-    """Load AOT-compiled artifacts from disk.
+def load_aot_artifacts(aot_path: str, entry: Callable | None = None):
+    """Load AOT-compiled artifacts from disk, bound to *entry*: the compiled entry function in this process.
 
-    PyTorch >= 2.12: uses AOTCompiledFunction.deserialize(data, f_globals=...)
-    PyTorch < 2.12:  uses CompileArtifacts.deserialize(data).compiled_function()
+    PyTorch >= 2.12: uses AOTCompiledFunction.deserialize(data, f_globals=entry's globals)
+    PyTorch < 2.12:  uses CompileArtifacts.deserialize(data).compiled_function(), its bytecode closed over
+    entry's cells, which :func:`save_aot_artifacts` cannot pickle.
     """
     with open(aot_path, "rb") as f:
         data = f.read()
@@ -36,11 +40,13 @@ def load_aot_artifacts(aot_path: str, f_globals: dict | None = None):
     if IS_PT_212:
         from torch._dynamo.aot_compile import AOTCompiledFunction
 
-        return AOTCompiledFunction.deserialize(data, f_globals=f_globals)
+        return AOTCompiledFunction.deserialize(data, f_globals=getattr(entry, "__globals__", None))
 
     from torch._dynamo.aot_compile import CompileArtifacts
 
-    return CompileArtifacts.deserialize(data).compiled_function()
+    artifacts = CompileArtifacts.deserialize(data)
+    artifacts.closure = getattr(entry, "__closure__", None)
+    return artifacts.compiled_function()
 
 
 def save_aot_artifacts(aot_compiled_fn, aot_path: str, aot_compile_artifacts=None) -> None:
@@ -57,7 +63,7 @@ def save_aot_artifacts(aot_compiled_fn, aot_path: str, aot_compile_artifacts=Non
 
     assert aot_compile_artifacts is not None, "CompileArtifacts required for saving on PyTorch < 2.12"
     with open(aot_path, "wb") as f:
-        f.write(CompileArtifacts.serialize(aot_compile_artifacts))
+        f.write(CompileArtifacts.serialize(dataclasses.replace(aot_compile_artifacts, closure=None)))
 
 
 def extract_aot_artifacts_from_fn(aot_compiled_fn):

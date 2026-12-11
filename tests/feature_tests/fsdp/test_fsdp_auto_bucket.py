@@ -138,7 +138,7 @@ def test_each_process_group_gets_its_own_fit(monkeypatch):
     pooling their timings must not underprice collective transfers."""
     from magi_compiler.passes.fsdp_overlap import auto_bucket
     from magi_compiler.passes.fsdp_overlap.ir_coalesce import GatherInfo
-    from magi_compiler.passes.transfer_overlap import CostView
+    from magi_compiler.passes.transfer_overlap import SnodeCostView
 
     class _Gather:
         def __init__(self, group, group_size, local_mib, us_per_gathered_mib, fixed_us):
@@ -150,7 +150,7 @@ def test_each_process_group_gets_its_own_fit(monkeypatch):
     gather_candidates = dense + expert
 
     params = auto_bucket.FsdpAutoBucket(runtime_ns_fn=lambda s: s.ns)._fit_bucket_params(
-        [auto_bucket.GatherCandidate(snode=s, info=s.info) for s in gather_candidates], CostView(lambda s: s.ns)
+        [auto_bucket.GatherCandidate(snode=s, info=s.info) for s in gather_candidates], SnodeCostView(lambda s: s.ns)
     )
 
     assert set(params) == {("nccl", "dense", 8), ("nccl", "expert", 1)}
@@ -170,7 +170,7 @@ def test_candidate_metadata_is_reused_after_collection(monkeypatch):
 
     from magi_compiler.passes.fsdp_overlap import auto_bucket
     from magi_compiler.passes.fsdp_overlap.ir_coalesce import GatherInfo
-    from magi_compiler.passes.transfer_overlap import CostView
+    from magi_compiler.passes.transfer_overlap import SnodeCostView
 
     gathers = [SimpleNamespace(node=SimpleNamespace(origins=()), ns=1000.0) for _ in range(2)]
     unsupported = object()
@@ -185,7 +185,7 @@ def test_candidate_metadata_is_reused_after_collection(monkeypatch):
     monkeypatch.setattr(auto_bucket, "parse_single_gather", parse_once)
     candidates = auto_bucket.FsdpAutoBucket._collect_candidates([*gathers, unsupported])
     bucket_pass = auto_bucket.FsdpAutoBucket()
-    params = bucket_pass._fit_bucket_params(candidates=candidates, cost=CostView(lambda snode: snode.ns))
+    params = bucket_pass._fit_bucket_params(candidates=candidates, cost=SnodeCostView(lambda snode: snode.ns))
     partitions = bucket_pass._partition_compatible_gathers(candidates)
     assert len(partitions) == 1 and [candidate.snode for candidate in partitions[0]] == gathers
     for gather in gathers:

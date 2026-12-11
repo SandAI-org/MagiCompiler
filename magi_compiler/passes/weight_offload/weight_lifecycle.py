@@ -623,7 +623,9 @@ def install_host_first_hooks(
         return
     state.min_weight_bytes = min_weight_bytes
     state.host_weight_sharing = host_weight_sharing
-    instance._apply = _apply_with_host_offload.__get__(instance, type(instance))
+    # A partial, not a bound method: AOT guards pickle the module's __dict__, and a bound method unpickles as
+    # getattr(instance, "_apply_with_host_offload"), which the class does not define.
+    instance._apply = partial(_apply_with_host_offload, instance)
     state.hooks_installed = True
     magi_logger.info("host offload: %s will materialize its offloadable weights in host memory", type(instance).__name__)
 

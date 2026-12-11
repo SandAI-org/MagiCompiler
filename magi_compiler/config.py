@@ -246,7 +246,7 @@ class OffloadConfig(BaseModel):
             "Compile-time CPU weight offload for inference with SimpleFSDP (NCCL) or unsharded parameters. "
             "Use no_grad or inference_mode; gradients for offloaded weights are unsupported. "
             "Requires MAGI_COMPILE, disable_graph_split=True and cudagraph_mode=NONE; "
-            "incompatible with model_cpu_offload and aot. "
+            "incompatible with model_cpu_offload. "
             "For host-built models, load checkpoints and finish dtype conversion before the first CUDA move. "
             "For meta-built models, finish dtype conversion before to_empty, then load checkpoints before handoff. "
             "Once parked, dtype conversions are unsupported. Checkpoint reloads after handoff are rejected; "
@@ -595,7 +595,19 @@ def triton_cache_dump_path(cache_root_dir: str) -> Path:
 
 
 def inductor_cache_dump_path(cache_root_dir: str) -> Path:
-    return Path(cache_root_dir) / "inductor_cache"
+    """Inductor's cache, one directory per device index.
+
+    Inductor writes the index of the device it generated for into the module itself --
+    ``_DeviceGuard(N)``, ``set_device(N)``, ``streamN`` -- so an entry only runs on the device that
+    produced it, and the key it is filed under carries that index only as far as the example inputs'
+    metadata carries it. Where it does not, ranks on different devices of one host share a key, and a
+    rank whose lookup falls after another rank's write runs that rank's module: it allocates its
+    outputs on the other device and hands the kernel pointers from its own. Ranks that compile in
+    step miss together and never read each other's entries, which is what has made one shared
+    directory look safe.
+    """
+    device = torch.cuda.current_device() if torch.cuda.is_available() else 0
+    return Path(cache_root_dir) / "inductor_cache" / f"device{device}"
 
 
 def inductor_compile_config_hash(inductor_compile_config: dict[str, Any]) -> str:

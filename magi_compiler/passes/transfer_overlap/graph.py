@@ -12,19 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The scheduler-node order an overlap pass reads, indexed once.
+"""The node order an overlap pass reads, indexed once.
 
 Every question a placement asks of the graph -- who reads this buffer, where
 may this group legally go, is the rebuilt order still topological -- is asked
 against REAL data dependencies only.  Inductor's fake ``WeakDep`` edges order
 collectives on the comm stream; they are advisory, and the passes exist to
 cross them (see ``SnodeGraph.earliest_legal_index``).
+
+``TransferGraph`` is what ``OverlapPass.run`` asks; ``SnodeGraph`` answers it for
+Inductor's scheduler nodes, deriving the dependency walks from a few per-node
+primitives in ``DependencyGraph``.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Callable, Iterable, Iterator, Mapping
+from typing import Callable, Iterable, Mapping, Protocol
 
 from torch._inductor.comms import _is_fake_dep
 from torch._inductor.scheduler import BaseSchedulerNode
@@ -32,12 +36,171 @@ from torch._inductor.utils import contains_wait
 
 from magi_compiler.utils import magi_logger
 
-from ..snode_utils import is_multi_output, issues_comm
+from ..snode_utils import is_multi_output
+from ..snode_utils import issues_comm as snode_issues_comm
+from ..snode_utils import link_collective_node
+from .cost import SnodeCostView
 
-UserClassifier = Callable[[BaseSchedulerNode], "tuple[str | None, bool]"]
+UserClassifier = Callable[[object], "tuple[str | None, bool]"]
 
 
-class SnodeGraph:
+class TransferGraph(Protocol):
+    """The questions a transfer placement asks of a graph, whatever its nodes are."""
+
+    order: list
+    """The nodes in program order; ``commit_order`` rewrites it in place."""
+    original_index_by_node: dict
+    """Each node's index in ``order`` as first built: the index space every placement is computed in."""
+
+    def cost_view(self, runtime_ns_fn):
+        """``runtime_ns_fn`` (node -> ns) on these nodes' compute time axis, as ``SnodeCostView`` for snodes."""
+
+    # -- reading dependencies: where a transfer may go -------------------------
+    def waits_of(self, node) -> list:
+        """The waits on ``node``'s result, in program order."""
+
+    def is_link_collective(self, node) -> bool:
+        """Whether ``node`` launches a collective that can queue on a shared link stream."""
+
+    def earliest_legal_index(self, moving_nodes) -> int:
+        """First index after every producer the moving nodes read, outside themselves."""
+
+    def last_user_index(self, moving_nodes, waits) -> int:
+        """The last node still reading what the moving nodes or their waits produce."""
+
+    # -- writing the order: apply the placement --------------------------------
+    def is_topological_order(self, new_order: list) -> bool:
+        """Whether every producer still precedes its readers in ``new_order``."""
+
+    def commit_order(self, new_order: list) -> None:
+        """Make ``new_order`` the order the graph runs in."""
+
+
+class DependencyGraph:
+    """The dependency walks a graph view answers the same way whatever its nodes, from a few per-node primitives.
+
+    A subclass sets ``order``, ``original_index_by_node`` and ``first_movable_index``,
+    and says which nodes produce what a node reads (``producers_of``), which nodes
+    read a node's result (``users_of``), and which nodes are waits, unpacks or
+    communication.
+    """
+
+    order: list
+    original_index_by_node: dict
+    first_movable_index = 0  # no node moves above this index
+
+    # -- primitives -------------------------------------------------------------
+    def producers_of(self, node) -> Iterable:
+        """The nodes in this graph whose results ``node`` really reads; graph inputs are left out."""
+        raise NotImplementedError
+
+    def users_of(self, node) -> Iterable:
+        """The nodes that really read ``node``'s result."""
+        raise NotImplementedError
+
+    def is_wait(self, node) -> bool:
+        """Whether ``node`` waits for an earlier asynchronous launch to finish."""
+        raise NotImplementedError
+
+    def is_unpack(self, node) -> bool:
+        """Whether ``node`` picks one result out of a multi-output node: an FX ``getitem``, an Inductor ``MultiOutput``."""
+        raise NotImplementedError
+
+    def issues_comm(self, node) -> bool:
+        """Whether ``node`` exchanges bytes with peer GPUs; a host-to-device load does not."""
+        raise NotImplementedError
+
+    # -- shared answers ---------------------------------------------------------
+    def __len__(self) -> int:
+        return len(self.order)
+
+    def _sort_by_graph_order(self, nodes: Iterable) -> list:
+        return sorted(nodes, key=self.original_index_by_node.__getitem__)
+
+    def unpacks_of(self, node) -> list:
+        """The unpacks ``node``'s result reaches its readers through, in program order."""
+        return self._sort_by_graph_order(u for u in self.users_of(node) if self.is_unpack(u))
+
+    def waits_of(self, node) -> list:
+        """The waits on ``node``'s result, directly or through its unpacks, in program order."""
+        users = {u for source in (node, *self.unpacks_of(node)) for u in self.users_of(source)}
+        return self._sort_by_graph_order(u for u in users if self.is_wait(u))
+
+    def movable_prep_nodes(self, moving_nodes: Iterable) -> list:
+        """Upstream shard prep that may move with a transfer, in program order.
+
+        Prep reads only graph inputs or other prep: H2D loads and their waits,
+        casts, pads.  A real collective is not prep; it has a plan of its own.
+        A producer left out raises the transfer's legal floor instead.
+        """
+        members = set(moving_nodes)
+        pending_nodes = list(members)
+        reachable_producers: set = set()
+        while pending_nodes:
+            producers = set(self.producers_of(pending_nodes.pop())) - members - reachable_producers
+            prep_candidates = {producer for producer in producers if not self.issues_comm(producer)}
+            reachable_producers |= prep_candidates
+            pending_nodes.extend(prep_candidates)
+
+        # Program order, so every producer is classified before its consumers and
+        # one pass settles the cascade of a dropped node's dependents.
+        movable_prep_nodes: set = set()
+        for node in self._sort_by_graph_order(reachable_producers):
+            if all(producer is node or producer in movable_prep_nodes for producer in self.producers_of(node)):
+                movable_prep_nodes.add(node)
+        return self._sort_by_graph_order(movable_prep_nodes)
+
+    def earliest_legal_index(self, moving_nodes: Iterable, *, ignored_producers: Iterable = ()) -> int:
+        """First boundary after external data producers, excluding ``ignored_producers``."""
+        moving_nodes = list(moving_nodes)
+        excluded_nodes = set(moving_nodes) | set(ignored_producers)
+        indices_after_producers = [
+            self.original_index_by_node[producer] + 1
+            for node in moving_nodes
+            for producer in self.producers_of(node)
+            if producer not in excluded_nodes
+        ]
+        return max([self.first_movable_index, *indices_after_producers])
+
+    def is_topological_order(self, new_order: list) -> bool:
+        """Whether every real producer still precedes its readers in ``new_order``."""
+        new_index_by_node = {node: index for index, node in enumerate(new_order)}
+        for node in new_order:
+            # A fused snode may name its own internal buffers, so a node is never its own late producer.
+            late_producers = [
+                producer
+                for producer in self.producers_of(node)
+                if producer is not node and new_index_by_node.get(producer, -1) >= new_index_by_node[node]
+            ]
+            if late_producers:
+                magi_logger.debug("validate fail: %r@%d reads %r", node, new_index_by_node[node], late_producers)
+                return False
+        return True
+
+    def collect_classified_users(self, start: Iterable, classify: UserClassifier) -> list[tuple[str, object]]:
+        """Breadth of real readers reachable from ``start``.
+
+        ``classify(u)`` answers ``(classification, should_descend)``: a non-None
+        classification records ``u`` under it, and ``should_descend`` continues
+        through ``u``'s own readers.  Each reader is classified once, however
+        many paths reach it.
+        """
+        pending_nodes = list(start)
+        classified_users: list[tuple[str, object]] = []
+        visited_users: set = set()
+        while pending_nodes:
+            new_users = [user for user in self.users_of(pending_nodes.pop()) if user not in visited_users]
+            visited_users.update(new_users)
+            for user in new_users:
+                classification, should_descend = classify(user)
+                if classification is not None:
+                    classified_users.append((classification, user))
+                if should_descend:
+                    pending_nodes.append(user)
+        return classified_users
+
+
+class SnodeGraph(DependencyGraph):
     """``order`` plus the maps every overlap pass would otherwise rebuild."""
 
     def __init__(self, order: list[BaseSchedulerNode]) -> None:
@@ -51,156 +214,61 @@ class SnodeGraph:
                 if not _is_fake_dep(d):
                     self.users_by_buffer[d.name].add(s)
 
-    def __len__(self) -> int:
-        return len(self.order)
+    def producers_of(self, snode: BaseSchedulerNode) -> list[BaseSchedulerNode]:
+        buffer_names = (d.name for d in snode.unmet_dependencies if not _is_fake_dep(d))
+        return [self.producer_by_buffer[name] for name in buffer_names if name in self.producer_by_buffer]
 
-    def _sort_by_graph_order(self, snodes: Iterable[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
-        return sorted(snodes, key=self.original_index_by_node.__getitem__)
+    def users_of(self, snode: BaseSchedulerNode) -> set[BaseSchedulerNode]:
+        return {u for name in snode.get_buffer_names() for u in self.users_by_buffer.get(name, ())}
 
-    def data_producers(self, snode: BaseSchedulerNode) -> Iterator[BaseSchedulerNode | None]:
-        """The producer of each buffer ``snode`` really reads; None for a graph input."""
-        for d in snode.unmet_dependencies:
-            if not _is_fake_dep(d):
-                yield self.producer_by_buffer.get(d.name)
+    def is_wait(self, snode: BaseSchedulerNode) -> bool:
+        return contains_wait(snode)
 
-    def unpacks_of(self, snode: BaseSchedulerNode) -> list[BaseSchedulerNode]:
-        """The ``MultiOutput`` snodes ``snode``'s result reaches its readers through, in program order."""
-        readers = {u for name in snode.get_buffer_names() for u in self.users_by_buffer.get(name, ())}
-        return self._sort_by_graph_order(u for u in readers if is_multi_output(u))
+    def is_unpack(self, snode: BaseSchedulerNode) -> bool:
+        return is_multi_output(snode)
 
-    def waits_of(self, snode: BaseSchedulerNode) -> list[BaseSchedulerNode]:
-        """The waits on ``snode``'s result, directly or through its unpacks, in program order."""
-        names = {name for s in (snode, *self.unpacks_of(snode)) for name in s.get_buffer_names()}
-        readers = {u for name in names for u in self.users_by_buffer.get(name, ())}
-        return self._sort_by_graph_order(u for u in readers if contains_wait(u))
+    def issues_comm(self, snode: BaseSchedulerNode) -> bool:
+        return snode_issues_comm(snode)
 
-    def movable_prep_nodes(self, moving_nodes: Iterable[BaseSchedulerNode]) -> list[BaseSchedulerNode]:
-        """Upstream shard prep that may move with a transfer, in program order.
+    def is_link_collective(self, snode: BaseSchedulerNode) -> bool:
+        return link_collective_node(snode) is not None
 
-        Prep reads only graph inputs or other prep: H2D loads and their waits,
-        casts, pads.  A real collective is not prep; it has a plan of its own.
-        A producer left out raises the transfer's legal floor instead.
-        """
-        members = set(moving_nodes)
-        pending_nodes = list(members)
-        reachable_producers: set[BaseSchedulerNode] = set()
-        while pending_nodes:
-            for producer in self.data_producers(pending_nodes.pop()):
-                if producer is None or producer in members or producer in reachable_producers:
-                    continue
-                if issues_comm(producer):
-                    continue
-                reachable_producers.add(producer)
-                pending_nodes.append(producer)
+    def cost_view(self, runtime_ns_fn) -> SnodeCostView:
+        return SnodeCostView(runtime_ns_fn)
 
-        # Program order, so every producer is classified before its consumers and
-        # one pass settles the cascade of a dropped node's dependents.
-        movable_prep_nodes: set[BaseSchedulerNode] = set()
-        for node in self._sort_by_graph_order(reachable_producers):
-            producers = self.data_producers(node)
-            if all(producer is None or producer is node or producer in movable_prep_nodes for producer in producers):
-                movable_prep_nodes.add(node)
-        return self._sort_by_graph_order(movable_prep_nodes)
-
-    def earliest_legal_index(
-        self, moving_nodes: Iterable[BaseSchedulerNode], *, ignored_producers: Iterable[BaseSchedulerNode] = ()
-    ) -> int:
-        """First boundary after external data producers, excluding ``ignored_producers``."""
-        excluded_nodes = set(moving_nodes) | set(ignored_producers)
-        earliest_index = 0
-        for node in moving_nodes:
-            for dependency in node.unmet_dependencies:  # buffer dependencies
-                if _is_fake_dep(dependency):  # WeakDep / StarDep -- ordering hint, not data
-                    continue
-                producer = self.producer_by_buffer.get(dependency.name)
-                if producer is None or producer in excluded_nodes:
-                    continue
-                earliest_index = max(earliest_index, self.original_index_by_node.get(producer, 0) + 1)
-        return earliest_index
-
-    def is_topological_order(self, new_order: list[BaseSchedulerNode]) -> bool:
-        """Whether every real producer still precedes its readers in ``new_order``."""
-        new_index_by_node = {node: index for index, node in enumerate(new_order)}
-        for node in new_order:
-            node_index = new_index_by_node[node]
-            for dependency in node.unmet_dependencies:  # buffer dependencies
-                if _is_fake_dep(dependency):  # WeakDep / StarDep -- advisory ordering, not data
-                    continue
-                producer = self.producer_by_buffer.get(dependency.name)
-                if producer is node:  # fused snode may name its own internal buffers
-                    continue
-                if producer is not None and new_index_by_node.get(producer, -1) >= node_index:
-                    magi_logger.debug(
-                        "validate fail: %s@%d needs buffer-dep %s@%d (buf %s)",
-                        node.get_name(),
-                        node_index,
-                        producer.get_name(),
-                        new_index_by_node.get(producer, -1),
-                        dependency.name,
-                    )
-                    return False
-        return True
-
-    def collect_classified_users(
-        self, start: Iterable[BaseSchedulerNode], classify: UserClassifier
-    ) -> list[tuple[str, BaseSchedulerNode]]:
-        """Breadth of real readers reachable from ``start``'s buffers.
-
-        ``classify(u)`` answers ``(classification, should_descend)``: a non-None
-        classification records ``u`` under it, and ``should_descend`` continues
-        through ``u``'s own buffers.  Each reader is classified once, however
-        many paths reach it.
-        """
-        pending_buffer_names = [b for s in start for b in s.get_buffer_names()]
-        classified_users: list[tuple[str, BaseSchedulerNode]] = []
-        visited_users: set = set()
-        while pending_buffer_names:
-            for user in self.users_by_buffer.get(pending_buffer_names.pop(), ()):
-                if user in visited_users:
-                    continue
-                visited_users.add(user)
-                classification, should_descend = classify(user)
-                if classification is not None:
-                    classified_users.append((classification, user))
-                if should_descend:
-                    pending_buffer_names.extend(user.get_buffer_names())
-        return classified_users
+    def commit_order(self, new_order: list[BaseSchedulerNode]) -> None:
+        self.order[:] = new_order
 
     def last_user_index(self, moving_nodes: list[BaseSchedulerNode], waits: list[BaseSchedulerNode]) -> int:
         """The last snode still reading what the moving nodes or their waits produce."""
-        last_index = max(self.original_index_by_node[w] for w in waits)
-        moving_node_set = set(moving_nodes)
-        for source in (*moving_nodes, *waits):
-            for name in source.get_buffer_names():
-                for user in self.users_by_buffer.get(name, ()):
-                    if user not in moving_node_set:
-                        last_index = max(last_index, self.original_index_by_node[user])
-        return last_index
+        users = {user for source in (*moving_nodes, *waits) for user in self.users_of(source)}
+        return max(self.original_index_by_node[node] for node in users.difference(moving_nodes) | set(waits))
 
-    def rebuild_node_order(self, tasks, launch_index_by_anchor: Mapping[BaseSchedulerNode, int]) -> list[BaseSchedulerNode]:
-        """Apply every placed task in ONE stable sort.
 
-        Launch indices are in the original index space, so incremental moves
-        would shift them.  A task's moving nodes sort to ``launch_index - 0.5`` --
-        just before the node originally there -- members keep their internal
-        order, and everything else keeps its original index.  Tasks without a
-        launch index stay put; a snode moving with two tasks follows the earlier
-        one (``tasks`` in program order).
-        """
-        launch_index_by_member: dict = {}
-        for task in reversed(tasks):
-            launch_index = launch_index_by_anchor.get(task.anchor)
-            if launch_index is None:
-                continue
-            for member in task.moving_nodes:
-                launch_index_by_member[member] = launch_index
+def rebuild_node_order(order: list, original_index_by_node: Mapping, tasks, launch_index_by_anchor: Mapping) -> list:
+    """Apply every placed task in ONE stable sort.
 
-        def _sort_key(node):
-            original_index = self.original_index_by_node[node]
-            launch_index = launch_index_by_member.get(node)
-            if launch_index is None:
-                return (original_index, 0.0)
-            # Members keep their internal order through the original index.
-            return (launch_index - 0.5, original_index)
+    Launch indices are in the original index space, so incremental moves
+    would shift them.  A task's moving nodes sort to ``launch_index - 0.5`` --
+    just before the node originally there -- members keep their internal
+    order, and everything else keeps its original index.  Tasks without a
+    launch index stay put; a node moving with two tasks follows the earlier
+    one (``tasks`` in program order).
+    """
+    launch_index_by_member: dict = {}
+    for task in reversed(tasks):
+        launch_index = launch_index_by_anchor.get(task.anchor)
+        if launch_index is None:
+            continue
+        for member in task.moving_nodes:
+            launch_index_by_member[member] = launch_index
 
-        return sorted(self.order, key=_sort_key)
+    def _sort_key(node):
+        original_index = original_index_by_node[node]
+        launch_index = launch_index_by_member.get(node)
+        if launch_index is None:
+            return (original_index, 0.0)
+        # Members keep their internal order through the original index.
+        return (launch_index - 0.5, original_index)
+
+    return sorted(order, key=_sort_key)

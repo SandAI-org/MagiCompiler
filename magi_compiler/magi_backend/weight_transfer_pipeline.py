@@ -48,7 +48,7 @@ from magi_compiler.passes.weight_offload import (
     get_global_host_weight_store,
     insert_h2d_loads,
 )
-from magi_compiler.profiling import ProfilingRuntimeEstimator
+from magi_compiler.profiling import SnodeProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.device import has_active_nvlink
 
@@ -125,7 +125,7 @@ def build_transfer_overlap_passes(
     # needs the same lockstep estimator as FSDP.
     sync_across_ranks = _compiles_in_rank_lockstep(fsdp_config=fsdp_config, offload_config=offload_config)
     estimator = (
-        None if fsdp_config.cost_mode == "analytical" else ProfilingRuntimeEstimator(sync_across_ranks=sync_across_ranks)
+        None if fsdp_config.cost_mode == "analytical" else SnodeProfilingRuntimeEstimator(sync_across_ranks=sync_across_ranks)
     )
     passes: list = [SnodeCostProfile(costs, estimator)]
 

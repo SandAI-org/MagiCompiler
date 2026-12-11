@@ -26,8 +26,8 @@ from torch._inductor import ir
 
 from magi_compiler.passes.fsdp_overlap.reorder import FsdpOverlapCallState, FsdpOverlapReorder
 from magi_compiler.passes.transfer_overlap import (
-    CostView,
     LinkSharing,
+    SnodeCostView,
     SnodeGraph,
     TransferTask,
     free_time_axis,
@@ -158,7 +158,7 @@ def test_a_collective_occupies_the_link_only_until_compute_stalls_on_its_wait():
         _compute("c1", 2e6),
         _wait("wg", "ag"),
     ]
-    graph, cost = SnodeGraph(order), CostView(_runtime_ns)
+    graph, cost = SnodeGraph(order), SnodeCostView(_runtime_ns)
 
     busy_spans = link_busy_spans_ns(graph, cost, cost.compute_prefix_ns(order))
 
@@ -189,7 +189,7 @@ def test_a_transfer_finishes_before_a_blocked_window_rather_than_straddling_it()
 
     assert unblocked.launch_index_by_anchor[task.anchor] == 2, "ALAP start 900 sits after the 850 boundary"
     assert blocked.launch_index_by_anchor[task.anchor] == 1, "ending by 920 means starting by 820"
-    assert blocked.total_unhidden_ns == 0
+    assert blocked.total_exposed_ns == 0
 
 
 def test_a_transfer_released_inside_a_blocked_window_starts_after_it():
@@ -198,7 +198,7 @@ def test_a_transfer_released_inside_a_blocked_window_starts_after_it():
 
     result = schedule_transfers_alap([task], prefix_ns, {task.anchor: 3}, float("inf"), blocked_windows_ns=[(900.0, 950.0)])
 
-    assert result.unhidden_ns_by_anchor[task.anchor] == pytest.approx(50.0), "starts at 950, done at 1050"
+    assert result.exposed_ns_by_anchor[task.anchor] == pytest.approx(50.0), "starts at 950, done at 1050"
 
 
 # ------------------------------------------------ H2D loads around collectives
@@ -310,8 +310,8 @@ def test_loads_longer_than_every_gap_each_run_into_one_window_without_pushing_th
         [early, late], prefix_ns, {early.anchor: 9, late.anchor: 19}, float("inf"), blocked_windows_ns=windows_ns
     )
 
-    assert result.unhidden_ns_by_anchor[early.anchor] == pytest.approx(12.0)
-    assert result.unhidden_ns_by_anchor[late.anchor] == pytest.approx(12.0)
+    assert result.exposed_ns_by_anchor[early.anchor] == pytest.approx(12.0)
+    assert result.exposed_ns_by_anchor[late.anchor] == pytest.approx(12.0)
     assert result.launch_index_by_anchor[early.anchor] == 7, "starts at 72, in the gap before the window at 90"
     assert result.launch_index_by_anchor[late.anchor] == 18, "starts at 180, in the gap before the window at 198"
     assert result.window_straddling_anchors == {early.anchor, late.anchor}
@@ -333,7 +333,7 @@ def test_a_busy_link_keeps_the_load_in_the_gap_that_barely_hides_it():
     task, result = _hoist_bound_result(axis_end_ns=200.0)
 
     assert result.launch_index_by_anchor[task.anchor] == 15
-    assert result.unhidden_ns_by_anchor[task.anchor] == pytest.approx(10.0)
+    assert result.exposed_ns_by_anchor[task.anchor] == pytest.approx(10.0)
 
 
 def test_an_idle_link_hoists_the_load_back_to_a_gap_that_hides_it_whole():
@@ -341,7 +341,7 @@ def test_an_idle_link_hoists_the_load_back_to_a_gap_that_hides_it_whole():
     task, result = _hoist_bound_result(axis_end_ns=400.0)
 
     assert result.launch_index_by_anchor[task.anchor] == 8, "ends at 120, before the first window"
-    assert result.unhidden_ns_by_anchor[task.anchor] == 0
+    assert result.exposed_ns_by_anchor[task.anchor] == 0
 
 
 # ------------------------------------------------ FSDP gathers around all-to-alls
@@ -366,7 +366,7 @@ def _place_gather_across_an_all_to_all(link_sharing: LinkSharing) -> int:
     )
     reorder = FsdpOverlapReorder(comm_overlap_window_margin_ns=0.0, runtime_ns_fn=_runtime_ns, link_sharing=link_sharing)
     graph = SnodeGraph(order)
-    launch_index_by_anchor = reorder.assign_launch_indices(graph, CostView(_runtime_ns), [task], FsdpOverlapCallState())
+    launch_index_by_anchor = reorder.assign_launch_indices(graph, SnodeCostView(_runtime_ns), [task], FsdpOverlapCallState())
     return launch_index_by_anchor[gather]
 
 
