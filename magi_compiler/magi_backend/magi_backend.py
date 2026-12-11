@@ -52,6 +52,7 @@ _OVERLAP_PASSES_KEY = "reorder_for_compute_comm_overlap_passes"
 
 compilation_start_time: float = 0.0
 
+
 def _print_with_shape_and_time(runtime_shape: int | None, prefix: str = ""):
     elapsed = time.time() - compilation_start_time
     if runtime_shape is None:
