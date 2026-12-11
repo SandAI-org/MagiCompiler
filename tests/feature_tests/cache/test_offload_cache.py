@@ -623,7 +623,9 @@ def test_sidecar_miss_on_one_rank_recompiles_every_rank(tmp_path: Path, sidecar_
     for report in rebuilt_reports:
         assert report["inductor_compiles"] > 0 and report["artifacts_saved"] > 0
         assert report["fx_graph_cache_misses"] > 0
-        assert report["fx_graph_cache_hits"] == report["autograd_cache_hits"] == 0
+        # A compile reloads the artifact it saved, one hit per miss; a warm entry would add a hit without a miss.
+        assert report["fx_graph_cache_hits"] == report["fx_graph_cache_misses"]
+        assert report["autograd_cache_hits"] == 0
 
     replay_reports = run_phase("replay", assert_cache_hit=True)
     for cold, rebuilt, replay in zip(cold_reports, rebuilt_reports, replay_reports):
