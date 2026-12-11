@@ -1,18 +1,26 @@
 name: Integration Test on PR
 
+# A PR from a branch of this repo runs on pull_request. A PR from a fork needs pull_request_target for the secrets,
+# which public repos block unless an Actions policy allows it. Each label fires both; the guard keeps the one
+# matching where the PR comes from.
 on:
     pull_request:
         types: [labeled]
         branches:
         -   main
+    pull_request_target:
+        types: [labeled]
+        branches:
+        -   main
 
 concurrency:
-    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-run-test
+    group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-run-test
     cancel-in-progress: true
 
 jobs:
     guard:
         name: Check ci:run label
+        if: (github.event_name == 'pull_request') == (github.event.pull_request.head.repo.full_name == github.repository)
         runs-on: ubuntu-latest
         permissions:
             pull-requests: write
@@ -64,8 +72,8 @@ jobs:
 
     gate:
         name: Integration Test
-        needs: [pt29, pt212]
-        if: always()
+        needs: [guard, pt29, pt212]
+        if: always() && needs.guard.result != 'skipped'
         runs-on: ubuntu-latest
         steps:
         -   run: |
