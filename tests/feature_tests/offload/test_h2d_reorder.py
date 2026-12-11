@@ -308,6 +308,57 @@ def test_inflight_budget_preserves_the_unhoisted_floor(configured_mib, expected_
     assert out.index("c1") < out.index("ld0") < out.index("ld1") < out.index("c2")
 
 
+def test_default_inflight_budget_splits_grow_only_when_unconstrained():
+    """Without weight_budget_bytes or an explicit max_inflight_bytes, splits grow in-flight room
+    by one largest load per round up to 2 * unhoisted_peak + largest_load (bounded by round cap)."""
+    from magi_compiler.passes.weight_offload.schedule.h2d_reorder import _MAX_BUDGET_SPLIT_ROUNDS, _iter_inflight_budgets
+
+    order = _two_conflicting_loads()  # unhoisted peak = 16 MiB, largest load = 8 MiB
+    default_reorder = H2dLoadReorder(bandwidth_bytes_per_ns=10.0)
+    tasks = default_reorder.build_transfer_tasks(
+        graph=SnodeH2dLoadGraph(order), cost=SnodeCostView(lambda s: s.runtime_ns), call_state=H2dLoadCallState()
+    )
+    assert list(default_reorder._iter_budget_splits(tasks)) == [
+        (0, 24 * BYTES_PER_MIB),
+        (0, 32 * BYTES_PER_MIB),
+        (0, 40 * BYTES_PER_MIB),
+    ]
+
+    explicit_reorder = H2dLoadReorder(bandwidth_bytes_per_ns=10.0, max_inflight_bytes=20 * BYTES_PER_MIB)
+    assert list(explicit_reorder._iter_budget_splits(tasks)) == [(0, 20 * BYTES_PER_MIB)]
+
+    assert list(_iter_inflight_budgets(10, 100, 1)) == list(range(10, 10 + _MAX_BUDGET_SPLIT_ROUNDS))
+    assert list(_iter_inflight_budgets(10, 100, 0)) == [10]
+
+
+def test_default_inflight_budget_expands_when_more_pipelining_reduces_exposure():
+    """Three sequential 8 MiB loads behind one 3 ms kernel have an 8 MiB unhoisted peak.
+    An explicit 16 MiB cap (2 loads) leaves the third load exposed; the adaptive default
+    expands to 24 MiB so all three hoist into the compute window."""
+    order = [
+        _compute_node("c0", 3e6),
+        _load_node("ld0", 8),
+        _wait_node("w0", "ld0"),
+        _compute_node("u0", 1e3, deps=["w0"]),
+        _load_node("ld1", 8),
+        _wait_node("w1", "ld1"),
+        _compute_node("u1", 1e3, deps=["w1", "u0"]),
+        _load_node("ld2", 8),
+        _wait_node("w2", "ld2"),
+        _compute_node("u2", 1e3, deps=["w2", "u1"]),
+    ]
+
+    explicit_out = _reordered_node_names(order, max_inflight_bytes=16 * BYTES_PER_MIB)
+    assert explicit_out.index("ld0") < explicit_out.index("c0")
+    assert explicit_out.index("ld1") < explicit_out.index("c0")
+    assert explicit_out.index("c0") < explicit_out.index("ld2"), "explicit 16 MiB cap holds ld2 behind c0"
+
+    default_out = _reordered_node_names(order, max_inflight_bytes=0)
+    assert default_out.index("ld0") < default_out.index("c0")
+    assert default_out.index("ld1") < default_out.index("c0")
+    assert default_out.index("ld2") < default_out.index("c0"), "adaptive default expands to 24 MiB to hide ld2"
+
+
 @pytest.mark.parametrize(
     "budget_mib,can_overlap",
     [
