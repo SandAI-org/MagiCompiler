@@ -34,6 +34,12 @@ reorder pass hoist further than needed -- slower but never incorrect."""
 
 H2D_PROBE_ITERATIONS = 20
 
+H2D_PROBE_ROUNDS = 5
+"""Timed rounds, of which the fastest counts.  Ranks sharing a host link probe at
+the same time without being lined up, so a round may share the link with another
+rank's copies, by a different amount on every start.  The fastest round is the
+least disturbed one, which keeps the result steady across starts."""
+
 
 def _allocate_probe_buffers() -> tuple[torch.Tensor, torch.Tensor]:
     """Pinned source and device destination with the driver's mapping warmed."""
@@ -58,14 +64,15 @@ def _measure_copy_time_ns(host_source: torch.Tensor, device_destination: torch.T
 
 
 def measure_h2d_bandwidth_bytes_per_ns() -> float:
-    """Pinned H2D bandwidth in bytes per nanosecond, as this rank sees it alone.
+    """Pinned H2D bandwidth in bytes per nanosecond, as this rank sees it alone:
+    the fastest of ``H2D_PROBE_ROUNDS`` rounds.
 
-    Ranks sharing a host link are not lined up, so the result can exceed the
-    contended bandwidth; set ``offload_h2d_bandwidth_gbps`` to pin it."""
+    The result can exceed the bandwidth ranks get when they all load at once;
+    set ``offload_h2d_bandwidth_gbps`` to pin it."""
     if not torch.cuda.is_available():
         return FALLBACK_H2D_BYTES_PER_NS
     buffers = _allocate_probe_buffers()
-    elapsed_ns = _measure_copy_time_ns(*buffers)
+    elapsed_ns = min(_measure_copy_time_ns(*buffers) for _ in range(H2D_PROBE_ROUNDS))
     if elapsed_ns <= 0:
         raise RuntimeError(f"host offload: H2D bandwidth probe returned a non-positive duration: {elapsed_ns} ns")
     return H2D_PROBE_BYTES * H2D_PROBE_ITERATIONS / elapsed_ns

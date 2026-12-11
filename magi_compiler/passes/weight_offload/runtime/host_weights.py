@@ -40,7 +40,7 @@ import torch
 
 from magi_compiler.utils import magi_logger
 
-from .bandwidth import H2D_PROBE_BYTES, measure_h2d_bandwidth_bytes_per_ns
+from .bandwidth import H2D_PROBE_BYTES, H2D_PROBE_ROUNDS, measure_h2d_bandwidth_bytes_per_ns
 from .host_memory_pool import HostMemPool
 
 
@@ -340,9 +340,10 @@ class HostWeightStore:
 
         self._bandwidth_bytes_per_ns = measure_h2d_bandwidth_bytes_per_ns()
         magi_logger.info(
-            "host offload: measured H2D bandwidth %.1f GB/s (pinned, %d MiB probe, this rank alone)",
+            "host offload: measured H2D bandwidth %.1f GB/s (pinned, %d MiB probe, fastest of %d rounds, this rank alone)",
             self._bandwidth_bytes_per_ns,
             H2D_PROBE_BYTES // 2**20,
+            H2D_PROBE_ROUNDS,
         )
         return self._bandwidth_bytes_per_ns
 

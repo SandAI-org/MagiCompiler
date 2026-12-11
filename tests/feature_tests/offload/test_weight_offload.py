@@ -649,6 +649,23 @@ def test_bandwidth_probe_issues_no_collective(monkeypatch, probe_case):
     assert collectives == []
 
 
+def test_bandwidth_probe_keeps_the_fastest_round(monkeypatch):
+    """Another rank's copies can slow any round, by a different amount on every start: only the fastest round counts."""
+    from magi_compiler.passes.weight_offload.runtime import bandwidth
+
+    round_ns = [4e6, 1e6, 3e6, 2e6, 5e6]
+    rounds = iter(round_ns)
+    monkeypatch.setattr(bandwidth, "H2D_PROBE_ROUNDS", len(round_ns))
+    monkeypatch.setattr(bandwidth.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(bandwidth, "_allocate_probe_buffers", lambda: (None, None))
+    monkeypatch.setattr(bandwidth, "_measure_copy_time_ns", lambda *buffers: next(rounds))
+
+    probed = bandwidth.measure_h2d_bandwidth_bytes_per_ns()
+
+    assert probed == pytest.approx(bandwidth.H2D_PROBE_BYTES * bandwidth.H2D_PROBE_ITERATIONS / min(round_ns))
+    assert next(rounds, None) is None
+
+
 @requires_cuda
 @pytest.mark.parametrize(
     "operation,failing_call",
