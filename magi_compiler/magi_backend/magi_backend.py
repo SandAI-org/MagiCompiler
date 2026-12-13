@@ -45,7 +45,7 @@ from .cuda_graph_mgr import gen_wrap_func_for_cudagraph
 from .float_specializations import FloatSpecializations
 from .partition_rules import resolve_defined_ops
 from .piecewise_backend import PiecewiseBackend
-from .piecewise_compiler import CompilerInterface, EagerAdaptor, InductorStandaloneAdaptor
+from .piecewise_compiler import EAGER_GRAPH_PASSES_KEY, CompilerInterface, EagerAdaptor, InductorStandaloneAdaptor
 from .weight_transfer_pipeline import WeightTransferPipeline
 
 _OVERLAP_PASSES_KEY = "reorder_for_compute_comm_overlap_passes"
@@ -665,14 +665,18 @@ class MagiBackend:
             transfer_link_sharing=self.compile_config.transfer_link_sharing,
             cudagraph_mode=self.compile_config.cudagraph_mode,
             disable_graph_split=self.compile_config.disable_graph_split,
+            backend=self.compile_config.backend,
         )
         # Out of the cache key (see __init__): CompileConfig.hash already covers the fsdp/offload configs they come from.
         passes = weight_transfer_pipeline.rewrite_graph_and_build_scheduler_passes(
             graph=graph, example_inputs=example_inputs, default_passes=self._default_overlap_passes
         )
         if passes is not None:
-            self.inductor_compile_config["reorder_for_compute_comm_overlap"] = True
-            self.inductor_compile_config[_OVERLAP_PASSES_KEY] = passes
+            if self.compile_config.backend == "eager":
+                self.inductor_compile_config[EAGER_GRAPH_PASSES_KEY] = passes
+            else:
+                self.inductor_compile_config["reorder_for_compute_comm_overlap"] = True
+                self.inductor_compile_config[_OVERLAP_PASSES_KEY] = passes
         if self.compile_config.offload_config.graph_weight_offload:
             self.compiler_manager.bind_offload_cache(
                 graph, sync_across_ranks=weight_transfer_pipeline.compiles_in_rank_lockstep

@@ -41,8 +41,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
+import torch.fx as fx
+from torch._inductor.scheduler import BaseSchedulerNode
+
 from magi_compiler.utils import magi_logger
 
+from ... import eager_utils
 from ...snode_utils import is_h2d_load
 from ...transfer_overlap import (
     DEFAULT_WINDOW_MARGIN_NS,
@@ -59,6 +63,7 @@ from ...transfer_overlap import (
     unhoisted_index,
     weight_storage_peak_bytes,
 )
+from .h2d_eager import EagerH2dLoadGraph
 from .h2d_snode import SnodeH2dLoadGraph
 
 _MAX_BUDGET_SPLIT_ROUNDS = 5
@@ -72,7 +77,7 @@ _MAX_DENSITY_BRACKET_HALVINGS = 32
 
 
 class H2dLoadGraph(TransferGraph, Protocol):
-    """A ``TransferGraph`` and the loads in it: ``SnodeH2dLoadGraph`` for Inductor's snodes."""
+    """A ``TransferGraph`` and the loads in it: ``SnodeH2dLoadGraph`` under Inductor, ``EagerH2dLoadGraph`` under eager."""
 
     def h2d_loads(self) -> list:
         """Every ``magi::h2d_load`` in program order."""
@@ -126,16 +131,24 @@ def _unhoisted_inflight_peak_bytes(tasks) -> int:
     return inflight_peak_bytes(tasks, {task.anchor: unhoisted_index(task) for task in tasks})
 
 
+def _is_h2d_load_node(node: BaseSchedulerNode | fx.Node) -> bool:
+    return eager_utils.is_h2d_load(node) if isinstance(node, fx.Node) else is_h2d_load(node)
+
+
 def _link_transfer_bytes(tasks, resident_anchors) -> int:
     return sum(task.transfer_bytes for task in tasks if task.anchor not in resident_anchors)
 
 
 class H2dLoadReorder(OverlapPass):
-    """Callable reorder pass.  Run me after ``FsdpOverlapReorder``."""
+    """Callable reorder pass.  Run me after ``FsdpOverlapReorder``.
+
+    Inductor calls it with a piece's snodes, ``EagerAdaptor`` with the FX piece.
+    """
 
     log_prefix = "h2d load reorder"
     call_state_type = H2dLoadCallState
     snode_graph_type = SnodeH2dLoadGraph
+    eager_graph_type = EagerH2dLoadGraph
 
     def __init__(
         self,
@@ -159,7 +172,7 @@ class H2dLoadReorder(OverlapPass):
 
     # -- OverlapPass hooks ------------------------------------------------
     def has_transfer_candidates(self, order: list) -> bool:
-        if any(is_h2d_load(node) for node in order):
+        if any(_is_h2d_load_node(node) for node in order):
             return True
         magi_logger.debug("h2d load reorder: no weight load among %d nodes", len(order))
         return False

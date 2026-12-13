@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Whole-graph weight rewrites ahead of the graph split, and the scheduler passes they need.
+"""Whole-graph weight rewrites ahead of the graph split, and the passes that place them.
 
 FSDP lowers weight redistributes to explicit gathers; graph weight offload binds
 weights to host slots and splices in ``magi::h2d_load``.  Either way the
-transfers are then placed behind compute by Inductor reorder passes.
+transfers are then placed behind compute when the backend compiles the graph,
+which stays one piece: graph weight offload requires ``disable_graph_split`` and
+FSDP overlap turns off without it.  Inductor's scheduler runs the passes on its
+nodes, ``EagerAdaptor`` on the FX graph.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ import torch.fx as fx
 from torch.distributed.tensor import DTensor
 
 from magi_compiler.config import CudaGraphMode, FSDPConfig, OffloadConfig
+from magi_compiler.passes.eager_cost import EagerCostProfile, EagerCostTable
 from magi_compiler.passes.fsdp_overlap import (
     FsdpAutoBucket,
     FsdpOverlapReorder,
@@ -48,7 +52,7 @@ from magi_compiler.passes.weight_offload import (
     get_global_host_weight_store,
     insert_h2d_loads,
 )
-from magi_compiler.profiling import SnodeProfilingRuntimeEstimator
+from magi_compiler.profiling import EagerProfilingRuntimeEstimator, SnodeProfilingRuntimeEstimator
 from magi_compiler.utils import magi_logger
 from magi_compiler.utils.device import has_active_nvlink
 
@@ -105,69 +109,99 @@ def build_transfer_overlap_passes(
     transfer_link_sharing: str,
     loads_inserted: bool,
     default_passes: list | None,
+    backend: str = "inductor",
 ) -> list | None:
-    """Inductor's ``reorder_for_compute_comm_overlap_passes`` for this graph; None leaves Inductor's own.
+    """The passes ``backend`` runs on this graph; None leaves Inductor's own.
 
-    ``SnodeCostProfile`` runs first and fills the cost table every later pass reads.
-    FSDP replaces configured reorders; offload alone keeps only explicitly configured ones.
-    Inductor's ``raise_comms``/``sink_waits`` are never added: ``sink_waits`` treats H2D waits
-    as collective waits and hoists every dependency-free ``empty`` to the graph start.
+    Inductor's scheduler runs them as ``reorder_for_compute_comm_overlap_passes`` on its nodes,
+    ``EagerAdaptor`` on the FX graph.  The cost profile runs first and fills the cost table every
+    later pass reads.  FSDP's reorders run under Inductor only, so the eager backend measures
+    costs only for the load placement.
     """
-    if not (
-        fsdp_config.enable_overlap or _any_rank_inserted_loads(offload_config=offload_config, loads_inserted=loads_inserted)
-    ):
+    any_rank_inserted_loads = _any_rank_inserted_loads(offload_config=offload_config, loads_inserted=loads_inserted)
+    if not (fsdp_config.enable_overlap or any_rank_inserted_loads):
         return None
 
     link_sharing = _resolve_link_sharing(transfer_link_sharing)
-    costs = SnodeCostTable()
-    # Custom ops count as internal collectives and stay at an analytical 0 until
-    # warm_and_sync remeasures them. H2D placement reads those costs, so offload
-    # needs the same lockstep estimator as FSDP.
     sync_across_ranks = _compiles_in_rank_lockstep(fsdp_config=fsdp_config, offload_config=offload_config)
-    estimator = (
-        None if fsdp_config.cost_mode == "analytical" else SnodeProfilingRuntimeEstimator(sync_across_ranks=sync_across_ranks)
-    )
-    passes: list = [SnodeCostProfile(costs, estimator)]
-
-    if fsdp_config.enable_overlap:
-        if fsdp_config.bucket_mode == "auto":
-            # Ahead of the FSDP reorder, which places the merged gathers;
-            # bucketing needs profiled costs and prices the nodes it creates.
-            passes.append(
-                FsdpAutoBucket(
-                    runtime_ns_fn=costs,
-                    max_bucket_bytes=_mib_to_bytes(fsdp_config.bucket_size_mib),
-                    overhead_ratio=fsdp_config.auto_bucket_overhead_ratio,
-                )
+    passes: list = []
+    if backend == "eager":
+        costs = EagerCostTable()
+        if any_rank_inserted_loads:
+            estimator = EagerProfilingRuntimeEstimator(
+                sync_across_ranks=sync_across_ranks, link_bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(offload_config)
             )
-        passes.append(
-            FsdpOverlapReorder(
-                comm_overlap_window_margin_ns=fsdp_config.comm_overlap_window_margin_ns,
-                runtime_ns_fn=costs,
-                comm_overlap_window_scale=fsdp_config.comm_overlap_window_scale,
-                link_sharing=link_sharing,
-            )
-        )
+            passes.append(EagerCostProfile(costs, estimator))
     else:
-        passes.extend(default_passes or ())
+        costs = SnodeCostTable()
+        # Custom ops count as internal collectives and stay at an analytical 0 until
+        # warm_and_sync remeasures them. H2D placement reads those costs, so offload
+        # needs the same lockstep estimator as FSDP.
+        estimator = (
+            None
+            if fsdp_config.cost_mode == "analytical"
+            else SnodeProfilingRuntimeEstimator(sync_across_ranks=sync_across_ranks)
+        )
+        passes.append(SnodeCostProfile(costs, estimator))
+        passes += _inductor_reorders(
+            fsdp_config=fsdp_config, link_sharing=link_sharing, costs=costs, default_passes=default_passes
+        )
 
     if loads_inserted:
         # Last: loads are hoisted around the collectives' final positions.
         # Rank-local: placing loads issues no collective.
-        passes.append(
-            H2dLoadReorder(
-                bandwidth_bytes_per_ns=get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(
-                    offload_config.offload_h2d_bandwidth_gbps
-                ),
-                weight_budget_bytes=_mib_to_bytes(offload_config.offload_max_device_weight_mib),
-                runtime_ns_fn=costs,
-                share_link_with_collectives=link_sharing.loads_take_turns_with_collectives,
-            )
-        )
+        passes.append(_h2d_load_reorder(offload_config=offload_config, link_sharing=link_sharing, runtime_ns_fn=costs))
     if link_sharing.collectives_take_turns:
-        # After every placement: it rewrites only the kernel name the wrapper emits.
+        # After every placement: it rewrites only the collectives' kernel or op, not the order.
         passes.append(RouteCollectivesToLinkStream(link_sharing))
     return passes
+
+
+def _inductor_reorders(
+    *, fsdp_config: FSDPConfig, link_sharing: LinkSharing, costs: SnodeCostTable, default_passes: list | None
+) -> list:
+    """FSDP's reorders, which replace configured ones; offload alone keeps only explicitly configured ones.
+
+    Inductor's ``raise_comms``/``sink_waits`` are never added: ``sink_waits`` treats H2D waits
+    as collective waits and hoists every dependency-free ``empty`` to the graph start.
+    """
+    if not fsdp_config.enable_overlap:
+        return list(default_passes or ())
+    passes: list = []
+    if fsdp_config.bucket_mode == "auto":
+        # Ahead of the FSDP reorder, which places the merged gathers;
+        # bucketing needs profiled costs and prices the nodes it creates.
+        passes.append(
+            FsdpAutoBucket(
+                runtime_ns_fn=costs,
+                max_bucket_bytes=_mib_to_bytes(fsdp_config.bucket_size_mib),
+                overhead_ratio=fsdp_config.auto_bucket_overhead_ratio,
+            )
+        )
+    passes.append(
+        FsdpOverlapReorder(
+            comm_overlap_window_margin_ns=fsdp_config.comm_overlap_window_margin_ns,
+            runtime_ns_fn=costs,
+            comm_overlap_window_scale=fsdp_config.comm_overlap_window_scale,
+            link_sharing=link_sharing,
+        )
+    )
+    return passes
+
+
+def _h2d_bandwidth_bytes_per_ns(offload_config: OffloadConfig) -> float:
+    """The configured H2D bandwidth, or this rank's probe of it (measured once per process)."""
+    return get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(offload_config.offload_h2d_bandwidth_gbps)
+
+
+def _h2d_load_reorder(*, offload_config: OffloadConfig, link_sharing: LinkSharing, runtime_ns_fn=None) -> H2dLoadReorder:
+    """The one load placement both backends run: Inductor on its scheduler nodes, eager on its FX graph."""
+    return H2dLoadReorder(
+        bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(offload_config),
+        weight_budget_bytes=_mib_to_bytes(offload_config.offload_max_device_weight_mib),
+        runtime_ns_fn=runtime_ns_fn,
+        share_link_with_collectives=link_sharing.loads_take_turns_with_collectives,
+    )
 
 
 def _resolve_link_sharing(transfer_link_sharing: str) -> LinkSharing:
@@ -242,6 +276,7 @@ class WeightTransferPipeline:
         transfer_link_sharing: str,
         cudagraph_mode: CudaGraphMode,
         disable_graph_split: bool,
+        backend: str = "inductor",
     ) -> None:
         if fsdp_config.enable_overlap and not disable_graph_split:
             # enable_overlap is process-wide: split-graph models compiled beside a whole-graph FSDP one
@@ -256,13 +291,15 @@ class WeightTransferPipeline:
         self._fsdp_config = fsdp_config
         self._offload_config = offload_config
         self._transfer_link_sharing = transfer_link_sharing
+        self._backend = backend
         # The compile-cache verdict must be OR-ed over WORLD exactly when this holds.
         self.compiles_in_rank_lockstep = _compiles_in_rank_lockstep(fsdp_config=fsdp_config, offload_config=offload_config)
 
     def rewrite_graph_and_build_scheduler_passes(
         self, graph: fx.GraphModule, example_inputs, *, default_passes: list | None
     ) -> list | None:
-        """Rewrite ``graph`` in place; return its scheduler passes, or None to leave Inductor's own."""
+        """Rewrite ``graph`` in place; return the passes the backend runs on each split piece, or None to leave
+        Inductor's own.  Inductor's scheduler runs them on its nodes; ``EagerAdaptor`` on the FX piece."""
         if self._lowers_weight_gathers:
             lower_prim_redistribute_to_collectives(graph)
         if self._fsdp_config.enable_overlap:
@@ -278,11 +315,12 @@ class WeightTransferPipeline:
             transfer_link_sharing=self._transfer_link_sharing,
             loads_inserted=h2d_loads_inserted,
             default_passes=default_passes,
+            backend=self._backend,
         )
         if self._offload_config.graph_weight_offload:
             # The compilation interpreter runs next and must not read storage-free weights.
             _make_weights_without_h2d_load_resident(example_inputs)
-        if passes is not None:
+        if passes is not None and self._backend != "eager":
             _allow_reorder_without_process_group()
         return passes
 
