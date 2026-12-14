@@ -61,6 +61,21 @@ def _print_with_shape_and_time(runtime_shape: int | None, prefix: str = ""):
         magi_logger.info("%s for shape %s, took %.3f s", prefix, str(runtime_shape), elapsed)
 
 
+def _symbolic_context(example_value: torch.Tensor, source):
+    """The dims ``example_value`` holds symbolic, symbolic, and a tensor subclass's (DTensor's) inner tensors' too,
+    which ``from_tensor`` would otherwise make symbolic in every dim."""
+    from torch._dynamo.source import AttrSource
+    from torch.fx.experimental.symbolic_shapes import DimDynamic, StatefulSymbolicContext, SubclassSymbolicContext
+    from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+    dynamic_sizes = [DimDynamic.DYNAMIC if isinstance(s, torch.SymInt) else DimDynamic.STATIC for s in example_value.shape]
+    if not is_traceable_wrapper_subclass(example_value):
+        return StatefulSymbolicContext(dynamic_sizes=dynamic_sizes, tensor_source=source)
+    attrs, _ = example_value.__tensor_flatten__()
+    inner = {attr: _symbolic_context(getattr(example_value, attr), AttrSource(source, attr)) for attr in attrs}
+    return SubclassSymbolicContext(dynamic_sizes=dynamic_sizes, tensor_source=source, inner_contexts=inner)
+
+
 @dataclasses.dataclass
 class SplitItem:
     submod_name: str
@@ -444,7 +459,7 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
         # Fix: extract DimDynamic info from graph placeholder example_values
         # (which Dynamo populated correctly) and pass it explicitly.
         from torch._dynamo.source import ConstantSource
-        from torch.fx.experimental.symbolic_shapes import DimDynamic, StatefulSymbolicContext
+        from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
         placeholder_example_values: list = []
         for node in self.module.graph.nodes:
@@ -457,12 +472,9 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
                 fake_args.append(t)
             elif isinstance(t, torch.Tensor):
                 ev = placeholder_example_values[i] if i < len(placeholder_example_values) else None
-                if isinstance(ev, FakeTensor):
-                    dynamic_sizes = [
-                        DimDynamic.DYNAMIC if isinstance(s, torch.SymInt) else DimDynamic.STATIC for s in ev.shape
-                    ]
+                if isinstance(ev, FakeTensor) or is_traceable_wrapper_subclass(ev):
                     source = ConstantSource(f"ph_{i}")
-                    sym_ctx = StatefulSymbolicContext(dynamic_sizes=dynamic_sizes, tensor_source=source)
+                    sym_ctx = _symbolic_context(ev, source)
                     fake_args.append(self.fake_mode.from_tensor(t, source=source, symbolic_context=sym_ctx))
                 else:
                     fake_args.append(self.fake_mode.from_tensor(t))
