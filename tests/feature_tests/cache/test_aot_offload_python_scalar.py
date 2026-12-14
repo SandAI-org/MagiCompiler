@@ -34,16 +34,6 @@ def _compile_then_load(tmp_path: Path, model: str, **env: str) -> list[dict]:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_aot_offload_keeps_python_scalar_inputs_on_cpu(tmp_path: Path):
-    """An AOT compile reaches the backend after Dynamo deleted its ``grapharg`` meta, and AOT artifacts drop node meta.
-    Lifted Python scalars must still stay on CPU there: on CUDA the compile failed (``aten._local_scalar_dense``) and
-    fell back to JIT with a warning, so nothing was saved and every process compiled from scratch."""
-    compiled, loaded = _compile_then_load(tmp_path, "float_attribute", MAGI_COMPILE_OFFLOAD_CONFIG__MODEL_CPU_OFFLOAD="1")
-    assert compiled == {"aot_compile_error": None, "aot_loaded": False, "correct": True}
-    assert loaded == {"aot_compile_error": None, "aot_loaded": True, "correct": True}
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_aot_compiles_and_loads_a_functools_wraps_forward(tmp_path: Path):
     """``aot_compile_fullgraph`` bound the inputs to the wrapped function's parameters but traced the wrapper's
     ``*args, **kwargs``: "Attempted to read undefined local variable", then a JIT fallback that saved nothing."""

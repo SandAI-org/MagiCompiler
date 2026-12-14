@@ -10,7 +10,6 @@
 :hidden:
 
 why_magi_depyf.md
-auto_cpu_offload.md
 auto_cuda_graph_design.md
 
 ```

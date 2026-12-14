@@ -54,8 +54,5 @@ MAGI_FX_GRAPH_VIZ_NODE_DESC: str = os.getenv("MAGI_FX_GRAPH_VIZ_NODE_DESC", "sim
 # Equal to TORCHINDUCTOR_PATTERN_MATCH_DEBUG environment.
 MAGI_PATTERN_MATCH_DEBUG: str | None = os.getenv("MAGI_PATTERN_MATCH_DEBUG")
 
-# Default path for shared memory binaries.
-MAGI_SHARED_BIN_PATH = "/dev/shm"
-
 # Logging level for MagiCompiler (DEBUG / INFO / WARNING / ERROR). Read once at import time.
 MAGI_LOGGING_LEVEL: str = os.getenv("MAGI_LOGGING_LEVEL", "WARNING").upper()

@@ -150,7 +150,7 @@ class TestCompileStateIsolation:
                 holder,
                 state_attr,
                 SimpleNamespace(
-                    compile_config=SimpleNamespace(offload_config=SimpleNamespace(model_cpu_offload=False)),
+                    compile_config=SimpleNamespace(offload_config=SimpleNamespace(graph_weight_offload=False)),
                     jit_compiled_code=None,
                 ),
             )

@@ -13,34 +13,24 @@
 # limitations under the License.
 
 import functools
-import gc
 import inspect
 import os
-import shutil
-import socket
-import time
 import weakref
-from collections.abc import Collection, Sequence
 from contextlib import contextmanager, nullcontext
 from typing import Callable
 from unittest.mock import patch
 
 import torch
-from torch import distributed as dist
 from torch import nn
 from torch._dynamo.exc import TensorifyScalarRestartAnalysis
 from torch._dynamo.output_graph import OutputGraph
 from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
 from magi_compiler.config import inductor_cache_dump_path, magi_depyf_dump_path, triton_cache_dump_path
-from magi_compiler.cuda.cudart import pin_memory_in_place
 from magi_compiler.magi_backend.float_specializations import remove_frozen_float_inputs
 from magi_compiler.magi_backend.magi_compiler_base import MagiCompileState
 from magi_compiler.utils import compilation_counter, envs, magi_logger
 from magi_compiler.utils.compile_time_monitor import CompileMonitor
-from magi_compiler.utils.hash import as_flat_bytes, compute_tensor_fingerprint
-from magi_compiler.utils.host_memory import fmt_host_mem
-from magi_compiler.utils.torch_threads import intra_op_threads
 
 from .config import CompileConfig, CompileMode
 
@@ -262,9 +252,6 @@ def _magi_compile_class(
     if not callable(getattr(cls, method_name, None)):
         raise AttributeError(f"{cls.__name__} has no callable method '{method_name}'")
 
-    if issubclass(cls, nn.Module) and conf.offload_config.model_cpu_offload:
-        _patch_cpu_offload_apply(cls, conf)
-
     old_init = cls.__init__
 
     @functools.wraps(old_init)
@@ -324,10 +311,6 @@ def _magi_compile_bound_method(
         if state is None:
             _lazy_init_magi_state(instance, instance, dynamic_arg_dims, conf, model_tag, method_name, state_attr)
             state = getattr(instance, state_attr)
-
-        if state.compile_config.offload_config.model_cpu_offload and state.jit_compiled_code is None:
-            args = offload(args)
-            kwargs = offload(kwargs)
 
         if torch.compiler.is_compiling():
             return old_method(*args, **kwargs)
@@ -607,353 +590,3 @@ def _check_dynamic_arg_dims(inferred_dims: dict[str, int | list[int]], target_fu
         # Also need to consider that `target_func` might be an unbound method (e.g. MyModel.forward)
         # However, for signature, `self` is typically included.
         assert base_k in inspect.signature(target_func).parameters, f"Argument {base_k} (from {k}) not found in {target_func}"
-
-
-def _shm_path(cls_name: str, dtype: torch.dtype, rank: int | None = None) -> str:
-    """Build the /dev/shm path for a shared weight file."""
-    dtype_str = str(dtype).split(".")[-1]
-    suffix = f"_rank{rank}" if rank is not None else ""
-    return f"{envs.MAGI_SHARED_BIN_PATH}/magi_model_shared_{dtype_str}_{cls_name}{suffix}.bin"
-
-
-def _pack_params_flat(flat: torch.Tensor, param_list: list[tuple[str, torch.Tensor]]) -> None:
-    """Copy a list of named tensors into a contiguous flat buffer."""
-    offset = 0
-    for _, tensor in param_list:
-        numel = tensor.numel()
-        flat[offset : offset + numel].copy_(tensor.view(-1))
-        offset += numel
-
-
-def _split_flat_to_params(flat: torch.Tensor, param_list: list[tuple[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
-    """Return views into *flat* shaped like the original parameters."""
-    out: dict[str, torch.Tensor] = {}
-    offset = 0
-    for name, orig in param_list:
-        numel = orig.numel()
-        view = flat[offset : offset + numel].view(orig.shape)
-        if orig.requires_grad:
-            view.requires_grad_(True)
-        out[name] = view
-        offset += numel
-    return out
-
-
-def _assign_param(module: nn.Module, dotted_name: str, new_tensor: torch.Tensor) -> None:
-    """Replace a single parameter/buffer in *module* by its dotted path."""
-    parts = dotted_name.rsplit(".", 1)
-    parent = module.get_submodule(parts[0]) if len(parts) == 2 else module
-    attr = parts[-1]
-    old = getattr(parent, attr)
-    if isinstance(old, nn.Parameter):
-        parent.register_parameter(attr, nn.Parameter(new_tensor, requires_grad=new_tensor.requires_grad))
-    else:
-        setattr(parent, attr, new_tensor)
-
-
-def _stream_copy_and_replace(module: nn.Module, giant: torch.Tensor, param_list: list[tuple[str, torch.Tensor]]) -> None:
-    """Copy each param into *giant*, replace in module immediately.
-
-    By replacing before moving to the next param, only one param's worth
-    of duplication exists at any moment (peak ≈ 1× instead of 2×).
-    """
-    offset = 0
-    for i, (name, tensor) in enumerate(param_list):
-        numel = tensor.numel()
-        giant[offset : offset + numel].copy_(tensor.view(-1))
-        view = giant[offset : offset + numel].view(tensor.shape)
-        if tensor.requires_grad:
-            view.requires_grad_(True)
-        _assign_param(module, name, view)
-        param_list[i] = (name, view)
-        offset += numel
-
-
-def _create_empty_shm(shm_path: str, total_numel: int, dtype: torch.dtype) -> torch.Tensor:
-    """Create an empty mmap file and return the mapped tensor."""
-    elem_size = torch.empty(0, dtype=dtype).element_size()
-    with open(shm_path, "wb") as f:
-        f.truncate(total_numel * elem_size)
-    return torch.from_file(shm_path, shared=True, size=total_numel, dtype=dtype, device="cpu")
-
-
-#: Free space a host's shared-memory directory must keep on top of the weights it shares.
-_SHM_HEADROOM_BYTES = 256 << 20
-
-
-def _rank_identical_params(
-    grouped_params: dict[torch.dtype, list[tuple[str, torch.Tensor]]]
-) -> tuple[set[str], list[torch.dtype]]:
-    """Params every rank on this host holds identically (by fingerprint), and the dtypes any host shares.
-
-    Every rank must call this together. The dtype list is the same on every rank, so all of them run the same
-    barriers in :func:`_materialize_shm_weights`. Nothing is shared without a gloo group, on a host with one rank,
-    or on a host whose shared-memory directory cannot hold the shared weights: writing past a full tmpfs is SIGBUS.
-    """
-    from magi_compiler.utils.dist_utils import get_cpu_gloo_group
-
-    group = get_cpu_gloo_group()
-    if group is None:
-        magi_logger.warning('[offload] gloo group unavailable, keeping every weight per rank (safe default)')
-        return set(), []
-
-    local = {
-        name: (t.dtype, compute_tensor_fingerprint(t), t.numel() * t.element_size())
-        for params in grouped_params.values()
-        for name, t in params
-    }
-    free = shutil.disk_usage(envs.MAGI_SHARED_BIN_PATH).free
-    gathered: list = [None] * dist.get_world_size()
-    dist.all_gather_object(gathered, (socket.gethostname(), free, local), group=group)
-    hosts: dict[str, list[dict]] = {}
-    host_free: dict[str, int] = {}
-    for host, rank_free, prints in gathered:
-        hosts.setdefault(host, []).append(prints)
-        host_free[host] = min(rank_free, host_free.get(host, rank_free))
-    shared = {
-        host: {name for name, fp in peers[0].items() if all(p.get(name) == fp for p in peers[1:])} if len(peers) > 1 else set()
-        for host, peers in hosts.items()
-    }
-    me = socket.gethostname()
-    for host, names in shared.items():
-        need = sum(hosts[host][0][name][2] for name in names)
-        if names and need + _SHM_HEADROOM_BYTES > host_free[host]:
-            if host == me:
-                magi_logger.warning(
-                    '[offload] %s has %.1f GiB free, sharing needs %.1f GiB: keeping every weight per rank',
-                    envs.MAGI_SHARED_BIN_PATH,
-                    host_free[host] / 2**30,
-                    need / 2**30,
-                )
-            shared[host] = set()
-    dtypes = {hosts[host][0][name][0] for host, names in shared.items() for name in names}
-    return shared[me], sorted(dtypes, key=str)
-
-
-def _pin_per_rank(
-    module: nn.Module, grouped_params: dict[torch.dtype, list[tuple[str, torch.Tensor]]], buffers: list[torch.Tensor]
-) -> None:
-    """Move each dtype of *grouped_params* into one plain pinned buffer of this rank's own."""
-    for dtype, param_list in grouped_params.items():
-        giant = torch.empty(sum(t.numel() for _, t in param_list), dtype=dtype, device="cpu")
-        _stream_copy_and_replace(module, giant, param_list)
-        pin_memory_in_place(giant)
-        buffers.append(giant)
-
-
-def _split_shared(
-    grouped_params: dict[torch.dtype, list[tuple[str, torch.Tensor]]], shared: Collection[str]
-) -> tuple[dict[torch.dtype, list[tuple[str, torch.Tensor]]], dict[torch.dtype, list[tuple[str, torch.Tensor]]]]:
-    """*grouped_params* split by dtype into the params this rank keeps (own) and those named in *shared* (common)."""
-    own: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = {}
-    common: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = {}
-    for dtype, param_list in grouped_params.items():
-        for name, tensor in param_list:
-            (common if name in shared else own).setdefault(dtype, []).append((name, tensor))
-    return own, common
-
-
-def _materialize_shm_weights(
-    module: nn.Module,
-    grouped_params: dict[torch.dtype, list[tuple[str, torch.Tensor]]],
-    local_rank: int,
-    shared: Collection[str] = (),
-    shared_dtypes: Sequence[torch.dtype] = (),
-) -> None:
-    """Replace module params with pinned CPU tensors; consumes *grouped_params*.
-
-    Uses streaming copy-and-replace so only one parameter is duplicated
-    at a time, keeping peak RSS near 1× model size instead of 2×.
-
-    Params named in *shared* are identical on every rank of this host (e.g. the dense weights under expert
-    parallelism): local rank 0 writes them into one mmap per dtype and every rank maps it. The rest (e.g. each EP
-    rank's experts) get a plain pinned tensor per dtype on each rank. Every rank must pass the same *shared_dtypes*.
-    The other ranks compare the mapped weights byte for byte with their own and keep their own copy of any that
-    differ, so a fingerprint collision never swaps a rank's weights for local rank 0's.
-    """
-    cls_name = module.__class__.__name__
-    buffers: list[torch.Tensor] = []
-    # Only ``own``/``common`` may still reference the old tensors, or replacing them would not free them. A loop
-    # here instead of _split_shared would leave its ``param_list`` holding the last dtype's old tensors.
-    own, common = _split_shared(grouped_params, shared)
-    grouped_params.clear()
-    if missing := set(common) - set(shared_dtypes):
-        raise ValueError(f"[offload] shared weights of dtypes {sorted(map(str, missing))} are not in shared_dtypes")
-
-    _pin_per_rank(module, own, buffers)
-    dist.barrier()
-    differing: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = {}
-    compare_threads = max(1, len(os.sched_getaffinity(0)) // int(os.environ.get("LOCAL_WORLD_SIZE", 1)))
-    compared_bytes, compare_seconds = 0, 0.0
-    for dtype in shared_dtypes:
-        # Sorted by name, so every rank lays the file out the same way.
-        param_list = sorted(common.pop(dtype, []), key=lambda item: item[0])
-        path = _shm_path(cls_name, dtype)
-        total_numel = sum(t.numel() for _, t in param_list)
-        if local_rank == 0 and param_list:
-            giant = _create_empty_shm(path, total_numel, dtype)
-            _stream_copy_and_replace(module, giant, param_list)
-        dist.barrier()
-        if local_rank != 0 and param_list:
-            giant = torch.from_file(path, shared=True, size=total_numel, dtype=dtype, device="cpu")
-            start = time.perf_counter()
-            with intra_op_threads(compare_threads):
-                for (name, tensor), view in zip(param_list, _split_flat_to_params(giant, param_list).values()):
-                    if torch.equal(as_flat_bytes(view), as_flat_bytes(tensor)):
-                        _assign_param(module, name, view)
-                    else:
-                        differing.setdefault(dtype, []).append((name, tensor))
-            compare_seconds += time.perf_counter() - start
-            compared_bytes += giant.numel() * giant.element_size()
-            param_list.clear()
-        if total_numel:
-            pin_memory_in_place(giant)
-            buffers.append(giant)
-        dist.barrier()
-        if local_rank == 0 and os.path.exists(path):
-            os.remove(path)
-
-    if compared_bytes:
-        magi_logger.info(
-            '[offload] compared %.1f GiB of shared weights with local rank 0 in %.1f s',
-            compared_bytes / 2**30,
-            compare_seconds,
-            rank="all",
-        )
-    if differing:
-        names = [name for params in differing.values() for name, _ in params]
-        magi_logger.warning(
-            '[offload] %d weights differ from local rank 0\'s, keeping them per rank: %s', len(names), names[:5]
-        )
-        _pin_per_rank(module, differing, buffers)
-
-    module._magi_giant_buffers = buffers
-    gc.collect()
-
-
-def _patch_cpu_offload_apply(cls: type[nn.Module], conf: CompileConfig):
-    magi_logger.info(f"Enabling CPU offload for {cls}")
-    _orig_apply = cls._apply
-
-    def _cpu_apply(self, fn):
-        is_cuda_lambda = getattr(fn, "__qualname__", "") == "Module.cuda.<locals>.<lambda>"
-        id_cpu_lambda = getattr(fn, "__qualname__", "") == "Module.cpu.<locals>.<lambda>"
-        is_to_lambda = getattr(fn, "__qualname__", "") == "Module.to.<locals>.convert"
-
-        # Detect .to("cuda:X") by probing the lambda on a small CPU tensor.
-        # .to("cpu") also produces is_to_lambda=True but should not trigger offload.
-        is_to_cuda = False
-        if is_to_lambda and not getattr(self, "_magi_offloaded_once", False):
-            try:
-                is_to_cuda = fn(torch.empty(0, device="cpu")).is_cuda
-            except Exception:
-                pass
-
-        is_moving_to_gpu = is_cuda_lambda or is_to_cuda
-
-        # after first time to call _apply(cuda), skip "Module.to" and "Module.cpu" and "Module.cuda"
-        if getattr(self, "_magi_offloaded_once", False):
-            if is_cuda_lambda or id_cpu_lambda or is_to_lambda:
-                return self
-            else:
-                return _orig_apply(self, fn)
-        else:
-            # first time to call _apply(cuda) or _apply(to_cuda), move all parameters/buffers to CPU
-            if not is_moving_to_gpu:
-                return _orig_apply(self, fn)
-
-        # move all parameters/buffers to CPU
-        # Optimized: skip GPU roundtrip when tensor is already on CPU and fn
-        # only changes device (not dtype). The roundtrip was originally needed
-        # for cases where fn includes dtype conversion (e.g. model.to(dtype=fp16)),
-        # but the common offload path is just model.cuda() with no dtype change.
-        _dtype_target_cache: dict = {}
-
-        def _force_cpu(t):
-            if t.device.type == "cpu":
-                dt = t.dtype
-                if dt not in _dtype_target_cache:
-                    probe = torch.empty(0, dtype=dt, device="cpu")
-                    _dtype_target_cache[dt] = fn(probe).dtype
-                target_dt = _dtype_target_cache[dt]
-                if target_dt == dt:
-                    return t
-                return t.to(dtype=target_dt)
-            return fn(t).cpu()
-
-        _orig_apply(self, _force_cpu)
-        magi_logger.info('[offload] after _force_cpu: %s', fmt_host_mem())
-
-        # create shared memory tensors for all parameters/buffers on CPU
-        if dist.is_initialized():
-            local_rank = int(os.environ.get("LOCAL_RANK", 0))
-            full_state_dict = self.state_dict()
-
-            grouped_params: dict[torch.dtype, list[tuple[str, torch.Tensor]]] = {}
-            for name, tensor in full_state_dict.items():
-                if tensor.device.type == "cpu":
-                    dt = tensor.dtype
-                    if dt not in grouped_params:
-                        grouped_params[dt] = []
-                    grouped_params[dt].append((name, tensor))
-
-            full_state_dict = None
-
-            # Which weights all ranks of a host share: config override > per-weight fingerprints
-            force = conf.offload_config.force_per_rank_weights
-            if force is not None:
-                shared = set() if force else {name for params in grouped_params.values() for name, _ in params}
-                shared_dtypes = [] if force else sorted(grouped_params, key=str)
-                magi_logger.info('[offload] per_rank=%s (config force_per_rank_weights)', force)
-            else:
-                shared, shared_dtypes = _rank_identical_params(grouped_params)
-            sizes = [
-                (name in shared, t.numel() * t.element_size()) for params in grouped_params.values() for name, t in params
-            ]
-            magi_logger.info(
-                '[offload] %d/%d weights (%.1f/%.1f GiB) are shared by the ranks of this host, the rest stay per rank',
-                sum(s for s, _ in sizes),
-                len(sizes),
-                sum(n for s, n in sizes if s) / 2**30,
-                sum(n for _, n in sizes) / 2**30,
-            )
-
-            _materialize_shm_weights(self, grouped_params, local_rank, shared, shared_dtypes)
-            magi_logger.info('[offload] after SHM materialize: %s', fmt_host_mem())
-
-            del full_state_dict, grouped_params
-            gc.collect()
-            magi_logger.info('[offload] after gc.collect: %s', fmt_host_mem())
-
-        else:
-
-            def _pinner(t):
-                return t.pin_memory()
-
-            _orig_apply(self, _pinner)
-
-        self._magi_offloaded_once = True
-        return self
-
-    cls._apply = _cpu_apply
-
-
-def offload(obj):
-    if isinstance(obj, torch.Tensor):
-        if obj.is_meta:
-            return obj
-        return obj.cpu()
-    if isinstance(obj, dict):
-        return {k: offload(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return type(obj)(offload(i) for i in obj)
-    if isinstance(obj, nn.Module):
-        return obj
-    if hasattr(obj, '__dict__') and not isinstance(obj, (str, int, float, bool, type)):
-        for k, v in vars(obj).items():
-            offloaded = offload(v)
-            if offloaded is not v:
-                if isinstance(v, torch.Tensor):
-                    magi_logger.info('[offload] %s.%s: %s -> cpu', type(obj).__name__, k, v.device)
-                setattr(obj, k, offloaded)
-    return obj

@@ -222,9 +222,6 @@ def _validate_weight_transfer_config(
     if fsdp_config.enable_overlap:
         assert cudagraph_mode == CudaGraphMode.NONE, "fsdp_config.enable_overlap requires cudagraph_mode=NONE"
     if offload_config.graph_weight_offload:
-        assert (
-            not offload_config.model_cpu_offload
-        ), "offload_config.graph_weight_offload and offload_config.model_cpu_offload are mutually exclusive"
         assert cudagraph_mode == CudaGraphMode.NONE, (
             "offload_config.graph_weight_offload requires cudagraph_mode=NONE: "
             "magi::h2d_load uses a separate stream and CUDA events"
