@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextlib
+import pickle
 import re
 import shutil
 import uuid
@@ -548,7 +549,22 @@ place, where Inductor's scheduler runs ``reorder_for_compute_comm_overlap_passes
 
 
 class EagerAdaptor(CompilerInterface):
+    """Runs each FX piece as it is, after its graph passes. It caches the piece those passes leave, so that a load
+    skips them: the eager cost profile times every node on the card, and in lockstep with every rank."""
+
     name = "eager"
+    artifact_file = "graph_module.pkl"
+
+    def __init__(self):
+        self.cache_dir: Path | None = None
+
+    @property
+    def hash(self) -> str:
+        # A piece pickles as the Python code FX generates for it, calling ops by name.
+        return compute_hash([torch.__version__])
+
+    def initialize_cache(self, cache_dir: Path):
+        self.cache_dir = cache_dir
 
     @observe_lifecycle("compiler_compile")
     def compile(
@@ -560,12 +576,26 @@ class EagerAdaptor(CompilerInterface):
         key: str | None = None,
     ) -> tuple[Callable | None, CacheHandle | None]:
         compilation_counter.num_eager_compiles += 1
-        # Every runtime shape runs this same graph, so its passes run once, on the general-shape compile.
-        if runtime_shape is None:
-            # The split interpreter calls this under fake mode; the passes time real kernels and exchange with peers.
-            with unset_fake_temporarily():
+        # The split interpreter calls this under fake mode; the passes time real kernels and exchange with peers.
+        with unset_fake_temporarily():
+            # Every runtime shape runs this same graph, so its passes run once, on the general-shape compile.
+            if runtime_shape is None:
                 for graph_pass in (inductor_compile_config or {}).get(EAGER_GRAPH_PASSES_KEY, ()):
                     graph_pass(graph)
-        # we don't need to compile the graph, just return the graph itself.
-        # It does not support caching, return None for the handle.
-        return graph, None
+            if self.cache_dir is None or key is None:
+                return graph, None
+            path = self.cache_dir / key
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+                (path / self.artifact_file).write_bytes(pickle.dumps(graph))
+            except Exception as e:
+                magi_logger.warning("Failed to save eager piece for key '%s', skipping cache: %s", key, e)
+                return graph, None
+        compilation_counter.num_compiled_artifacts_saved += 1
+        return graph, CacheHandle(key, path.as_posix())
+
+    def load(
+        self, graph: fx.GraphModule, example_inputs: list[Any], cache_entry: CacheEntry, cache_handle: CacheHandle
+    ) -> Callable:
+        with unset_fake_temporarily():
+            return pickle.loads((Path(cache_handle.path) / self.artifact_file).read_bytes())
