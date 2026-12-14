@@ -143,6 +143,7 @@ def main() -> None:
         "fx_graph_cache_misses": counters["inductor"]["fxgraph_cache_miss"],
         "autograd_cache_hits": counters["aot_autograd"]["autograd_cache_hit"],
         "inductor_compiles": compilation_counter.num_inductor_compiles,
+        "eager_compiles": compilation_counter.num_eager_compiles,
         "artifacts_saved": compilation_counter.num_compiled_artifacts_saved,
         "aot_loaded": any(aot_loaded),
     }

@@ -515,19 +515,21 @@ def test_aot_retrace_caches_where_its_replay_looks(tmp_path: Path):
 
 @requires_cuda
 @pytest.mark.parametrize("backend", ["eager", "inductor"])
-def test_aot_replay_loads_from_its_own_host_slots(tmp_path: Path, backend: str):
+@pytest.mark.parametrize("compile_cache", ["hit", "disabled"])
+def test_aot_replay_loads_from_its_own_host_slots(tmp_path: Path, backend: str, compile_cache: str):
     """An AOT replay whose weights take other host slots than its compile's, behind a weight bound first, loads
-    each weight from its own slot: the artifact holds no load its compile bound to that process's slots."""
+    each weight from its own slot: from the cached pieces through the sidecar, which either backend replays without
+    compiling, or, with no compile cache, from the graph Dynamo traced, on which it binds its own slots."""
+    env = {"MAGI_COMPILE_BACKEND": backend}
+    if compile_cache == "disabled":
+        env["MAGI_COMPILE_DISABLE_CACHE"] = "1"
     compiled, replayed = _compile_then_replay(
-        tmp_path,
-        "offload_cache_reuse_helper.py",
-        "--aot",
-        replay_args=("--bind-unrelated-weight-first",),
-        MAGI_COMPILE_BACKEND=backend,
+        tmp_path, "offload_cache_reuse_helper.py", "--aot", replay_args=("--bind-unrelated-weight-first",), **env
     )
     assert not compiled["aot_loaded"] and replayed["aot_loaded"]
     assert replayed["weight_count"] == compiled["weight_count"] + 1
     assert replayed["sum"] == compiled["sum"]
+    assert (replayed[f"{backend}_compiles"] == 0) == (compile_cache == "hit")
 
 
 @requires_cuda
