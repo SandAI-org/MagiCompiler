@@ -177,7 +177,7 @@ def _run_orchestration(state: MagiCompileState, args, kwargs):
                 try:
                     state.aot_compile(*args, **kwargs)
                 except RuntimeError as e:
-                    # SimpleFSDP/DTensor aot_compile_fullgraph is unsupported; VAE still uses MAGI_COMPILE_AOT=1.
+                    # A graph AOT cannot compile still runs, compiled JIT.
                     if isinstance(e, torch.cuda.OutOfMemoryError):
                         raise
                     magi_logger.warning(
