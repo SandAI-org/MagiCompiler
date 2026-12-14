@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 import torch
 import torch.fx as fx
+from torch._subclasses.fake_tensor import unset_fake_temporarily
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from magi_compiler.magi_depyf.timeline import observe_lifecycle
@@ -202,6 +203,23 @@ def _read_generated_code_expected_arity(path: str) -> int | None:
         return None
 
 
+def _load_artifact(graph: fx.GraphModule, path: str) -> Callable:
+    inductor_compiled_graph = torch._inductor.CompiledArtifact.load(path=path, format="unpacked")
+
+    from torch._inductor.compile_fx import graph_returns_tuple
+
+    is_return_tuple = graph_returns_tuple(graph)
+
+    def compiled_graph_wrapper(*args):
+        graph_output = inductor_compiled_graph(*args)
+        if is_return_tuple:
+            return graph_output
+        else:
+            return graph_output[0]
+
+    return compiled_graph_wrapper
+
+
 def _intercept_inductor_output_strides() -> tuple[contextlib.AbstractContextManager, list[tuple[int, ...] | None]]:
     """Create a context manager that captures the output strides Inductor
     reports during ``standalone_compile``.
@@ -377,7 +395,6 @@ class InductorStandaloneAdaptor(CompilerInterface):
         from magi_compiler.config import CompileConfig
 
         self.compile_config: CompileConfig = compile_config
-        self._restart_analysis_counts: dict[str, int] = {}
         self._last_output_strides: list[tuple[int, ...] | None] | None = None
 
     @property
@@ -450,8 +467,6 @@ class InductorStandaloneAdaptor(CompilerInterface):
                     graph, example_inputs, dynamic_shapes=dynamic_shapes, options={"config_patches": current_config}
                 )
         except torch._dynamo.exc.RestartAnalysis as e:
-            if key is not None:
-                self._restart_analysis_counts[key] = self._restart_analysis_counts.get(key, 0) + 1
             magi_logger.info(
                 "standalone_compile raised RestartAnalysis: type=%s key=%s runtime_shape=%s "
                 "restart_reason=%s placeholder_count=%s example_input_count=%s",
@@ -473,13 +488,15 @@ class InductorStandaloneAdaptor(CompilerInterface):
         # _nonce_autograd_cache_key_on_keying_failure() does the same for graphs that still cannot
         # be keyed, e.g. those with SimpleFSDP DTensor params.
         assert key is not None
-        restart_analysis_count = self._restart_analysis_counts.get(key, 0)
         if hasattr(self, "cache_dir") and self.cache_dir is not None:
             try:
                 path: Path = self.cache_dir / key
                 compiled_graph.save(path=path.as_posix(), format="unpacked")
                 compilation_counter.num_compiled_artifacts_saved += 1
-                return compiled_graph, CacheHandle(key, path.as_posix(), restart_analysis_count)
+                # A kernel saves its autotune pick beside the source it runs from, and a load runs the artifact's
+                # copy of that source: run that copy here too, so the picks land where the next load looks.
+                compiled_graph = _load_artifact(graph, path.as_posix())
+                return compiled_graph, CacheHandle(key, path.as_posix())
             except Exception as e:
                 magi_logger.warning("Failed to save compiled artifact for key '%s', skipping cache: %s", key, e)
 
@@ -522,20 +539,12 @@ class InductorStandaloneAdaptor(CompilerInterface):
             )
             return None
 
-        inductor_compiled_graph = torch._inductor.CompiledArtifact.load(path=cache_handle.path, format="unpacked")
+        return _load_artifact(graph, cache_handle.path)
 
-        from torch._inductor.compile_fx import graph_returns_tuple
 
-        is_return_tuple = graph_returns_tuple(graph)
-
-        def compiled_graph_wrapper(*args):
-            graph_output = inductor_compiled_graph(*args)
-            if is_return_tuple:
-                return graph_output
-            else:
-                return graph_output[0]
-
-        return compiled_graph_wrapper
+EAGER_GRAPH_PASSES_KEY = "magi_eager_graph_passes"
+"""``inductor_compile_config`` key of the passes ``EagerAdaptor`` calls with each FX piece, editing it in
+place, where Inductor's scheduler runs ``reorder_for_compute_comm_overlap_passes`` on its nodes."""
 
 
 class EagerAdaptor(CompilerInterface):
@@ -551,6 +560,12 @@ class EagerAdaptor(CompilerInterface):
         key: str | None = None,
     ) -> tuple[Callable | None, CacheHandle | None]:
         compilation_counter.num_eager_compiles += 1
+        # Every runtime shape runs this same graph, so its passes run once, on the general-shape compile.
+        if runtime_shape is None:
+            # The split interpreter calls this under fake mode; the passes time real kernels and exchange with peers.
+            with unset_fake_temporarily():
+                for graph_pass in (inductor_compile_config or {}).get(EAGER_GRAPH_PASSES_KEY, ()):
+                    graph_pass(graph)
         # we don't need to compile the graph, just return the graph itself.
         # It does not support caching, return None for the handle.
         return graph, None

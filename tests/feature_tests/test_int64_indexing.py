@@ -68,7 +68,8 @@ def _compile_and_get_triton_kernels(
     with torch.no_grad():
         outputs, source_codes = run_and_get_code(model, x)
         torch.testing.assert_close(outputs, (x * 2, model.weight * 3))
-    return [kernel for code in source_codes for kernel in code.split("async_compile.triton(")[1:]]
+    # A compile runs the artifact it saved, and loading it reports the same output code again.
+    return [kernel for code in dict.fromkeys(source_codes) for kernel in code.split("async_compile.triton(")[1:]]
 
 
 def _split_static_and_dynamic_kernel(kernels: list[str]) -> tuple[str, str]:

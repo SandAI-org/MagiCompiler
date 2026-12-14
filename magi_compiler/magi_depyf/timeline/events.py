@@ -31,7 +31,9 @@ def emit_before_magi_compile(original_source_file: str):
 
 def emit_after_dynamo_capture(graph: fx.GraphModule):
     emit_event(
-        name=event_name("after_dynamo_capture"), files={"captured_graph.py": fmt_gm(graph)}, attributes=scope_attributes()
+        name=event_name("after_dynamo_capture"),
+        files=lambda: {"captured_graph.py": fmt_gm(graph)},
+        attributes=scope_attributes(),
     )
 
 
@@ -43,7 +45,7 @@ def emit_after_magi_backend_done(compile_config: Any, split_gm: fx.GraphModule):
             "cudagraph_mode": compile_config.cudagraph_mode.name if compile_config.cudagraph_mode else "NONE",
             "offload": compile_config.offload_config.model_cpu_offload,
         },
-        files={"split_gm.py": fmt_gm(split_gm)},
+        files=lambda: {"split_gm.py": fmt_gm(split_gm)},
     )
 
 

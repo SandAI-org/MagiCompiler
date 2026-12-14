@@ -302,7 +302,7 @@ def test_bind_miss_drops_compile_indices(tmp_path: Path):
 
     slot, _ = _park_test_weight()
     compiler_manager = _make_offload_manager(tmp_path)
-    compiler_manager.cache[CacheEntry(None, 0, "inductor_standalone")] = CacheHandle("k", str(tmp_path), 0)
+    compiler_manager.cache[CacheEntry(None, 0, "inductor_standalone")] = CacheHandle("k", str(tmp_path))
     compiler_manager.bind_offload_cache(_make_slot_tagged_graph(slot), sync_across_ranks=False)
 
     assert compiler_manager.cache == {}
@@ -327,7 +327,7 @@ def test_bind_hit_keeps_compile_indices(tmp_path: Path):
     }
     compiler_manager = _make_offload_manager(tmp_path)
     entry = CacheEntry(None, 0, "inductor_standalone")
-    compiler_manager.cache[entry] = CacheHandle("k", str(tmp_path), 0)
+    compiler_manager.cache[entry] = CacheHandle("k", str(tmp_path))
     compiler_manager.offload_cache.host_slots_path.write_text(repr(sidecar))
     compiler_manager.bind_offload_cache(_make_slot_tagged_graph(slot), sync_across_ranks=False)
 
@@ -357,7 +357,7 @@ def test_replay_does_not_store_a_mixed_slot_artifact(tmp_path: Path):
     assert not compiler_manager.offload_cache.can_store_artifact()
 
     stored = compiler_manager._maybe_store_cache_entry(
-        CacheEntry(None, 0, "inductor_standalone"), CacheHandle("k", str(tmp_path), 0), None, "k"
+        CacheEntry(None, 0, "inductor_standalone"), CacheHandle("k", str(tmp_path)), None, "k"
     )
     assert stored is False
     assert compiler_manager.cache == {}
@@ -426,7 +426,7 @@ def test_bind_miss_raises_when_assert_cache_hit(tmp_path: Path, baked_index: boo
 
 def _compile_then_replay(tmp_path: Path, helper: str, *args: str, **env: str) -> list[dict]:
     """Run ``helper`` twice on one cache, in fresh processes: the first compiles, the second replays."""
-    helper_path = Path(__file__).parent / "cache_reuse_helper" / helper
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / helper
     env = {**os.environ, "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache"), **env}
     reports = []
     for name in ("compile", "replay"):
@@ -474,7 +474,7 @@ def test_aot_retrace_caches_where_its_replay_looks(tmp_path: Path):
 @pytest.mark.parametrize("sidecar_failure", [None, "missing", "mismatch"])
 def test_offload_cache_reuse_across_processes(tmp_path: Path, sidecar_failure: str | None):
     """A sidecar miss must rebuild residency despite warm Torch caches, then allow artifact replay."""
-    helper_path = Path(__file__).parent / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
     cache_root = tmp_path / "cache"
     cold_run_report_path = tmp_path / "bake.json"
     replay_report_path = tmp_path / "verify.json"
@@ -513,7 +513,8 @@ def test_offload_cache_reuse_across_processes(tmp_path: Path, sidecar_failure: s
         ), f"rebuild failed\nstdout:\n{rebuild_result.stdout}\nstderr:\n{rebuild_result.stderr}"
         rebuild_report = json.loads(rebuild_report_path.read_text())
         assert rebuild_report["resident_bytes"] == cold_run_report["resident_bytes"]
-        assert rebuild_report["fx_graph_cache_hits"] == 0
+        # A compile reloads the artifact it saved, one hit per miss; a warm entry would add a hit without a miss.
+        assert rebuild_report["fx_graph_cache_hits"] == rebuild_report["fx_graph_cache_misses"]
         assert rebuild_report["autograd_cache_hits"] == 0
         assert rebuild_report["fx_graph_cache_misses"] > 0
         rebuilt_sidecar = ast.literal_eval(sidecars[0].read_text())
@@ -545,7 +546,7 @@ def test_offload_cache_hits_after_bake_restart_analysis(tmp_path: Path):
     The retrace re-entered ``_init_cache`` with the overlap passes of the first trace in the Inductor config, whose
     ``str()`` holds object addresses: the bake saved under a per-process hash, and the verify missed its sidecar.
     """
-    helper_path = Path(__file__).parent / "cache_reuse_helper" / "offload_restart_analysis_helper.py"
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / "offload_restart_analysis_helper.py"
     cache_root = tmp_path / "cache"
     env = {**os.environ, "MAGI_LOGGING_LEVEL": "info", "MAGI_COMPILE_CACHE_ROOT_DIR": str(cache_root)}
 
@@ -584,7 +585,7 @@ def test_sidecar_miss_on_one_rank_recompiles_every_rank(tmp_path: Path, sidecar_
 
     Inductor issues WORLD collectives in both modes, so a rank replaying its artifact alone would hang its peer.
     """
-    helper_path = Path(__file__).parent / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
     cache_root = tmp_path / "cache"
     env = {**os.environ, "MAGI_LOGGING_LEVEL": "info", "MAGI_COMPILE_CACHE_ROOT_DIR": str(cache_root)}
 
@@ -622,7 +623,9 @@ def test_sidecar_miss_on_one_rank_recompiles_every_rank(tmp_path: Path, sidecar_
     for report in rebuilt_reports:
         assert report["inductor_compiles"] > 0 and report["artifacts_saved"] > 0
         assert report["fx_graph_cache_misses"] > 0
-        assert report["fx_graph_cache_hits"] == report["autograd_cache_hits"] == 0
+        # A compile reloads the artifact it saved, one hit per miss; a warm entry would add a hit without a miss.
+        assert report["fx_graph_cache_hits"] == report["fx_graph_cache_misses"]
+        assert report["autograd_cache_hits"] == 0
 
     replay_reports = run_phase("replay", assert_cache_hit=True)
     for cold, rebuilt, replay in zip(cold_reports, rebuilt_reports, replay_reports):

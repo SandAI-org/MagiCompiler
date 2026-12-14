@@ -34,6 +34,14 @@ def start_timeline(timeline_dir: str | Path) -> None:
     _start_time = None
 
 
+def is_timeline_recording() -> bool:
+    """Whether a timeline is recording, between start_timeline and end_timeline.
+
+    An event's payload can hold whole rendered graphs, so callers check this before building one.
+    """
+    return _timeline_dir is not None
+
+
 def end_timeline() -> None:
     global _timeline_dir, _timeline_jsonl_path, _event_index, _start_time
     _timeline_dir = None

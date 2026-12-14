@@ -21,7 +21,7 @@ import socket
 import time
 import weakref
 from collections.abc import Collection, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Callable
 from unittest.mock import patch
 
@@ -29,10 +29,12 @@ import torch
 from torch import distributed as dist
 from torch import nn
 from torch._dynamo.exc import TensorifyScalarRestartAnalysis
+from torch._dynamo.output_graph import OutputGraph
 from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
-from magi_compiler.config import debug_dump_path, inductor_cache_dump_path, triton_cache_dump_path
+from magi_compiler.config import inductor_cache_dump_path, magi_depyf_dump_path, triton_cache_dump_path
 from magi_compiler.cuda.cudart import pin_memory_in_place
+from magi_compiler.magi_backend.float_specializations import remove_frozen_float_inputs
 from magi_compiler.magi_backend.magi_compiler_base import MagiCompileState
 from magi_compiler.utils import compilation_counter, envs, magi_logger
 from magi_compiler.utils.compile_time_monitor import CompileMonitor
@@ -527,25 +529,28 @@ def _compilation_context(state: MagiCompileState):
     (a full snapshot-restore), which also catches any implicit config
     mutations made by Dynamo internals during compilation.
 
-    Float specializations: ``TensorifyState`` is emptied on entry and on exit.
-    A ``TensorifyScalarRestartAnalysis`` records the float inputs to specialize
-    by symbol name ("zf0", ...) and Dynamo leaves them set once that compile
-    succeeds; every later frame names its floats from "zf0" again, so a stale
-    entry specializes them on the first attempt and skips the restart. Ranks
-    whose compile histories differ would then take different compile paths
-    (skip-and-recompile vs restart-and-load) and pair the collectives inside
-    compilation across those paths.
+    Float specializations: ``TensorifyState`` starts from the floats the last
+    compile under this model's cache directory restarted for, so a cached graph
+    traces once, and is emptied on exit. A ``TensorifyScalarRestartAnalysis``
+    records the float inputs to specialize by symbol name ("zf0", ...) and
+    Dynamo leaves them set once that compile succeeds; every later frame names
+    its floats from "zf0" again, so another compile's entry would specialize
+    them on the first attempt and skip the restart. Ranks whose compile
+    histories differ would then take different compile paths
+    (one trace vs a restart and retrace) and pair the collectives inside
+    compilation across those paths. ``remove_frozen_float_inputs`` specializes
+    the floats the trace itself fixed, so those never restart a trace.
 
     Tracing hooks:
     - _hijack_inline_call: collect traced Python source files for
       compilation cache invalidation.
 
     Inductor env: ``_compile_cache_env``.
-    - explain_compilation: capture compilation debug artifacts.
+    - explain_compilation: capture compilation debug artifacts, unless ``enable_magi_depyf`` is off.
     """
     from .magi_depyf.inspect import explain_compilation
 
-    _debug_dump_path = debug_dump_path(state.compile_config.cache_root_dir, state.model_tag)
+    _magi_depyf_dump_path = magi_depyf_dump_path(state.compile_config.cache_root_dir, state.model_tag)
 
     with (
         _isolated_dynamo_config(),
@@ -553,11 +558,13 @@ def _compilation_context(state: MagiCompileState):
         patch.object(torch._dynamo.config, "enable_cpp_symbolic_shape_guards", False),
         patch.object(torch._dynamo.config, "force_nn_module_property_static_shapes", False),
         patch.object(torch._dynamo.config, "enable_aot_compile", True),
+        patch.object(OutputGraph, "remove_tensorify_specialized_graphargs", remove_frozen_float_inputs),
         _hijack_inline_call_to_collect_traced_files(state),
         _compile_cache_env(state.compile_config.cache_root_dir),
-        explain_compilation(_debug_dump_path.as_posix()),
+        explain_compilation(_magi_depyf_dump_path.as_posix()) if state.compile_config.enable_magi_depyf else nullcontext(),
     ):
         TensorifyState.clear()
+        state.float_specializations.seed()
         try:
             yield
         finally:

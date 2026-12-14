@@ -22,9 +22,21 @@ a unified interface that works across both versions.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 from typing import Callable
 
 from magi_compiler.utils.envs import IS_PT_212
+
+
+def _closure_functions(closure) -> dict[str, Callable]:
+    """The functions an entry closes over, e.g. the forward a ``functools.wraps`` entry wraps, keyed by cell index.
+
+    PyTorch >= 2.12 pickles a function by its qualname, which for a wrapped forward names the wrapper instead;
+    passing them as external data stores a reference that loading resolves against the entry's own cells.
+    """
+    return {
+        f"closure_{i}": cell.cell_contents for i, cell in enumerate(closure or ()) if inspect.isfunction(cell.cell_contents)
+    }
 
 
 def load_aot_artifacts(aot_path: str, entry: Callable | None = None):
@@ -40,7 +52,11 @@ def load_aot_artifacts(aot_path: str, entry: Callable | None = None):
     if IS_PT_212:
         from torch._dynamo.aot_compile import AOTCompiledFunction
 
-        return AOTCompiledFunction.deserialize(data, f_globals=getattr(entry, "__globals__", None))
+        return AOTCompiledFunction.deserialize(
+            data,
+            f_globals=getattr(entry, "__globals__", None),
+            external_closure_data=_closure_functions(getattr(entry, "__closure__", None)),
+        )
 
     from torch._dynamo.aot_compile import CompileArtifacts
 
@@ -56,7 +72,9 @@ def save_aot_artifacts(aot_compiled_fn, aot_path: str, aot_compile_artifacts=Non
     PyTorch < 2.12:  serializes CompileArtifacts via CompileArtifacts.serialize()
     """
     if IS_PT_212:
-        aot_compiled_fn.save_compiled_function(aot_path)
+        aot_compiled_fn.save_compiled_function(
+            aot_path, external_data=_closure_functions(aot_compiled_fn._artifacts.runtime_env.closure)
+        )
         return
 
     from torch._dynamo.aot_compile import CompileArtifacts

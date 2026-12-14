@@ -380,6 +380,8 @@ def _map_and_pin_shared_memory_file(*, path: str, nbytes: int) -> torch.Tensor:
     with open(path, "r+b") as region_file:
         mapping = mmap.mmap(region_file.fileno(), nbytes, flags=mmap.MAP_SHARED)
     mapped_region = torch.frombuffer(mapping, dtype=torch.uint8)
+    # cudaHostRegister maps the pages in on one thread; reading a byte of each first maps them on every parking thread.
+    mapped_region[:: mmap.PAGESIZE].sum()
     pin_error_message = (
         f"host offload: could not pin the shared host region {path}, which magi::h2d_load needs; this requires CUDA "
         "host registration of memfd mappings, else set offload_config.offload_host_weight_sharing='off'."

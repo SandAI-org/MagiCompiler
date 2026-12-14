@@ -15,6 +15,7 @@
 """Verify runtime-autotune configuration and cross-process persistence of autotune selections."""
 
 import glob
+import json
 import os
 import subprocess
 import sys
@@ -172,3 +173,26 @@ class TestAutotuneCachePersistence:
                 f"(same compilation cache): cached={t_cached:.3f}s, "
                 f"uncached={t_uncached:.3f}s, ratio={t_uncached / t_cached:.1f}x"
             )
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Part 4: a loaded artifact reuses the autotune picks of its compile
+# ──────────────────────────────────────────────────────────────────────
+
+_REUSE_HELPER = Path(__file__).parent / "cache_reuse_helper" / "autotune_reuse_helper.py"
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/nvidia0"), reason="GPU required")
+def test_artifact_load_reuses_the_autotune_picks_of_its_compile(tmp_path):
+    env = {**os.environ, "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache")}
+    runs = []
+    for name in ("compile", "load"):
+        output = tmp_path / f"{name}.json"
+        cmd = [sys.executable, str(_REUSE_HELPER), "--output", str(output)]
+        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr[-2000:]
+        runs.append(json.loads(output.read_text()))
+
+    compiled, loaded = runs
+    assert compiled["tuned"] and compiled["correct"]
+    assert loaded == {"tuned": [], "correct": True}
