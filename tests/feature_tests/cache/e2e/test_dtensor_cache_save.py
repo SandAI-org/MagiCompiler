@@ -99,3 +99,20 @@ def test_bug_fixed_artifact_saved_and_reused(tmp_path: Path, nproc: int):
     for payload in warm_payloads:
         assert payload["num_inductor_compiles"] == 0, f"artifact not reused: {payload}\n{warm_out[-4000:]}"
         assert payload["max_abs_diff"] < 1e-2, payload
+
+
+@requires_cuda
+@requires_torchrun
+@world_sizes
+def test_aot_artifact_replayed(tmp_path: Path, nproc: int):
+    """AOT: the warm run replays the cold run's artifact, whose graph holds Dynamo's DTensor method closures."""
+    cache_root = tmp_path / "cache"
+
+    cold_out, cold_payloads = _run(cache_root, tmp_path / "cold", nproc, 29690 + nproc, "--aot")
+    assert "AOT compile failed" not in cold_out, cold_out[-4000:]
+
+    warm_out, warm_payloads = _run(cache_root, tmp_path / "warm", nproc, 29700 + nproc, "--aot")
+    assert "AOT cache hit" in warm_out, warm_out[-4000:]
+    assert "Start compiling function" not in warm_out, warm_out[-4000:]
+    for payload in cold_payloads + warm_payloads:
+        assert payload["max_abs_diff"] < 1e-2, payload

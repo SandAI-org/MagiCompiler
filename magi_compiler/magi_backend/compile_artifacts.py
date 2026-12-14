@@ -222,6 +222,26 @@ class _OpImportablePickleData:
         return _import_by_qualname(self.module_name, self.qualname)
 
 
+class _OpDTensorMethodPickleData:
+    """Dynamo's ``prim_redistribute`` / ``prim_to_local``: a closure over one DTensor method's constant args, which no
+    import finds. Stores the method and its args (placements and dtypes under SimpleFSDP) and rebuilds the closure."""
+
+    def __init__(self, op):
+        cells = dict(zip(op.__code__.co_freevars, (c.cell_contents for c in op.__closure__)))
+        self.name = op.__name__
+        self.args = cells["args_as_value"]
+        self.kwargs = cells["kwargs_as_value"]
+
+    def unpickle(self, unpickle_state):
+        method, args, kwargs = self.name.removeprefix("prim_"), self.args, self.kwargs
+
+        def fn(x):
+            return getattr(x, method)(*args, **kwargs)
+
+        fn.__name__ = self.name
+        return fn
+
+
 def _deep_map_nodes(data, node_type, fn):
     """Recursively map instances of *node_type* through *fn* in nested structures.
 
@@ -540,6 +560,11 @@ class GraphNodeOpPatchUtils:
 
         @classmethod
         def patched_pickle(klass, op, options):
+            if getattr(op, "__module__", None) == "torch._dynamo.variables.tensor" and op.__name__ in (
+                "prim_redistribute",
+                "prim_to_local",
+            ):
+                return _OpDTensorMethodPickleData(op)
             try:
                 return original_pickle(klass, op, options)
             except NotImplementedError:

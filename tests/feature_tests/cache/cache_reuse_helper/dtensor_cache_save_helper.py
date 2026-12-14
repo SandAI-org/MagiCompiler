@@ -23,7 +23,8 @@ Each rank writes ``<output-dir>/rank<r>.json``:
   - aot_bypass_reasons: AOTAutograd "Bypassing autograd cache due to ..." messages
   - max_abs_diff: compiled vs eager output
 
-``--disable-fix`` replaces ``_nonce_autograd_cache_key_on_keying_failure`` with a no-op.
+``--disable-fix`` replaces ``_nonce_autograd_cache_key_on_keying_failure`` with a no-op. ``--aot`` compiles with
+``aot=True`` on the eager backend: Inductor's AOT guards fail on a sharded param's symbolic local size.
 """
 
 from __future__ import annotations
@@ -72,6 +73,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--disable-fix", action="store_true")
+    parser.add_argument("--aot", action="store_true")
     args = parser.parse_args()
 
     if args.disable_fix:
@@ -93,7 +95,8 @@ def main() -> None:
     reference = MLP().cuda().to(torch.bfloat16)
     torch.manual_seed(0)
     model = data_parallel(MLP().cuda().to(torch.bfloat16), mesh, mode="fully_shard", ac_mode="full")
-    compiled = magi_compile(model, dynamic_arg_dims={"x": 0})
+    aot = (lambda c: c.model_copy(update={"aot": True, "backend": "eager"})) if args.aot else None
+    compiled = magi_compile(model, dynamic_arg_dims={"x": 0}, config_patch=aot)
 
     x = torch.randn(8, HIDDEN, device="cuda", dtype=torch.bfloat16)
     with torch.no_grad():
