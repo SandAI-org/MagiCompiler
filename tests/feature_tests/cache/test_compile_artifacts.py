@@ -1025,3 +1025,46 @@ class TestAOTIntegration:
                 # The stop of the slice should be the restored 'n' node
                 assert isinstance(slice_tuple[1].stop, torch.fx.Node)
                 assert slice_tuple[1].stop.name == "n"
+
+
+class TestGuardsReducerOverride:
+    """SimpleFSDP gives each module its own ``type()`` subclass, global-looking but found by no import."""
+
+    @staticmethod
+    def _module():
+        import torch.nn as nn
+
+        module = nn.Linear(2, 2)
+        module.__class__ = type(f"SimpleFSDP{nn.Linear.__name__}", (nn.Linear,), {})
+        return module
+
+    @staticmethod
+    def _dump(module):
+        import io
+
+        from torch._dynamo.guards import GuardsStatePickler
+
+        buf = io.BytesIO()
+        GuardsStatePickler(buf).dump(module)
+        return buf.getvalue()
+
+    def test_bug_reproduced_without_fix(self):
+        import pickle
+
+        with pytest.raises((pickle.PicklingError, AttributeError)):
+            self._dump(self._module())
+
+    def test_fixed_module_saved_as_plain_module(self):
+        import pickle
+        from unittest.mock import patch
+
+        import torch.nn as nn
+        from torch._dynamo.guards import GuardsStatePickler
+
+        from magi_compiler.magi_backend.compile_artifacts import guards_reducer_override
+
+        with patch.object(
+            GuardsStatePickler, "reducer_override", guards_reducer_override(GuardsStatePickler.reducer_override)
+        ):
+            loaded = pickle.loads(self._dump(self._module()))
+        assert type(loaded) is nn.Module

@@ -24,7 +24,7 @@ Each rank writes ``<output-dir>/rank<r>.json``:
   - max_abs_diff: compiled vs eager output
 
 ``--disable-fix`` replaces ``_nonce_autograd_cache_key_on_keying_failure`` with a no-op. ``--aot`` compiles with
-``aot=True`` on the eager backend: Inductor's AOT guards fail on a sharded param's symbolic local size.
+``aot=True``.
 """
 
 from __future__ import annotations
@@ -95,7 +95,7 @@ def main() -> None:
     reference = MLP().cuda().to(torch.bfloat16)
     torch.manual_seed(0)
     model = data_parallel(MLP().cuda().to(torch.bfloat16), mesh, mode="fully_shard", ac_mode="full")
-    aot = (lambda c: c.model_copy(update={"aot": True, "backend": "eager"})) if args.aot else None
+    aot = (lambda c: c.model_copy(update={"aot": True})) if args.aot else None
     compiled = magi_compile(model, dynamic_arg_dims={"x": 0}, config_patch=aot)
 
     x = torch.randn(8, HIDDEN, device="cuda", dtype=torch.bfloat16)
