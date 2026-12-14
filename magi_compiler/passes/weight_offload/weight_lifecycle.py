@@ -447,7 +447,7 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
     # None unless fn is a pure host<->CUDA move: dtype casts and other conversions get None.
     # Combined device+dtype moves are unsupported once weights are parked (module docstring).
     target = _probe_move_device(fn)
-    # The accelerator's own device type: "musa" under torch_musa.
+    # Any accelerator: an out-of-tree backend moves to its own device type, not "cuda".
     if target is not None and target.type != "cpu" and not _is_enclosing_host_materialization(fn):
         _reject_unrecognized_meta_materialization(module=self)
     # Decided once per instance. Weights on the host at the first CUDA move are handed over: built on
