@@ -56,6 +56,7 @@ from magi_compiler.magi_backend.compile_artifacts import (
     GraphPicklerPatchUtils,
     _deep_map_nodes,
     _import_by_qualname,
+    _OpDTensorMethodPickleData,
     _OpImportablePickleData,
 )
 from magi_compiler.utils.envs import IS_PT_212
@@ -752,6 +753,25 @@ class TestGraphNodeOpPatchUtils:
         # Should return a standard _OpPickleData subclass (not _OpImportablePickleData)
         assert isinstance(result, _OpPickleData)
         assert not isinstance(result, _OpImportablePickleData)
+
+    def test_rebuilt_dtensor_method_closure_keeps_its_args(self):
+        """A rebuilt ``prim_redistribute`` still carries ``forward_dtype`` to the FSDP lowering, and pickles again."""
+        from magi_compiler.passes.fsdp_overlap.redistribute_lowering import _forward_dtype
+
+        def traced(args_as_value, kwargs_as_value):
+            def prim_redistribute(x):
+                return x.redistribute(*args_as_value, **kwargs_as_value)
+
+            return prim_redistribute
+
+        kwargs = {"placements": ("replicate",), "forward_dtype": torch.bfloat16}
+        rebuilt = _OpDTensorMethodPickleData(traced((), kwargs)).unpickle(None)
+
+        g = fx.Graph()
+        node = g.call_function(rebuilt, (g.placeholder("w"),))
+        assert rebuilt.__name__ == "prim_redistribute"
+        assert _forward_dtype(node) is torch.bfloat16
+        assert _OpDTensorMethodPickleData(rebuilt).kwargs == kwargs
 
 
 # ═══════════════════════════════════════════════════════════════════════════

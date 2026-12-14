@@ -265,10 +265,11 @@ class _OpDTensorMethodPickleData:
         self.kwargs = cells["kwargs_as_value"]
 
     def unpickle(self, unpickle_state):
-        method, args, kwargs = self.name.removeprefix("prim_"), self.args, self.kwargs
+        # Dynamo's names for the cells, which the FSDP lowering reads ``forward_dtype`` from.
+        method, args_as_value, kwargs_as_value = self.name.removeprefix("prim_"), self.args, self.kwargs
 
         def fn(x):
-            return getattr(x, method)(*args, **kwargs)
+            return getattr(x, method)(*args_as_value, **kwargs_as_value)
 
         fn.__name__ = self.name
         return fn
