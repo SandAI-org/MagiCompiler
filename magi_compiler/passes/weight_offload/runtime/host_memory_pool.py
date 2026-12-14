@@ -63,7 +63,8 @@ def _register_host_memory(region: torch.Tensor) -> None:
     cudart = torch.cuda.cudart()
     nbytes = region.numel() * region.element_size()
     error = cudart.cudaHostRegister(region.data_ptr(), nbytes, 0)
-    if error != cudart.cudaError.success:
+    # 0 is cudaSuccess; torchada's MUSA cudart has no cudaError enum.
+    if int(error) != 0:
         raise RuntimeError(f"cudaHostRegister of a {nbytes / 2**20:.1f} MiB host region failed with error code {int(error)}")
 
 
