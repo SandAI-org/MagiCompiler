@@ -457,9 +457,15 @@ def test_aot_replay_offloads_like_its_compile(tmp_path: Path):
 def test_aot_replay_rewrites_the_traced_graph_again(tmp_path: Path, model_args: list[str]):
     """The AOT artifact holds the graph Dynamo traced, not the one the passes rewrote in place, so a replay rewrites
     it as its compile did: one load a weight, not the compile's load and its own, and a SimpleFSDP gather lowered
-    again, so its weight keeps its load instead of turning resident."""
+    again, so its weight keeps its load instead of turning resident. The eager backend places the loads on every
+    compile, where Inductor's replay may hit its graph cache, so its log counts them."""
     helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
-    env = {**os.environ, "MAGI_LOGGING_LEVEL": "info", "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache")}
+    env = {
+        **os.environ,
+        "MAGI_COMPILE_BACKEND": "eager",
+        "MAGI_LOGGING_LEVEL": "info",
+        "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache"),
+    }
     reports, logs = [], []
     for phase in ("compile", "replay"):
         result = subprocess.run(
