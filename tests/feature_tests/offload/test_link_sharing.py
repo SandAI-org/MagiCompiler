@@ -491,3 +491,169 @@ def test_collectives_sharing_nvlink_do_not_queue_behind_loads():
     from magi_compiler.passes.weight_offload.runtime.link_collective_op import get_nvlink_stream
 
     assert get_nvlink_stream() != get_h2d_stream()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="link streams need CUDA")
+def test_transfer_streams_use_high_priority():
+    """Both transfer streams must outrank default compute streams so NCCL/H2D avoid SM starvation."""
+    from magi_compiler.passes.weight_offload.runtime.h2d_op import get_h2d_stream
+    from magi_compiler.passes.weight_offload.runtime.link_collective_op import get_nvlink_stream
+
+    least_priority, greatest_priority = torch.cuda.Stream.priority_range()
+    if greatest_priority >= least_priority:
+        pytest.skip("CUDA device does not expose multiple stream priorities")
+
+    default_priority = torch.cuda.default_stream().priority
+    assert get_h2d_stream().priority < default_priority
+    assert get_nvlink_stream().priority < default_priority
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="link collectives need CUDA")
+@pytest.mark.parametrize("link_sharing", [LinkSharing.PCIE, LinkSharing.NVLINK])
+def test_link_collectives_launch_directly_on_link_stream_with_async_op_false(monkeypatch, link_sharing):
+    """Standard c10d link ops run directly on link_stream with asyncOp=False and wait on link_stream."""
+    from contextlib import contextmanager
+
+    import torch.distributed.distributed_c10d as _dist_c10d
+
+    from magi_compiler.passes.weight_offload.runtime import link_collective_op
+    from magi_compiler.passes.weight_offload.runtime.h2d_op import get_h2d_stream
+
+    link_stream = get_h2d_stream() if link_sharing is LinkSharing.PCIE else link_collective_op.get_nvlink_stream()
+    recorded_calls = []
+
+    class _FakeWork:
+        def __init__(self, op_name: str) -> None:
+            self._op_name = op_name
+
+        def wait(self) -> None:
+            recorded_calls.append(("work_wait", self._op_name, torch.cuda.current_stream()))
+
+    class _FakeProcessGroup:
+        def _allgather_base(self, output_tensor, input_tensor, options):
+            recorded_calls.append(("allgather", torch.cuda.current_stream(), options.asyncOp))
+            output_tensor.copy_(input_tensor)
+            return _FakeWork("allgather")
+
+        def alltoall_base(self, output_tensor, input_tensor, output_split_sizes, input_split_sizes, options):
+            recorded_calls.append(("alltoall", torch.cuda.current_stream(), options.asyncOp))
+            output_tensor.copy_(input_tensor)
+            return _FakeWork("alltoall")
+
+    @contextmanager
+    def _fake_coalescing_manager(process_group, device, async_ops):
+        recorded_calls.append(("coalesce_enter", torch.cuda.current_stream(), async_ops))
+        yield
+
+    monkeypatch.setattr(_dist_c10d, "_resolve_process_group", lambda group_name: _FakeProcessGroup())
+    monkeypatch.setattr(_dist_c10d, "_coalescing_manager", _fake_coalescing_manager)
+
+    link = link_sharing.value
+    link_all_gather = getattr(torch.ops.magi.link_all_gather, link)
+    link_all_gather_coalesced = getattr(torch.ops.magi.link_all_gather_coalesced, link)
+    link_all_to_all = getattr(torch.ops.magi.link_all_to_all_single, link)
+    wait_tensor = torch.ops._c10d_functional.wait_tensor.default
+
+    compute_stream = torch.cuda.current_stream()
+    allocation_streams = []
+    original_empty = torch.empty
+
+    def _record_empty(*args, **kwargs):
+        allocation_streams.append(torch.cuda.current_stream())
+        return original_empty(*args, **kwargs)
+
+    shard = torch.randn(32, 16, device="cuda")
+    other_shard = torch.randn(16, 8, device="cuda")
+    monkeypatch.setattr(torch, "empty", _record_empty)
+
+    assert link_collective_op._link_all_gather_coalesced(link_stream, [], 1, "fake_group") == []
+    assert recorded_calls == []
+
+    gathered = wait_tensor(link_all_gather(shard, 1, "fake_group"))
+    coalesced = [wait_tensor(tensor) for tensor in link_all_gather_coalesced([shard, other_shard], 1, "fake_group")]
+    exchanged = wait_tensor(link_all_to_all(shard, [32], [32], "fake_group"))
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(gathered, shard)
+    torch.testing.assert_close(coalesced[0], shard)
+    torch.testing.assert_close(coalesced[1], other_shard)
+    torch.testing.assert_close(exchanged, shard)
+    assert allocation_streams == [compute_stream] * 4
+    assert recorded_calls == [
+        ("allgather", link_stream, False),
+        ("work_wait", "allgather", link_stream),
+        ("coalesce_enter", link_stream, False),
+        ("allgather", link_stream, False),
+        ("allgather", link_stream, False),
+        ("alltoall", link_stream, False),
+        ("work_wait", "alltoall", link_stream),
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="NCCL collectives need CUDA")
+def test_link_collectives_pace_retired_staging_waves(nccl_world_of_one, monkeypatch):
+    """Link collective staging outputs join retired_staging waves and pace later allocations."""
+    from magi_compiler.passes.weight_offload.runtime import retired_staging
+
+    link_all_gather = torch.ops.magi.link_all_gather.nvlink
+    link_all_gather_coalesced = torch.ops.magi.link_all_gather_coalesced.nvlink
+    link_all_to_all = torch.ops.magi.link_all_to_all_single.nvlink
+    wait_tensor = torch.ops._c10d_functional.wait_tensor.default
+
+    shard = torch.randn(1024, 512, device="cuda", dtype=torch.bfloat16)
+    other_shard = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16)
+    synchronized_events = []
+    original_synchronize = torch.cuda.Event.synchronize
+
+    def observe_synchronize(event):
+        synchronized_events.append(event)
+        return original_synchronize(event)
+
+    monkeypatch.setattr(torch.cuda.Event, "synchronize", observe_synchronize)
+
+    # Warm up NCCL communicators and clone kernel before stream-sleep pacing checks.
+    warmup_gather = wait_tensor(link_all_gather(shard, 1, nccl_world_of_one))
+    warmup_coalesced = [wait_tensor(t) for t in link_all_gather_coalesced([shard, other_shard], 1, nccl_world_of_one)]
+    warmup_a2a = wait_tensor(link_all_to_all(shard, [1024], [1024], nccl_world_of_one))
+    _ = warmup_gather.clone()
+    del warmup_gather, warmup_coalesced, warmup_a2a
+    torch.cuda.synchronize()
+    synchronized_events.clear()
+
+    tracker = retired_staging._RetiredStagingTracker()
+    monkeypatch.setattr(retired_staging, "_RETIRED_STAGING", tracker)
+
+    torch.cuda._sleep(500_000_000)
+    live_gather = link_all_gather(shard, 1, nccl_world_of_one)
+    live_coalesced = list(link_all_gather_coalesced([shard, other_shard], 1, nccl_world_of_one))
+    assert len(tracker) == 0 and not synchronized_events
+
+    # Retire wave 1 (single all_gather output); one wave alone must stay unsynchronized on the next allocation.
+    wait_tensor(live_gather)
+    gather_copy = live_gather.clone()
+    del live_gather
+    assert len(tracker) == 1 and not synchronized_events
+
+    unblocked_a2a = link_all_to_all(shard, [1024], [1024], nccl_world_of_one)
+    assert len(tracker) == 1 and not synchronized_events
+
+    # Retire wave 2 (coalesced multi-tensor outputs) into a single wave; next allocation must synchronize wave 1 only.
+    for tensor in live_coalesced:
+        wait_tensor(tensor)
+    coalesced_copies = [tensor.clone() for tensor in live_coalesced]
+    live_coalesced.clear()
+    assert len(tracker) == 2 and not synchronized_events
+
+    paced_gather = link_all_gather(shard, 1, nccl_world_of_one)
+    assert len(synchronized_events) == 2, "must synchronize compute_release and link done events of wave 1"
+    assert len(tracker) == 1
+
+    wait_tensor(unblocked_a2a)
+    wait_tensor(paced_gather)
+    torch.testing.assert_close(gather_copy, shard)
+    torch.testing.assert_close(coalesced_copies[0], shard)
+    torch.testing.assert_close(coalesced_copies[1], other_shard)
+    torch.testing.assert_close(unblocked_a2a, shard)
+    torch.testing.assert_close(paced_gather, shard)
+    del unblocked_a2a, paced_gather
+    torch.cuda.synchronize()
