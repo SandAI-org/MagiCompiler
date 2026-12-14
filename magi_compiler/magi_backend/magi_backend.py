@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import ast
+import copy
 import dataclasses
 import pprint
 import time
@@ -51,6 +52,13 @@ from .weight_transfer_pipeline import WeightTransferPipeline
 _OVERLAP_PASSES_KEY = "reorder_for_compute_comm_overlap_passes"
 
 compilation_start_time: float = 0.0
+
+
+def _copy_graph_module(gm: fx.GraphModule) -> fx.GraphModule:
+    """``gm`` over a copy of its graph: new nodes and meta dicts, sharing the values in them."""
+    copied = fx.GraphModule(gm, copy.deepcopy(gm.graph))
+    copied.meta = dict(gm.meta)
+    return copied
 
 
 def _print_with_shape_and_time(runtime_shape: int | None, prefix: str = ""):
@@ -765,6 +773,10 @@ class MagiBackend:
         assert not self._called_once, "MagiBackend can only be called once cause compilation is a one-time process"
         magi_logger.info("Dynamo traced files (for compilation cache):\n%s", "\n".join(self.traced_files))
         compilation_counter.num_graphs_seen += 1
+        # The passes below rewrite ``graph`` in place. An AOT artifact holds the graph Dynamo traced, which a replay
+        # compiles again: weight offload binds that process's host slots, and the pass marks the rewrite reads are
+        # not saved.
+        traced_graph = _copy_graph_module(graph) if self.compile_config.aot else graph
 
         self._init_cache(graph=graph, example_inputs=example_inputs)
         if self.float_specializations is not None:
@@ -812,7 +824,7 @@ class MagiBackend:
             runnable_gm = gen_wrap_func_for_cudagraph(func=split_gm, mode_prefix=CudaGraphMode.FULL.name.lower())
 
         return MagiSerializableFunction(
-            graph, self.model_tag, runnable_gm, traced_files=list(self.traced_files), compile_config=self.compile_config
+            traced_graph, self.model_tag, runnable_gm, traced_files=list(self.traced_files), compile_config=self.compile_config
         )
 
 
