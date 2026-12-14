@@ -207,6 +207,30 @@ def _import_by_qualname(module_name, qualname):
     return obj
 
 
+def _importable(cls) -> bool:
+    try:
+        return _import_by_qualname(cls.__module__, cls.__qualname__) is cls
+    except (ImportError, AttributeError):
+        return False
+
+
+def guards_reducer_override(original):
+    """``GuardsStatePickler.reducer_override`` that saves a module of a class no import finds, e.g. the per-module
+    subclass SimpleFSDP parametrizes with (global-looking, so Dynamo pickles it by reference), as the plain
+    ``nn.Module`` Dynamo saves a local class's module as. AOT drops every guard: its guards state needs only to load."""
+
+    def reducer_override(self, obj):
+        if (
+            isinstance(obj, torch.nn.Module)
+            and type(obj).__getstate__ == torch.nn.Module.__getstate__
+            and not _importable(type(obj))
+        ):
+            return type(self)._unpickle_module, (obj.__getstate__(),)
+        return original(self, obj)
+
+    return reducer_override
+
+
 class _OpImportablePickleData:
     """Fallback for ops unknown to ``_OpPickleData.pickle``.
 
