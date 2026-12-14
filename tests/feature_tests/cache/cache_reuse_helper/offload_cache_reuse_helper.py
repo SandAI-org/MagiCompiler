@@ -64,6 +64,16 @@ def _record_aot_loads() -> list[bool]:
     return loaded
 
 
+def _bind_unrelated_weight() -> None:
+    """Bind a weight of another layout to the host store first, so the model's weights take other slots."""
+    store = get_global_host_weight_store()
+    device_standin = torch.empty(3, device=DEVICE, dtype=torch.float32)
+    host_buffer = store.reserve_host_buffer(tuple(device_standin.shape), device_standin.dtype, parameter_name="unrelated")
+    host_buffer.zero_()
+    device_standin.untyped_storage().resize_(0)
+    store.bind_host_buffer(host_buffer, device_standin, parameter_name="unrelated")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", required=True)
@@ -71,6 +81,7 @@ def main() -> None:
     parser.add_argument("--distributed", action="store_true", help="join the torchrun WORLD with an unsharded model")
     parser.add_argument("--cost-mode", choices=["profile_sync", "analytical"], default=None)
     parser.add_argument("--aot", action="store_true")
+    parser.add_argument("--bind-unrelated-weight-first", action="store_true")
     args = parser.parse_args()
     is_distributed = args.fsdp or args.distributed
     cost_mode = args.cost_mode or ("profile_sync" if args.fsdp else "analytical")
@@ -83,6 +94,8 @@ def main() -> None:
         assert not dist.is_initialized()
 
     aot_loaded = _record_aot_loads()
+    if args.bind_unrelated_weight_first:
+        _bind_unrelated_weight()
     torch._dynamo.reset()
     torch.manual_seed(2026)
     weight = torch.randn(HIDDEN, HIDDEN, dtype=DTYPE)
