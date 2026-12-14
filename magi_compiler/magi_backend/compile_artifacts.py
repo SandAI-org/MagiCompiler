@@ -184,6 +184,38 @@ def _import_by_qualname(module_name, qualname):
     return obj
 
 
+def _importable(cls) -> bool:
+    try:
+        return _import_by_qualname(cls.__module__, cls.__qualname__) is cls
+    except (ImportError, AttributeError):
+        return False
+
+
+def _unpickle_module_as(cls, state):
+    module = cls.__new__(cls)
+    torch.nn.Module.__setstate__(module, state)
+    return module
+
+
+def guards_reducer_override(original):
+    """``GuardsStatePickler.reducer_override`` that saves a module of a class no import finds, e.g. the per-module
+    subclass SimpleFSDP parametrizes with (global-looking, so Dynamo pickles it by reference), as its nearest base
+    an import finds, whose methods the guards state may hold bound to it. AOT drops every guard: its guards state
+    needs only to load."""
+
+    def reducer_override(self, obj):
+        if (
+            isinstance(obj, torch.nn.Module)
+            and type(obj).__getstate__ == torch.nn.Module.__getstate__
+            and not _importable(type(obj))
+        ):
+            base = next(cls for cls in type(obj).__mro__ if _importable(cls))
+            return _unpickle_module_as, (base, obj.__getstate__())
+        return original(self, obj)
+
+    return reducer_override
+
+
 def dumps_graph_module(graph_module: torch.fx.GraphModule) -> bytes:
     """``graph_module`` pickled node by node, never as the code FX generates for it, which loading traces again."""
     from torch.fx._graph_pickler import GraphPickler, Options, _NodePickleData, _OpPickleData
@@ -222,6 +254,27 @@ class _OpImportablePickleData:
 
     def unpickle(self, unpickle_state):
         return _import_by_qualname(self.module_name, self.qualname)
+
+
+class _OpDTensorMethodPickleData:
+    """Dynamo's ``prim_redistribute`` / ``prim_to_local``: a closure over one DTensor method's constant args, which no
+    import finds. Stores the method and its args (placements and dtypes under SimpleFSDP) and rebuilds the closure."""
+
+    def __init__(self, op):
+        cells = dict(zip(op.__code__.co_freevars, (c.cell_contents for c in op.__closure__)))
+        self.name = op.__name__
+        self.args = cells["args_as_value"]
+        self.kwargs = cells["kwargs_as_value"]
+
+    def unpickle(self, unpickle_state):
+        # Dynamo's names for the cells, which the FSDP lowering reads ``forward_dtype`` from.
+        method, args_as_value, kwargs_as_value = self.name.removeprefix("prim_"), self.args, self.kwargs
+
+        def fn(x):
+            return getattr(x, method)(*args_as_value, **kwargs_as_value)
+
+        fn.__name__ = self.name
+        return fn
 
 
 def _deep_map_nodes(data, node_type, fn):
@@ -542,6 +595,11 @@ class GraphNodeOpPatchUtils:
 
         @classmethod
         def patched_pickle(klass, op, options):
+            if getattr(op, "__module__", None) == "torch._dynamo.variables.tensor" and op.__name__ in (
+                "prim_redistribute",
+                "prim_to_local",
+            ):
+                return _OpDTensorMethodPickleData(op)
             try:
                 return original_pickle(klass, op, options)
             except NotImplementedError:

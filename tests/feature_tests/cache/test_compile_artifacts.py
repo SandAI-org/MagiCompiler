@@ -56,6 +56,7 @@ from magi_compiler.magi_backend.compile_artifacts import (
     GraphPicklerPatchUtils,
     _deep_map_nodes,
     _import_by_qualname,
+    _OpDTensorMethodPickleData,
     _OpImportablePickleData,
 )
 from magi_compiler.utils.envs import IS_PT_212
@@ -753,6 +754,25 @@ class TestGraphNodeOpPatchUtils:
         assert isinstance(result, _OpPickleData)
         assert not isinstance(result, _OpImportablePickleData)
 
+    def test_rebuilt_dtensor_method_closure_keeps_its_args(self):
+        """A rebuilt ``prim_redistribute`` still carries ``forward_dtype`` to the FSDP lowering, and pickles again."""
+        from magi_compiler.passes.fsdp_overlap.redistribute_lowering import _forward_dtype
+
+        def traced(args_as_value, kwargs_as_value):
+            def prim_redistribute(x):
+                return x.redistribute(*args_as_value, **kwargs_as_value)
+
+            return prim_redistribute
+
+        kwargs = {"placements": ("replicate",), "forward_dtype": torch.bfloat16}
+        rebuilt = _OpDTensorMethodPickleData(traced((), kwargs)).unpickle(None)
+
+        g = fx.Graph()
+        node = g.call_function(rebuilt, (g.placeholder("w"),))
+        assert rebuilt.__name__ == "prim_redistribute"
+        assert _forward_dtype(node) is torch.bfloat16
+        assert _OpDTensorMethodPickleData(rebuilt).kwargs == kwargs
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # _import_by_qualname
@@ -1025,3 +1045,49 @@ class TestAOTIntegration:
                 # The stop of the slice should be the restored 'n' node
                 assert isinstance(slice_tuple[1].stop, torch.fx.Node)
                 assert slice_tuple[1].stop.name == "n"
+
+
+class TestGuardsReducerOverride:
+    """SimpleFSDP gives each module its own ``type()`` subclass, global-looking but found by no import."""
+
+    @staticmethod
+    def _module():
+        import torch.nn as nn
+
+        module = nn.Linear(2, 2)
+        module.__class__ = type(f"SimpleFSDP{nn.Linear.__name__}", (nn.Linear,), {})
+        return module
+
+    @staticmethod
+    def _dump(module):
+        import io
+
+        from torch._dynamo.guards import GuardsStatePickler
+
+        buf = io.BytesIO()
+        GuardsStatePickler(buf).dump(module)
+        return buf.getvalue()
+
+    def test_bug_reproduced_without_fix(self):
+        import pickle
+
+        with pytest.raises((pickle.PicklingError, AttributeError)):
+            self._dump(self._module())
+
+    def test_fixed_module_saved_as_its_importable_base(self):
+        """A method bound to the module, which the guards state may hold, loads too."""
+        import pickle
+        from unittest.mock import patch
+
+        import torch.nn as nn
+        from torch._dynamo.guards import GuardsStatePickler
+
+        from magi_compiler.magi_backend.compile_artifacts import guards_reducer_override
+
+        module = self._module()
+        with patch.object(
+            GuardsStatePickler, "reducer_override", guards_reducer_override(GuardsStatePickler.reducer_override)
+        ):
+            loaded, method = pickle.loads(self._dump((module, module.reset_parameters)))
+        assert type(loaded) is nn.Linear
+        assert method.__self__ is loaded

@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -455,6 +456,43 @@ def test_aot_replay_offloads_like_its_compile(tmp_path: Path):
     assert replayed["inductor_compiles"] == 0
     for key in ("sum", "weight_count", "resident_bytes"):
         assert replayed[key] == compiled[key], key
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+@pytest.mark.parametrize("model_args", [["--distributed"], ["--fsdp"]], ids=["plain_param", "fsdp"])
+def test_aot_replay_rewrites_the_traced_graph_again(tmp_path: Path, model_args: list[str]):
+    """The AOT artifact holds the graph Dynamo traced, not the one the passes rewrote in place, so a replay rewrites
+    it as its compile did: one load a weight, not the compile's load and its own, and a SimpleFSDP gather lowered
+    again, so its weight keeps its load instead of turning resident. With no compile cache to load pieces from, the
+    eager replay places the loads again, so its log counts them."""
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
+    env = {
+        **os.environ,
+        "MAGI_COMPILE_BACKEND": "eager",
+        "MAGI_COMPILE_DISABLE_CACHE": "1",
+        "MAGI_LOGGING_LEVEL": "info",
+        "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache"),
+    }
+    reports, logs = [], []
+    for phase in ("compile", "replay"):
+        result = subprocess.run(
+            [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2", str(helper_path)]
+            + [*model_args, "--aot", "--output", str(tmp_path / f"{phase}.json")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert result.returncode == 0, f"{phase} failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        reports.append([json.loads((tmp_path / f"{phase}.rank{rank}.json").read_text()) for rank in range(2)])
+        logs.append(result.stdout + result.stderr)
+
+    for compiled, replayed in zip(*reports):
+        assert not compiled["aot_loaded"] and replayed["aot_loaded"]
+        assert replayed["sum"] == compiled["sum"]
+    compiled_loads, replayed_loads = (re.findall(r"Hoisted \d+/(\d+) load", log) for log in logs)
+    assert compiled_loads and replayed_loads == compiled_loads
+    assert "without graph loads" not in logs[1]
 
 
 @requires_cuda

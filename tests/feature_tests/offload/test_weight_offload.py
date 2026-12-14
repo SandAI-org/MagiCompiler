@@ -457,6 +457,19 @@ def test_pinned_reservation_failure_is_not_downgraded(monkeypatch):
     assert pageable.shape == (8,)
 
 
+def test_a_slab_carved_under_inference_mode_takes_writes_outside_it():
+    """A park under inference_mode may carve the slab whose next region a model compiled under no_grad fills."""
+    from magi_compiler.passes.weight_offload.runtime.host_memory_pool import HostMemPool
+
+    pool = HostMemPool(pinned=False, slab_bytes=1024)
+    with torch.inference_mode():
+        pool.alloc(shape=(8,), dtype=torch.float32).copy_(torch.ones(8))
+    region = pool.alloc(shape=(8,), dtype=torch.float32)
+    with torch.no_grad():
+        region.copy_(torch.arange(8.0))
+    torch.testing.assert_close(region, torch.arange(8.0))
+
+
 @requires_cuda
 def test_large_pinned_requests_register_through_torchs_cuda_runtime(monkeypatch):
     """A runtime-only install has no libcudart.so for a by-name lookup; the exact-size region must still pin."""
