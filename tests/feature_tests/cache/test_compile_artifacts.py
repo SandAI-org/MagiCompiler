@@ -1054,7 +1054,8 @@ class TestGuardsReducerOverride:
         with pytest.raises((pickle.PicklingError, AttributeError)):
             self._dump(self._module())
 
-    def test_fixed_module_saved_as_plain_module(self):
+    def test_fixed_module_saved_as_its_importable_base(self):
+        """A method bound to the module, which the guards state may hold, loads too."""
         import pickle
         from unittest.mock import patch
 
@@ -1063,8 +1064,10 @@ class TestGuardsReducerOverride:
 
         from magi_compiler.magi_backend.compile_artifacts import guards_reducer_override
 
+        module = self._module()
         with patch.object(
             GuardsStatePickler, "reducer_override", guards_reducer_override(GuardsStatePickler.reducer_override)
         ):
-            loaded = pickle.loads(self._dump(self._module()))
-        assert type(loaded) is nn.Module
+            loaded, method = pickle.loads(self._dump((module, module.reset_parameters)))
+        assert type(loaded) is nn.Linear
+        assert method.__self__ is loaded
