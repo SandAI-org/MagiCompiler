@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import contextlib
-import pickle
 import re
 import shutil
 import uuid
@@ -32,6 +31,7 @@ from magi_compiler.magi_depyf.timeline import observe_lifecycle
 from magi_compiler.utils import compilation_counter, compute_hash, magi_logger
 
 from ._cache_data_cls import CacheEntry, CacheHandle
+from .compile_artifacts import dumps_graph_module, loads_graph_module
 
 
 @contextlib.contextmanager
@@ -560,8 +560,8 @@ class EagerAdaptor(CompilerInterface):
 
     @property
     def hash(self) -> str:
-        # A piece pickles as the Python code FX generates for it, calling ops by name.
-        return compute_hash([torch.__version__])
+        # A piece pickles node by node, its ops by name.
+        return compute_hash([torch.__version__, "graph_pickler"])
 
     def initialize_cache(self, cache_dir: Path):
         self.cache_dir = cache_dir
@@ -587,7 +587,7 @@ class EagerAdaptor(CompilerInterface):
             path = self.cache_dir / key
             try:
                 path.mkdir(parents=True, exist_ok=True)
-                (path / self.artifact_file).write_bytes(pickle.dumps(graph))
+                (path / self.artifact_file).write_bytes(dumps_graph_module(graph))
             except Exception as e:
                 magi_logger.warning("Failed to save eager piece for key '%s', skipping cache: %s", key, e)
                 return graph, None
@@ -598,4 +598,4 @@ class EagerAdaptor(CompilerInterface):
         self, graph: fx.GraphModule, example_inputs: list[Any], cache_entry: CacheEntry, cache_handle: CacheHandle
     ) -> Callable:
         with unset_fake_temporarily():
-            return pickle.loads((Path(cache_handle.path) / self.artifact_file).read_bytes())
+            return loads_graph_module((Path(cache_handle.path) / self.artifact_file).read_bytes())

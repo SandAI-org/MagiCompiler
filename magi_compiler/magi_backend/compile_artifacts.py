@@ -82,26 +82,12 @@ class MagiSerializableFunction(SerializableCallable):
 
     @classmethod
     def serialize_compile_artifacts(cls, compiled_fn: MagiSerializableFunction) -> bytes:
-        from torch.fx._graph_pickler import GraphPickler, Options, _NodePickleData, _OpPickleData
-
         state = compiled_fn.__dict__.copy()
         state.pop("optimized_call")
         if state.get("compile_config") is not None:
             state["compile_config"] = state["compile_config"].model_dump(mode="json")
 
-        # Build monkey-patches for GraphPickler
-        patched_reducer = GraphPicklerPatchUtils.make_patch_for_reducer_override()
-        patched_node_init, _stats = GraphNodePicklePatchUtils.make_patch_for_init()
-        patched_op_pickle = GraphNodeOpPatchUtils.make_patch_for_pickle()
-
-        # Pickle under all patches
-        with (
-            patch.object(GraphPickler, "reducer_override", patched_reducer),
-            patch.object(_NodePickleData, "__init__", patched_node_init),
-            patch.object(_OpPickleData, "pickle", patched_op_pickle),
-        ):
-            state["graph_module"] = GraphPickler.dumps(state["graph_module"], Options(ops_filter=None))
-
+        state["graph_module"] = dumps_graph_module(state["graph_module"])
         return pickle.dumps(state)
 
     # ───────────────────────────────────────────────────────────────
@@ -111,10 +97,6 @@ class MagiSerializableFunction(SerializableCallable):
     @classmethod
     def deserialize_compile_artifacts(cls, data: bytes) -> MagiSerializableFunction:
         """Deserialize compile artifacts; the backend is rebuilt on the first call."""
-        from torch._subclasses import FakeTensorMode
-        from torch.fx._graph_pickler import GraphPickler, _NodePickleData
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
         from magi_compiler.config import CompileConfig
 
         magi_logger.info("AOT deserialize: unpickling compile artifacts (%d bytes)", len(data))
@@ -125,12 +107,7 @@ class MagiSerializableFunction(SerializableCallable):
         state.pop("triton_kernel_info", None)
         state.pop("example_inputs", None)  # discarded unread; rebuild uses placeholder metadata
 
-        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
-
-        # Unpickle the graph under node-level patches
-        patched_unpickle = GraphNodePicklePatchUtils.make_patch_for_unpickle()
-        with patch.object(_NodePickleData, "unpickle", patched_unpickle):
-            state["graph_module"] = GraphPickler.loads(state["graph_module"], fake_mode)
+        state["graph_module"] = loads_graph_module(state["graph_module"])
 
         # Reconstruct CompileConfig from the serialized artifact (self-contained).
         compile_config_data = state.get("compile_config")
@@ -237,6 +214,31 @@ def guards_reducer_override(original):
         return original(self, obj)
 
     return reducer_override
+
+
+def dumps_graph_module(graph_module: torch.fx.GraphModule) -> bytes:
+    """``graph_module`` pickled node by node, never as the code FX generates for it, which loading traces again."""
+    from torch.fx._graph_pickler import GraphPickler, Options, _NodePickleData, _OpPickleData
+
+    patched_node_init, _stats = GraphNodePicklePatchUtils.make_patch_for_init()
+    with (
+        patch.object(GraphPickler, "reducer_override", GraphPicklerPatchUtils.make_patch_for_reducer_override()),
+        patch.object(_NodePickleData, "__init__", patched_node_init),
+        patch.object(_OpPickleData, "pickle", GraphNodeOpPatchUtils.make_patch_for_pickle()),
+    ):
+        return GraphPickler.dumps(graph_module, Options(ops_filter=None))
+
+
+def loads_graph_module(data: bytes) -> torch.fx.GraphModule:
+    from torch._subclasses import FakeTensorMode
+    from torch.fx._graph_pickler import GraphPickler, _NodePickleData
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    with patch.object(_NodePickleData, "unpickle", GraphNodePicklePatchUtils.make_patch_for_unpickle()):
+        graph_module = GraphPickler.loads(data, FakeTensorMode(shape_env=ShapeEnv()))
+    # GraphPickler rebuilds the module on a class of its own, which has no forward until it is generated again.
+    graph_module.recompile()
+    return graph_module
 
 
 class _OpImportablePickleData:
