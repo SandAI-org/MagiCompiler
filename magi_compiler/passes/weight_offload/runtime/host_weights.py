@@ -332,7 +332,7 @@ class HostWeightStore:
     def h2d_bandwidth_bytes_per_ns(self, override_gbps: float = 0.0) -> float:
         """Return H2D bandwidth in bytes/ns, using an override or a process-cached probe.
 
-        Rank-local: H2D placement moves no collectives, so ranks may disagree."""
+        The first probe is collective over a multi-rank WORLD (``measure_h2d_bandwidth_bytes_per_ns``)."""
         if override_gbps > 0:
             # 1 GB/s == 1e9 bytes / 1e9 ns == 1 byte/ns, so the units coincide.
             self._bandwidth_bytes_per_ns = override_gbps
@@ -342,7 +342,7 @@ class HostWeightStore:
 
         self._bandwidth_bytes_per_ns = measure_h2d_bandwidth_bytes_per_ns()
         magi_logger.info(
-            "host offload: measured H2D bandwidth %.1f GB/s (pinned, %d MiB probe, median of %d rounds)",
+            "host offload: measured H2D bandwidth %.1f GB/s (pinned, %d MiB probe, median of %d rounds, ranks of a host in turn)",
             self._bandwidth_bytes_per_ns,
             H2D_PROBE_BYTES // 2**20,
             H2D_PROBE_ROUNDS,
