@@ -60,14 +60,27 @@ class _RankFormatter(logging.Formatter):
         return super().format(record)
 
 
+class _FallbackHandler(logging.StreamHandler):
+    """Write in MagiCompiler's own format only while no other handler would receive the record.
+
+    The check runs at emit time, so the host decides format and destination regardless of
+    whether it configured logging before or after ``magi_compiler`` was imported.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        lg = logging.getLogger("magi_compiler")
+        if len(lg.handlers) > 1 or (lg.propagate and logging.getLogger().hasHandlers()):
+            return
+        super().emit(record)
+
+
 def _build_logger() -> logging.Logger:
     """Create and configure the ``magi_compiler`` logger exactly once."""
     lg = logging.getLogger("magi_compiler")
-    lg.propagate = False
-    lg.handlers.clear()
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(_RankFormatter(fmt=_FMT, datefmt=_DATEFMT))
-    lg.addHandler(handler)
+    if not any(isinstance(h, _FallbackHandler) for h in lg.handlers):
+        handler = _FallbackHandler(sys.stderr)
+        handler.setFormatter(_RankFormatter(fmt=_FMT, datefmt=_DATEFMT))
+        lg.addHandler(handler)
     lg.setLevel(getattr(logging, MAGI_LOGGING_LEVEL, logging.WARNING))
     return lg
 
@@ -80,7 +93,9 @@ class MagiLogger:
     Logger for MagiCompiler, backed by the standard-library ``logging`` module
     with a dedicated named logger ``"magi_compiler"``.
 
-    Fully isolated from loguru / other logging instances in the same process.
+    Records reach the handlers of the host application (root handlers, or handlers it attached
+    to the ``"magi_compiler"`` logger). With no such handler, they go to stderr in MagiCompiler's
+    own format.
     Level is set once at import time via ``MAGI_LOGGING_LEVEL`` (see ``envs.py``).
     API: ``.info / .debug / .warning / .error(msg, *args, rank=0)``
     ``rank`` defaults to 0 (only rank-0 logs). Pass an explicit value to override:
@@ -90,22 +105,22 @@ class MagiLogger:
     def info(self, message: str, *args, rank: int | str = 0, **kwargs) -> None:
         if not _should_log(rank):
             return
-        _std_logger.info(message, *args, **kwargs)
+        _std_logger.info(message, *args, stacklevel=2, **kwargs)
 
     def debug(self, message: str, *args, rank: int | str = 0, **kwargs) -> None:
         if not _should_log(rank):
             return
-        _std_logger.debug(message, *args, **kwargs)
+        _std_logger.debug(message, *args, stacklevel=2, **kwargs)
 
     def warning(self, message: str, *args, rank: int | str = 0, **kwargs) -> None:
         if not _should_log(rank):
             return
-        _std_logger.warning(message, *args, **kwargs)
+        _std_logger.warning(message, *args, stacklevel=2, **kwargs)
 
     def error(self, message: str, *args, rank: int | str = 0, **kwargs) -> None:
         if not _should_log(rank):
             return
-        _std_logger.error(message, *args, **kwargs)
+        _std_logger.error(message, *args, stacklevel=2, **kwargs)
 
 
 magi_logger = MagiLogger()
