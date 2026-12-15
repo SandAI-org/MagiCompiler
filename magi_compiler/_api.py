@@ -23,10 +23,12 @@ from unittest.mock import patch
 import torch
 from torch import nn
 from torch._dynamo.exc import TensorifyScalarRestartAnalysis
+from torch._dynamo.guards import GuardsStatePickler
 from torch._dynamo.output_graph import OutputGraph
 from torch._dynamo.symbolic_convert import InliningInstructionTranslator, TensorifyState
 
 from magi_compiler.config import inductor_cache_dump_path, magi_depyf_dump_path, triton_cache_dump_path
+from magi_compiler.magi_backend.compile_artifacts import guards_reducer_override
 from magi_compiler.magi_backend.float_specializations import remove_frozen_float_inputs
 from magi_compiler.magi_backend.magi_compiler_base import MagiCompileState
 from magi_compiler.utils import compilation_counter, envs, magi_logger
@@ -165,7 +167,7 @@ def _run_orchestration(state: MagiCompileState, args, kwargs):
                 try:
                     state.aot_compile(*args, **kwargs)
                 except RuntimeError as e:
-                    # SimpleFSDP/DTensor aot_compile_fullgraph is unsupported; VAE still uses MAGI_COMPILE_AOT=1.
+                    # A graph AOT cannot compile still runs, compiled JIT.
                     if isinstance(e, torch.cuda.OutOfMemoryError):
                         raise
                     magi_logger.warning(
@@ -542,6 +544,7 @@ def _compilation_context(state: MagiCompileState):
         patch.object(torch._dynamo.config, "force_nn_module_property_static_shapes", False),
         patch.object(torch._dynamo.config, "enable_aot_compile", True),
         patch.object(OutputGraph, "remove_tensorify_specialized_graphargs", remove_frozen_float_inputs),
+        patch.object(GuardsStatePickler, "reducer_override", guards_reducer_override(GuardsStatePickler.reducer_override)),
         _hijack_inline_call_to_collect_traced_files(state),
         _compile_cache_env(state.compile_config.cache_root_dir),
         explain_compilation(_magi_depyf_dump_path.as_posix()) if state.compile_config.enable_magi_depyf else nullcontext(),

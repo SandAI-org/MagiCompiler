@@ -63,7 +63,8 @@ def _register_host_memory(region: torch.Tensor) -> None:
     cudart = torch.cuda.cudart()
     nbytes = region.numel() * region.element_size()
     error = cudart.cudaHostRegister(region.data_ptr(), nbytes, 0)
-    if error != cudart.cudaError.success:
+    # 0 is cudaSuccess: a cudart shim of another backend may expose no cudaError enum.
+    if int(error) != 0:
         raise RuntimeError(f"cudaHostRegister of a {nbytes / 2**20:.1f} MiB host region failed with error code {int(error)}")
 
 
@@ -121,7 +122,10 @@ class HostMemPool:
         numel = 1
         for d in shape:
             numel *= d
-        return self._allocate_slab_region(numel=numel, dtype=dtype).view(shape)
+        # A slab carved under inference_mode is an inference tensor, which no later region of it can be written
+        # outside inference_mode through: a model compiled under no_grad alone copies its weights into the same slab.
+        with torch.inference_mode(False):
+            return self._allocate_slab_region(numel=numel, dtype=dtype).view(shape)
 
     def _allocate_slab_region(self, numel: int, dtype: torch.dtype) -> torch.Tensor:
         align_numel = max(1, self._align_bytes // dtype.itemsize)

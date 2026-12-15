@@ -447,11 +447,12 @@ def _apply_with_host_offload(self: nn.Module, fn, recurse: bool = True):
     # None unless fn is a pure host<->CUDA move: dtype casts and other conversions get None.
     # Combined device+dtype moves are unsupported once weights are parked (module docstring).
     target = _probe_move_device(fn)
-    if target is not None and target.type == "cuda" and not _is_enclosing_host_materialization(fn):
+    # Any accelerator: an out-of-tree backend moves to its own device type, not "cuda".
+    if target is not None and target.type != "cpu" and not _is_enclosing_host_materialization(fn):
         _reject_unrecognized_meta_materialization(module=self)
     # Decided once per instance. Weights on the host at the first CUDA move are handed over: built on
     # the host, or built on CUDA and moved to the host first. Weights already on CUDA never are.
-    if target is not None and target.type == "cuda" and not state.parking_decided:
+    if target is not None and target.type != "cpu" and not state.parking_decided:
         state.parking_decided = True
         state.staged_weight_names = _select_host_weight_names(module=self, min_weight_bytes=state.min_weight_bytes)
         # Already loaded, so handed over now; on every rank, even with nothing staged, as the handoff is collective.
@@ -540,7 +541,7 @@ def _allocate_parameter_storage(
 def _materialize_host_weights(module: nn.Module, fn, recurse: bool, *, min_weight_bytes: int):
     # fn is to_empty's own empty_like, recognized by qualname above.
     target = fn(torch.empty(0, device="meta")).device
-    if target.type != "cuda":
+    if target.type in ("cpu", "meta"):
         return _call_class_apply(module=module, fn=fn, recurse=recurse)
     state: OffloadState = module._magi_offload_state
     state.parking_decided = True

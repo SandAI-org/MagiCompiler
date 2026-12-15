@@ -122,6 +122,8 @@ def build_transfer_overlap_passes(
     if not (fsdp_config.enable_overlap or any_rank_inserted_loads):
         return None
 
+    # Here, where every compiling rank is: the first probe is collective.
+    bandwidth_bytes_per_ns = _h2d_bandwidth_bytes_per_ns(offload_config) if any_rank_inserted_loads else 0.0
     link_sharing = _resolve_link_sharing(transfer_link_sharing)
     sync_across_ranks = _compiles_in_rank_lockstep(fsdp_config=fsdp_config, offload_config=offload_config)
     passes: list = []
@@ -129,7 +131,7 @@ def build_transfer_overlap_passes(
         costs = EagerCostTable()
         if any_rank_inserted_loads:
             estimator = EagerProfilingRuntimeEstimator(
-                sync_across_ranks=sync_across_ranks, link_bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(offload_config)
+                sync_across_ranks=sync_across_ranks, link_bandwidth_bytes_per_ns=bandwidth_bytes_per_ns
             )
             passes.append(EagerCostProfile(costs, estimator))
     else:
@@ -150,7 +152,14 @@ def build_transfer_overlap_passes(
     if loads_inserted:
         # Last: loads are hoisted around the collectives' final positions.
         # Rank-local: placing loads issues no collective.
-        passes.append(_h2d_load_reorder(offload_config=offload_config, link_sharing=link_sharing, runtime_ns_fn=costs))
+        passes.append(
+            _h2d_load_reorder(
+                offload_config=offload_config,
+                bandwidth_bytes_per_ns=bandwidth_bytes_per_ns,
+                link_sharing=link_sharing,
+                runtime_ns_fn=costs,
+            )
+        )
     if link_sharing.collectives_take_turns:
         # After every placement: it rewrites only the collectives' kernel or op, not the order.
         passes.append(RouteCollectivesToLinkStream(link_sharing))
@@ -190,14 +199,16 @@ def _inductor_reorders(
 
 
 def _h2d_bandwidth_bytes_per_ns(offload_config: OffloadConfig) -> float:
-    """The configured H2D bandwidth, or this rank's probe of it (measured once per process)."""
+    """The configured H2D bandwidth, or the ranks' probe of it (measured once per process)."""
     return get_global_host_weight_store().h2d_bandwidth_bytes_per_ns(offload_config.offload_h2d_bandwidth_gbps)
 
 
-def _h2d_load_reorder(*, offload_config: OffloadConfig, link_sharing: LinkSharing, runtime_ns_fn=None) -> H2dLoadReorder:
+def _h2d_load_reorder(
+    *, offload_config: OffloadConfig, bandwidth_bytes_per_ns: float, link_sharing: LinkSharing, runtime_ns_fn=None
+) -> H2dLoadReorder:
     """The one load placement both backends run: Inductor on its scheduler nodes, eager on its FX graph."""
     return H2dLoadReorder(
-        bandwidth_bytes_per_ns=_h2d_bandwidth_bytes_per_ns(offload_config),
+        bandwidth_bytes_per_ns=bandwidth_bytes_per_ns,
         weight_budget_bytes=_mib_to_bytes(offload_config.offload_max_device_weight_mib),
         runtime_ns_fn=runtime_ns_fn,
         share_link_with_collectives=link_sharing.loads_take_turns_with_collectives,

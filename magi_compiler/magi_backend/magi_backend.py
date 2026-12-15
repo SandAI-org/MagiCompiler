@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import ast
+import copy
 import dataclasses
 import pprint
 import time
@@ -52,12 +53,34 @@ _OVERLAP_PASSES_KEY = "reorder_for_compute_comm_overlap_passes"
 compilation_start_time: float = 0.0
 
 
+def _copy_graph_module(gm: fx.GraphModule) -> fx.GraphModule:
+    """``gm`` over a copy of its graph: new nodes and meta dicts, sharing the values in them."""
+    copied = fx.GraphModule(gm, copy.deepcopy(gm.graph))
+    copied.meta = dict(gm.meta)
+    return copied
+
+
 def _print_with_shape_and_time(runtime_shape: int | None, prefix: str = ""):
     elapsed = time.time() - compilation_start_time
     if runtime_shape is None:
         magi_logger.info("%s for dynamic shape, took %.3f s", prefix, elapsed)
     else:
         magi_logger.info("%s for shape %s, took %.3f s", prefix, str(runtime_shape), elapsed)
+
+
+def _symbolic_context(example_value: torch.Tensor, source):
+    """The dims ``example_value`` holds symbolic, symbolic, and a tensor subclass's (DTensor's) inner tensors' too,
+    which ``from_tensor`` would otherwise make symbolic in every dim."""
+    from torch._dynamo.source import AttrSource
+    from torch.fx.experimental.symbolic_shapes import DimDynamic, StatefulSymbolicContext, SubclassSymbolicContext
+    from torch.utils._python_dispatch import is_traceable_wrapper_subclass
+
+    dynamic_sizes = [DimDynamic.DYNAMIC if isinstance(s, torch.SymInt) else DimDynamic.STATIC for s in example_value.shape]
+    if not is_traceable_wrapper_subclass(example_value):
+        return StatefulSymbolicContext(dynamic_sizes=dynamic_sizes, tensor_source=source)
+    attrs, _ = example_value.__tensor_flatten__()
+    inner = {attr: _symbolic_context(getattr(example_value, attr), AttrSource(source, attr)) for attr in attrs}
+    return SubclassSymbolicContext(dynamic_sizes=dynamic_sizes, tensor_source=source, inner_contexts=inner)
 
 
 @dataclasses.dataclass
@@ -369,7 +392,7 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
         # Fix: extract DimDynamic info from graph placeholder example_values
         # (which Dynamo populated correctly) and pass it explicitly.
         from torch._dynamo.source import ConstantSource
-        from torch.fx.experimental.symbolic_shapes import DimDynamic, StatefulSymbolicContext
+        from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
         placeholder_example_values: list = []
         for node in self.module.graph.nodes:
@@ -382,12 +405,9 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
                 fake_args.append(t)
             elif isinstance(t, torch.Tensor):
                 ev = placeholder_example_values[i] if i < len(placeholder_example_values) else None
-                if isinstance(ev, FakeTensor):
-                    dynamic_sizes = [
-                        DimDynamic.DYNAMIC if isinstance(s, torch.SymInt) else DimDynamic.STATIC for s in ev.shape
-                    ]
+                if isinstance(ev, FakeTensor) or is_traceable_wrapper_subclass(ev):
                     source = ConstantSource(f"ph_{i}")
-                    sym_ctx = StatefulSymbolicContext(dynamic_sizes=dynamic_sizes, tensor_source=source)
+                    sym_ctx = _symbolic_context(ev, source)
                     fake_args.append(self.fake_mode.from_tensor(t, source=source, symbolic_context=sym_ctx))
                 else:
                     fake_args.append(self.fake_mode.from_tensor(t))
@@ -678,6 +698,10 @@ class MagiBackend:
         assert not self._called_once, "MagiBackend can only be called once cause compilation is a one-time process"
         magi_logger.info("Dynamo traced files (for compilation cache):\n%s", "\n".join(self.traced_files))
         compilation_counter.num_graphs_seen += 1
+        # The passes below rewrite ``graph`` in place. An AOT artifact holds the graph Dynamo traced, which a replay
+        # compiles again: weight offload binds that process's host slots, and the pass marks the rewrite reads are
+        # not saved.
+        traced_graph = _copy_graph_module(graph) if self.compile_config.aot else graph
 
         self._init_cache(graph=graph, example_inputs=example_inputs)
         if self.float_specializations is not None:
@@ -721,7 +745,7 @@ class MagiBackend:
             runnable_gm = gen_wrap_func_for_cudagraph(func=split_gm, mode_prefix=CudaGraphMode.FULL.name.lower())
 
         return MagiSerializableFunction(
-            graph, self.model_tag, runnable_gm, traced_files=list(self.traced_files), compile_config=self.compile_config
+            traced_graph, self.model_tag, runnable_gm, traced_files=list(self.traced_files), compile_config=self.compile_config
         )
 
 

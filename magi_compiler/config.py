@@ -242,8 +242,8 @@ class OffloadConfig(BaseModel):
         0.0,
         ge=0.0,
         description=(
-            "H2D bandwidth in GB/s for scheduling; 0 uses a process-cached rank-local pinned-memory probe. "
-            "The probe does not account for contention between ranks sharing a host link."
+            "H2D bandwidth in GB/s for scheduling; 0 probes pinned memory once per process: the ranks of a host "
+            "take turns, each seeing its link alone, and every rank takes the median of all the readings."
         ),
     )
 

@@ -88,6 +88,14 @@ def _park_weight_in_host_store(tensor: torch.Tensor, name: str = "") -> int:
 # ------------------------------------------------ cross-rank agreement
 
 
+def _free_port() -> str:
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return str(s.getsockname()[1])
+
+
 def _scheduler_passes_worker(rank: int, world_size: int, port: str, out_dir: str) -> None:
     """Build one rank's scheduler passes, with a load on rank 0 only, and record their names."""
     import json
@@ -118,18 +126,72 @@ def _scheduler_passes_worker(rank: int, world_size: int, port: str, out_dir: str
 def test_plain_param_scheduler_runs_on_every_rank_once_any_rank_loads(tmp_path):
     """One rank's loads turn on the overlap reorder everywhere; only ranks with loads place them."""
     import json
-    import socket
 
     import torch.multiprocessing as mp
 
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = str(s.getsockname()[1])
-    mp.spawn(_scheduler_passes_worker, args=(2, port, str(tmp_path)), nprocs=2, join=True)
+    mp.spawn(_scheduler_passes_worker, args=(2, _free_port(), str(tmp_path)), nprocs=2, join=True)
 
     with_loads, without_loads = (json.loads((tmp_path / f"{rank}.json").read_text()) for rank in range(2))
     assert with_loads == ["SnodeCostProfile", "H2dLoadReorder"]
     assert without_loads == ["SnodeCostProfile"]
+
+
+def _bandwidth_probe_worker(rank: int, world_size: int, port: str, out_dir: str) -> None:
+    """Build one rank's scheduler passes for two graphs with the bandwidth probed, a load on rank 0 only, two ranks
+    per host; record when this rank probed and the bandwidth it priced at."""
+    import json
+    import time
+
+    import torch.distributed as dist
+
+    from magi_compiler.config import FSDPConfig, OffloadConfig
+    from magi_compiler.magi_backend.weight_transfer_pipeline import build_transfer_overlap_passes
+    from magi_compiler.passes.weight_offload import get_global_host_weight_store
+    from magi_compiler.passes.weight_offload.runtime import bandwidth
+
+    probes = []
+
+    def measure_alone():
+        start = time.monotonic()
+        time.sleep(0.2)
+        probes.append((start, time.monotonic()))
+        return float(rank + 1)
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = port
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    bandwidth.get_cpu_gloo_group()
+    bandwidth._measure_alone = measure_alone
+    bandwidth.socket.gethostname = lambda: f"host{rank // 2}"
+    try:
+        for _ in range(2):
+            build_transfer_overlap_passes(
+                fsdp_config=FSDPConfig(),
+                offload_config=OffloadConfig(graph_weight_offload=True),
+                transfer_link_sharing="off",
+                loads_inserted=rank == 0,
+                default_passes=None,
+            )
+        with open(os.path.join(out_dir, f"{rank}.json"), "w") as f:
+            json.dump({"probes": probes, "bandwidth": get_global_host_weight_store().h2d_bandwidth_bytes_per_ns()}, f)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_the_ranks_of_a_host_probe_the_bandwidth_in_turn_once_and_agree_on_its_median(tmp_path):
+    """The probe is collective, so a rank without loads of its own probes too, else the ranks with loads hang."""
+    import json
+
+    import torch.multiprocessing as mp
+
+    mp.spawn(_bandwidth_probe_worker, args=(4, _free_port(), str(tmp_path)), nprocs=4, join=True)
+
+    by_rank = [json.loads((tmp_path / f"{rank}.json").read_text()) for rank in range(4)]
+    assert [result["bandwidth"] for result in by_rank] == [2.5] * 4
+    assert [len(result["probes"]) for result in by_rank] == [1] * 4
+    for first_rank in (0, 2):
+        (start, end), (other_start, other_end) = (by_rank[rank]["probes"][0] for rank in (first_rank, first_rank + 1))
+        assert end <= other_start or other_end <= start, "two ranks of a host probed at once"
 
 
 def test_profile_sync_estimator_locks_ranks_for_offload_and_fsdp():
@@ -467,6 +529,19 @@ def test_an_unknown_offload_field_raises(monkeypatch) -> None:
         CompileConfig()
 
 
+def test_a_slab_carved_under_inference_mode_takes_writes_outside_it():
+    """A park under inference_mode may carve the slab whose next region a model compiled under no_grad fills."""
+    from magi_compiler.passes.weight_offload.runtime.host_memory_pool import HostMemPool
+
+    pool = HostMemPool(pinned=False, slab_bytes=1024)
+    with torch.inference_mode():
+        pool.alloc(shape=(8,), dtype=torch.float32).copy_(torch.ones(8))
+    region = pool.alloc(shape=(8,), dtype=torch.float32)
+    with torch.no_grad():
+        region.copy_(torch.arange(8.0))
+    torch.testing.assert_close(region, torch.arange(8.0))
+
+
 @requires_cuda
 def test_large_pinned_requests_register_through_torchs_cuda_runtime():
     """A runtime-only install has no libcudart.so for a by-name lookup; the exact-size region must still pin."""
@@ -626,14 +701,15 @@ def test_bandwidth_probe_is_plausible_and_reset_clears_its_cache():
 
 
 @pytest.mark.parametrize("probe_case", [pytest.param("probed", marks=requires_cuda), "setup-failed", "cuda-unavailable"])
-def test_bandwidth_probe_issues_no_collective(monkeypatch, probe_case):
-    """Only ranks that compile a load probe, so a probe collective would hang the ranks that do not."""
+def test_bandwidth_probe_of_a_single_rank_world_issues_no_collective(monkeypatch, probe_case):
+    """A single-rank WORLD has no other rank to take turns with."""
     import torch.distributed as dist
 
     from magi_compiler.passes.weight_offload.runtime import bandwidth
 
     collectives = []
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
     for name in ("barrier", "all_reduce", "broadcast", "all_gather_object"):
         monkeypatch.setattr(dist, name, lambda *args, _name=name, **kwargs: collectives.append(_name))
     if probe_case == "setup-failed":
@@ -659,7 +735,7 @@ def test_bandwidth_probe_issues_no_collective(monkeypatch, probe_case):
 
 
 def test_bandwidth_probe_takes_the_median_round(monkeypatch):
-    """A rank's first or last rounds can see the link alone and read fast; the median keeps the rounds it shares."""
+    """A round other host traffic disturbed reads off; the median drops it."""
     from magi_compiler.passes.weight_offload.runtime import bandwidth
 
     round_ns = [4e6, 1e6, 3e6, 2e6, 5e6]

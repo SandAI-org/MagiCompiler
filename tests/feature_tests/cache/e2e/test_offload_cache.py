@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -424,15 +425,21 @@ def test_bind_miss_raises_when_assert_cache_hit(tmp_path: Path, baked_index: boo
         compiler_manager.bind_offload_cache(_make_slot_tagged_graph(slot), sync_across_ranks=False)
 
 
-def _compile_then_replay(tmp_path: Path, helper: str, *args: str, **env: str) -> list[dict]:
-    """Run ``helper`` twice on one cache, in fresh processes: the first compiles, the second replays."""
+def _compile_then_replay(
+    tmp_path: Path, helper: str, *args: str, replay_args: tuple[str, ...] = (), **env: str
+) -> list[dict]:
+    """Run ``helper`` twice on one cache, in fresh processes: the first compiles, the second replays, with
+    ``replay_args`` too."""
     helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / helper
     env = {**os.environ, "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache"), **env}
     reports = []
-    for name in ("compile", "replay"):
+    for name, phase_args in (("compile", ()), ("replay", replay_args)):
         report_path = tmp_path / f"{name}.json"
         result = subprocess.run(
-            [sys.executable, str(helper_path), *args, "--output", str(report_path)], env=env, capture_output=True, text=True
+            [sys.executable, str(helper_path), *args, *phase_args, "--output", str(report_path)],
+            env=env,
+            capture_output=True,
+            text=True,
         )
         assert result.returncode == 0, f"{name} failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         reports.append(json.loads(report_path.read_text()))
@@ -449,6 +456,43 @@ def test_aot_replay_offloads_like_its_compile(tmp_path: Path):
     assert replayed["inductor_compiles"] == 0
     for key in ("sum", "weight_count", "resident_bytes"):
         assert replayed[key] == compiled[key], key
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+@pytest.mark.parametrize("model_args", [["--distributed"], ["--fsdp"]], ids=["plain_param", "fsdp"])
+def test_aot_replay_rewrites_the_traced_graph_again(tmp_path: Path, model_args: list[str]):
+    """The AOT artifact holds the graph Dynamo traced, not the one the passes rewrote in place, so a replay rewrites
+    it as its compile did: one load a weight, not the compile's load and its own, and a SimpleFSDP gather lowered
+    again, so its weight keeps its load instead of turning resident. With no compile cache to load pieces from, the
+    eager replay places the loads again, so its log counts them."""
+    helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / "offload_cache_reuse_helper.py"
+    env = {
+        **os.environ,
+        "MAGI_COMPILE_BACKEND": "eager",
+        "MAGI_COMPILE_DISABLE_CACHE": "1",
+        "MAGI_LOGGING_LEVEL": "info",
+        "MAGI_COMPILE_CACHE_ROOT_DIR": str(tmp_path / "cache"),
+    }
+    reports, logs = [], []
+    for phase in ("compile", "replay"):
+        result = subprocess.run(
+            [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2", str(helper_path)]
+            + [*model_args, "--aot", "--output", str(tmp_path / f"{phase}.json")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert result.returncode == 0, f"{phase} failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        reports.append([json.loads((tmp_path / f"{phase}.rank{rank}.json").read_text()) for rank in range(2)])
+        logs.append(result.stdout + result.stderr)
+
+    for compiled, replayed in zip(*reports):
+        assert not compiled["aot_loaded"] and replayed["aot_loaded"]
+        assert replayed["sum"] == compiled["sum"]
+    compiled_loads, replayed_loads = (re.findall(r"Hoisted \d+/(\d+) load", log) for log in logs)
+    assert compiled_loads and replayed_loads == compiled_loads
+    assert "without graph loads" not in logs[1]
 
 
 @requires_cuda
@@ -468,6 +512,25 @@ def test_aot_retrace_caches_where_its_replay_looks(tmp_path: Path):
     assert [report["aot_loaded"] for report in reports] == [False, True]
     assert all(report["correct"] for report in reports)
     assert len(list((tmp_path / "cache" / "magi_cache").glob("*/*/"))) == 1
+
+
+@requires_cuda
+@pytest.mark.parametrize("backend", ["eager", "inductor"])
+@pytest.mark.parametrize("compile_cache", ["hit", "disabled"])
+def test_aot_replay_loads_from_its_own_host_slots(tmp_path: Path, backend: str, compile_cache: str):
+    """An AOT replay whose weights take other host slots than its compile's, behind a weight bound first, loads
+    each weight from its own slot: from the cached pieces through the sidecar, which either backend replays without
+    compiling, or, with no compile cache, from the graph Dynamo traced, on which it binds its own slots."""
+    env = {"MAGI_COMPILE_BACKEND": backend}
+    if compile_cache == "disabled":
+        env["MAGI_COMPILE_DISABLE_CACHE"] = "1"
+    compiled, replayed = _compile_then_replay(
+        tmp_path, "offload_cache_reuse_helper.py", "--aot", replay_args=("--bind-unrelated-weight-first",), **env
+    )
+    assert not compiled["aot_loaded"] and replayed["aot_loaded"]
+    assert replayed["weight_count"] == compiled["weight_count"] + 1
+    assert replayed["sum"] == compiled["sum"]
+    assert (replayed[f"{backend}_compiles"] == 0) == (compile_cache == "hit")
 
 
 @requires_cuda
