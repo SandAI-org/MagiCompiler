@@ -45,6 +45,9 @@ compiles turn it off.
 | backend (FX)  | ``_any_rank_inserted_loads``          | WORLD      | graph_weight_offload and not   | compiling ranks  |
 |               | (weight_transfer_pipeline)            |            | enable_overlap, any cost_mode  |                  |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
+| backend (FX)  | H2D bandwidth probe, once per process | WORLD      | any rank inserted loads, and   | compiling ranks  |
+|               | (weight_offload.runtime.bandwidth)    | (Gloo)     | offload_h2d_bandwidth_gbps=0   |                  |
++---------------+---------------------------------------+------------+--------------------------------+------------------+
 | backend (FX)  | offload candidate intersection        | shard mesh | graph_weight_offload with      | compiling ranks  |
 |               | (weight_offload.graph.bind)           |            | DTensor weights                | of that mesh     |
 +---------------+---------------------------------------+------------+--------------------------------+------------------+
