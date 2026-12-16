@@ -43,7 +43,7 @@ def emit_after_magi_backend_done(compile_config: Any, split_gm: fx.GraphModule):
         attributes={
             **scope_attributes(),
             "cudagraph_mode": compile_config.cudagraph_mode.name if compile_config.cudagraph_mode else "NONE",
-            "offload": compile_config.offload_config.model_cpu_offload,
+            "offload": compile_config.offload_config.graph_weight_offload,
         },
         files=lambda: {"split_gm.py": fmt_gm(split_gm)},
     )

@@ -3,7 +3,7 @@
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 
-"""One AOT + CPU offload run of a module with a Python float attribute; writes what happened to ``--output``."""
+"""One AOT run of a module with a Python float attribute; writes what happened to ``--output``."""
 
 from __future__ import annotations
 

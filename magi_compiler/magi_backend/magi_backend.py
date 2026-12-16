@@ -34,7 +34,6 @@ from torch._guards import detect_fake_mode
 import magi_compiler.utils.envs as envs
 from magi_compiler.config import CompileConfig, CompileMode, CudaGraphMode, inductor_compile_config_hash, magi_cache_dump_path
 from magi_compiler.magi_depyf.timeline import observe_lifecycle, observe_lifecycle_context
-from magi_compiler.offload.offload_warpper import OffloadWrapper, is_python_scalar_input, mark_python_scalar_inputs
 from magi_compiler.passes import CustomJointGraphPartitionFn, FullGraphPassManager, PostGradPassManager, pass_context
 from magi_compiler.passes.weight_offload import OffloadCache, materialize_deferred_host_weights
 from magi_compiler.utils import compilation_counter, compute_code_hash, compute_graph_hash, compute_hash, magi_logger
@@ -325,73 +324,6 @@ class CompilerManager:
         return True
 
 
-def _device_is_cpu(val) -> bool:
-    """Check whether *val* represents a CPU device (torch.device or str)."""
-    if isinstance(val, torch.device):
-        return val.type == 'cpu'
-    return isinstance(val, str) and val == 'cpu'
-
-
-def _recursive_to_device(val, target_device: int):
-    """Recursively move tensor-like *val* (or nested list/tuple) to *target_device*."""
-    if isinstance(val, (list, tuple)):
-        items = [_recursive_to_device(v, target_device) for v in val]
-        return type(val)(items) if any(n is not o for n, o in zip(items, val)) else val
-    if hasattr(val, 'device') and str(val.device) == 'cpu':
-        new_val = val.to(target_device)
-        if isinstance(val, torch.nn.Parameter):
-            new_val = torch.nn.Parameter(new_val, requires_grad=val.requires_grad)
-        return new_val
-    return val
-
-
-def fix_graph_device_placement(module: torch.nn.Module):
-    """Rewrite CPU device refs and example_values to CUDA in an FX graph."""
-    for _, child in module.named_children():
-        fix_graph_device_placement(child)
-
-    if not isinstance(module, torch.fx.GraphModule):
-        return
-
-    needs_recompile = False
-    target_device = torch.cuda.current_device()
-
-    for node in module.graph.nodes:
-        if node.op == 'call_function' and 'device' in node.kwargs:
-            if _device_is_cpu(node.kwargs['device']):
-                node.update_kwarg('device', torch.device('cuda', target_device))
-                needs_recompile = True
-
-        if node.op == 'call_method' and node.target == 'to':
-            new_args = list(node.args)
-            changed = False
-            for i, arg in enumerate(new_args):
-                if _device_is_cpu(arg):
-                    new_args[i] = torch.device('cuda', target_device)
-                    changed = True
-            if changed:
-                node.args = tuple(new_args)
-                needs_recompile = True
-            if 'device' in node.kwargs and _device_is_cpu(node.kwargs['device']):
-                node.update_kwarg('device', torch.device('cuda', target_device))
-                needs_recompile = True
-
-    cpu_fix_count = 0
-    for node in module.graph.nodes:
-        ev = node.meta.get('example_value')
-        if ev is None:
-            continue
-        new_ev = _recursive_to_device(ev, target_device)
-        if new_ev is not ev:
-            node.meta['example_value'] = new_ev
-            needs_recompile = True
-            cpu_fix_count += 1
-
-    if needs_recompile:
-        magi_logger.info('[fix_device] fixed %d CPU example_values to cuda:%s', cpu_fix_count, target_device)
-        module.recompile()
-
-
 class PiecewiseCompileInterpreter(torch.fx.Interpreter):
     """
     Code adapted from `torch.fx.passes.shape_prop.ShapeProp`.
@@ -423,13 +355,6 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
     @observe_lifecycle("piecewise_compile")
     def run(self, *args):
         fake_args = self._build_fake_args(args)
-        if self.compile_config.offload_config.model_cpu_offload:
-            fix_graph_device_placement(self.module)
-            placeholders = [node for node in self.module.graph.nodes if node.op == "placeholder"]
-            for i, (arg, node) in enumerate(zip(fake_args, placeholders, strict=True)):
-                if isinstance(arg, torch.Tensor) and not is_python_scalar_input(node):
-                    fake_args[i] = arg.cuda()
-
         with self.fake_mode, enable_python_dispatcher():
             return super().run(*fake_args)
 
@@ -782,7 +707,6 @@ class MagiBackend:
         if self.float_specializations is not None:
             self.float_specializations.check(self.local_magi_cache_path.name)
 
-        mark_python_scalar_inputs(graph)
         self.full_graph_pass_manager(graph)
 
         # Bind weights on the unsplit graph and install the corresponding scheduler passes.
@@ -815,9 +739,6 @@ class MagiBackend:
 
         # TODO: Support DBO (Dynamic Batching Orchestration) and NAT here.
         # TODO: Support TokenFlow graph forking here.
-
-        if self.compile_config.offload_config.model_cpu_offload:
-            split_gm = OffloadWrapper(split_gm, self.compile_config)
 
         runnable_gm = split_gm
         if self.compile_config.cudagraph_mode == CudaGraphMode.FULL:

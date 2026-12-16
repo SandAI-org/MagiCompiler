@@ -519,6 +519,16 @@ def test_pinned_reservation_failure_is_not_downgraded(monkeypatch):
     assert pageable.shape == (8,)
 
 
+def test_an_unknown_offload_field_raises(monkeypatch) -> None:
+    from magi_compiler.config import CompileConfig, OffloadConfig
+
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        OffloadConfig(model_cpu_offload=True)
+    monkeypatch.setenv("MAGI_COMPILE_OFFLOAD_CONFIG__MODEL_CPU_OFFLOAD", "1")
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        CompileConfig()
+
+
 def test_a_slab_carved_under_inference_mode_takes_writes_outside_it():
     """A park under inference_mode may carve the slab whose next region a model compiled under no_grad fills."""
     from magi_compiler.passes.weight_offload.runtime.host_memory_pool import HostMemPool
@@ -533,12 +543,10 @@ def test_a_slab_carved_under_inference_mode_takes_writes_outside_it():
 
 
 @requires_cuda
-def test_large_pinned_requests_register_through_torchs_cuda_runtime(monkeypatch):
+def test_large_pinned_requests_register_through_torchs_cuda_runtime():
     """A runtime-only install has no libcudart.so for a by-name lookup; the exact-size region must still pin."""
-    from magi_compiler.cuda import cudart as cudart_lookup
     from magi_compiler.passes.weight_offload.runtime.host_memory_pool import EXACT_PINNED_MIN_BYTES, HostMemPool
 
-    monkeypatch.setattr(cudart_lookup, "init_cudart", lambda: None)
     region = HostMemPool(pinned=True).alloc(shape=(EXACT_PINNED_MIN_BYTES,), dtype=torch.uint8)
     assert region.is_pinned()
 

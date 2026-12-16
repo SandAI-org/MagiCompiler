@@ -181,27 +181,6 @@ class RecomputeConfig(BaseModel):
 
 
 @unique
-class OffloadPolicy(Enum):
-    """
-    The policy for offloading the model to CPU.
-
-    BASE:
-        The base policy for offloading the model to CPU.
-        Offload all the submodules to CPU.
-    COST_EFFECTIVE:
-        The cost effective policy for offloading the model to CPU.
-        Offload the submodules to CPU based on the cost effective policy.
-    HEURISTIC:
-        The heuristic policy for offloading the model to CPU.
-        Offload the submodules to CPU based on the heuristic policy.
-    """
-
-    BASE = "BASE"
-    COST_EFFECTIVE = "COST_EFFECTIVE"
-    HEURISTIC = "HEURISTIC"
-
-
-@unique
 class HostWeightSharing(Enum):
     """
     Which ranks keep one rank-shared host copy of the CPU weights they hold identically.
@@ -217,36 +196,15 @@ class HostWeightSharing(Enum):
 
 
 class OffloadConfig(BaseModel):
-    model_cpu_offload: bool = Field(False, description="Whether to offload the model to CPU.")
-    gpu_resident_weight_ratio: float = Field(
-        0.3, description="The ratio of GPU memory to keep when offloading the model to CPU."
-    )
-    offload_policy: OffloadPolicy = Field(
-        OffloadPolicy.COST_EFFECTIVE, description="The policy for offloading the model to CPU."
-    )
-    bandwidth_safety_factor: float = Field(0.9, description="The safety factor for the H2D bandwidth.")
-    max_prefetch_lookahead: int = Field(2, description="Max layers to prefetch ahead. 0 disables prefetch to save GPU memory.")
-    force_per_rank_weights: bool | None = Field(
-        None,
-        description=(
-            "Override for per-rank shared memory mode.  When None (default), "
-            "MagiCompiler compares each weight's fingerprint across the ranks of "
-            "a host: weights identical on all of them (e.g. the dense weights "
-            "under expert parallelism) share one mmap per host if its shared "
-            "memory has room, the rest stay per rank.  Set to True to keep every "
-            "weight per rank, or False to skip the fingerprints and the room check "
-            "and share every weight.  Shared weights that differ from local rank "
-            "0's byte for byte always stay per rank.  "
-            "Env var: MAGI_COMPILE_OFFLOAD_CONFIG__FORCE_PER_RANK_WEIGHTS (1/0/true/false)."
-        ),
-    )
+    # An unknown field, a MAGI_COMPILE_OFFLOAD_CONFIG__ variable's included, fails instead of being ignored.
+    model_config = ConfigDict(extra="forbid")
+
     graph_weight_offload: bool = Field(
         False,
         description=(
             "Compile-time CPU weight offload for inference with SimpleFSDP (NCCL) or unsharded parameters. "
             "Use no_grad or inference_mode; gradients for offloaded weights are unsupported. "
-            "Requires MAGI_COMPILE, disable_graph_split=True and cudagraph_mode=NONE; "
-            "incompatible with model_cpu_offload. "
+            "Requires MAGI_COMPILE, disable_graph_split=True and cudagraph_mode=NONE. "
             "For host-built models, load checkpoints and finish dtype conversion before the first CUDA move. "
             "For meta-built models, finish dtype conversion before to_empty, then load checkpoints before handoff. "
             "Once parked, dtype conversions are unsupported. Checkpoint reloads after handoff are rejected; "
