@@ -425,9 +425,7 @@ def test_bind_miss_raises_when_assert_cache_hit(tmp_path: Path, baked_index: boo
         compiler_manager.bind_offload_cache(_make_slot_tagged_graph(slot), sync_across_ranks=False)
 
 
-def _compile_then_replay(
-    tmp_path: Path, helper: str, *args: str, replay_args: tuple[str, ...] = (), **env: str
-) -> list[dict]:
+def _compile_then_replay(tmp_path: Path, helper: str, *args: str, replay_args: tuple[str, ...] = (), **env: str) -> list[dict]:
     """Run ``helper`` twice on one cache, in fresh processes: the first compiles, the second replays, with
     ``replay_args`` too."""
     helper_path = Path(__file__).parents[1] / "cache_reuse_helper" / helper
