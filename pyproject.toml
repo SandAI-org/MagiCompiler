@@ -17,7 +17,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-musa = ["torchada>=0.1.125"]
+musa = ["torchada>=0.1.126"]
 
 [project.urls]
 "Homepage" = "https://github.com/SandAI-org/MagiCompiler/"
