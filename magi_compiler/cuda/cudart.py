@@ -25,11 +25,18 @@ def init_cudart():
     global _cudart
     if _cudart is not None:
         return _cudart
-    candidates = ["libcudart.so", "libcudart.so.11.0", "libcudart.so.12.0, libcudart.so.13"]
+    # Keep the CUDA-authored API while selecting the runtime library for the
+    # active platform. torchada translates CUDA symbols on libmusart.so.
+    is_musa = getattr(getattr(torch, "version", None), "musa", None) is not None
+    candidates = ["libmusart.so"] if is_musa else ["libcudart.so", "libcudart.so.11.0", "libcudart.so.12.0", "libcudart.so.13"]
     try:
-        cuda_path = os.path.dirname(torch.utils.cpp_extension._find_cuda_home())
-        candidates.append(os.path.join(cuda_path, "lib64", "libcudart.so"))
-    except:
+        runtime_path = os.path.dirname(torch.utils.cpp_extension._find_cuda_home())
+        candidates.append(
+            os.path.join(runtime_path, "lib", "libmusart.so")
+            if is_musa
+            else os.path.join(runtime_path, "lib64", "libcudart.so")
+        )
+    except Exception:
         pass
     for lib in candidates:
         try:

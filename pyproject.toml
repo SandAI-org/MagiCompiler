@@ -16,6 +16,9 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 
+[project.optional-dependencies]
+musa = ["torchada>=0.1.125"]
+
 [project.urls]
 "Homepage" = "https://github.com/SandAI-org/MagiCompiler/"
 "Bug Tracker" = "https://github.com/SandAI-org/MagiCompiler/issues"

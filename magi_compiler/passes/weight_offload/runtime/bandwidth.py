@@ -30,6 +30,7 @@ from collections import Counter
 import torch
 import torch.distributed as dist
 
+from magi_compiler.utils.device import is_gpu_available
 from magi_compiler.utils.dist_utils import get_cpu_gloo_group
 
 H2D_PROBE_BYTES = 64 << 20
@@ -91,7 +92,7 @@ def measure_h2d_bandwidth_bytes_per_ns() -> float:
 
 def _measure_alone() -> float:
     """This rank's probe: the median of ``H2D_PROBE_ROUNDS`` rounds."""
-    if not torch.cuda.is_available():
+    if not is_gpu_available():
         return FALLBACK_H2D_BYTES_PER_NS
     buffers = _allocate_probe_buffers()
     elapsed_ns = statistics.median(_measure_copy_time_ns(*buffers) for _ in range(H2D_PROBE_ROUNDS))

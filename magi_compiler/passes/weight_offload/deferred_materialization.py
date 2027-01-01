@@ -63,7 +63,9 @@ def materialize_deferred_host_weights(module: nn.Module, *, region_label: str) -
 def _release_host_memory() -> None:
     """Return freed CPU originals' heap pages and cached host blocks to the OS."""
     gc.collect()
-    if torch.cuda.is_available():
+    from magi_compiler.utils.device import is_gpu_available
+
+    if is_gpu_available():
         torch._C._host_emptyCache()
     ctypes.CDLL("libc.so.6").malloc_trim(0)
 

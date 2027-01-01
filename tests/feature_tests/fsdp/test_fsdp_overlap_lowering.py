@@ -33,7 +33,9 @@ import pytest
 import torch
 import torch.fx as fx
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+from magi_compiler.utils.device import is_gpu_available
+
+requires_cuda = pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 
 
 @pytest.fixture(scope="module")
@@ -47,7 +49,8 @@ def dist_1rank():
     os.environ.setdefault("WORLD_SIZE", "1")
     created = False
     if not dist.is_initialized():
-        dist.init_process_group("gloo")
+        backend = "nccl" if is_gpu_available() else "gloo"
+        dist.init_process_group(backend)
         created = True
     torch.cuda.set_device(0)
     from torch.distributed.device_mesh import init_device_mesh

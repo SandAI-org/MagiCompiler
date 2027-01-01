@@ -27,6 +27,7 @@ import torch.nn as nn
 
 from magi_compiler.magi_backend.magi_backend import _device_is_cpu
 from magi_compiler.magi_backend.magi_backend import fix_graph_device_placement as _fix
+from magi_compiler.utils.device import is_cuda_alike_device, is_gpu_available
 
 
 def _build_graph_with_to_cpu():
@@ -73,7 +74,7 @@ def _run_with_fake_tensors(gm, cuda_device=0):
             return gm(x_fake, mapping_fake)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 class TestFixToCpuInGraph:
     def test_graph_has_to_cpu_node(self):
         gm = _build_graph_with_to_cpu()
@@ -97,7 +98,7 @@ class TestFixToCpuInGraph:
         gm = _build_graph_with_to_cpu()
         _fix(gm)
         out = _run_with_fake_tensors(gm)
-        assert str(out.device).startswith("cuda")
+        assert is_cuda_alike_device(out.device)
 
     def test_no_residual_to_cpu(self):
         gm = _build_graph_with_to_cpu()

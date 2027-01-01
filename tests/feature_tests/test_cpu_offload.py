@@ -23,6 +23,7 @@ import torch.nn.functional as F
 
 from magi_compiler import magi_compile, magi_register_custom_op
 from magi_compiler.config import OffloadPolicy, get_compile_config
+from magi_compiler.utils.device import is_cuda_alike_device, is_gpu_available
 from tests.model_definition import MLPConfig, RMSNorm
 
 
@@ -94,7 +95,7 @@ def create_offload_mlp_class():
     return OffloadMLP
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_cpu_offload_placement(device, mlp_config):
     """
     Test that the decorated module stays on CPU when .cuda() is called on parent,
@@ -117,7 +118,7 @@ def test_cpu_offload_placement(device, mlp_config):
 
         # 3. Verify devices
         # The standard layer should be on GPU
-        assert model.attention_proj.weight.device.type == "cuda", "Standard layers should move to CUDA"
+        assert is_cuda_alike_device(model.attention_proj.weight.device), "Standard layers should move to CUDA"
 
         # The compiled/offloaded layer should stay on CPU
         assert (
@@ -125,7 +126,7 @@ def test_cpu_offload_placement(device, mlp_config):
         ), "Compiled MLP layer should remain on CPU due to offload configuration"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_cpu_offload_manual_move(device, mlp_config):
     """
     Test that the offload hook only blocks the move ONCE.
@@ -139,7 +140,7 @@ def test_cpu_offload_manual_move(device, mlp_config):
         # 1. First move (Should trigger offload logic)
         model.cuda()
         assert model.mlp.up_proj.weight.device.type == "cpu"
-        assert model.attention_proj.weight.device.type == "cuda"
+        assert is_cuda_alike_device(model.attention_proj.weight.device)
 
         # 2. Check if the internal flag is set (optional debugging check)
         # Note: This relies on the implementation detail _magi_offloaded_once
@@ -175,7 +176,7 @@ def create_offload_float_attribute_class():
     return FloatAttributeModule
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_cpu_offload_keeps_python_scalar_inputs_on_cpu():
     """Dynamo passes an unspecialized Python float as a CPU float64 tensor and reads it back with ``.item()``.
     Moving it to CUDA with the other inputs failed the compile with ``aten._local_scalar_dense``."""
@@ -200,7 +201,7 @@ def create_offload_numpy_input_class():
     return NumpyInputModule
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_cpu_offload_moves_numpy_inputs_to_cuda():
     """Dynamo also lifts numpy arrays to CPU tensors, but uses them as tensors: they move to CUDA like any input.
     Kept on CPU, the compile failed with "Tensor on device cpu is not on the expected device cuda:0"."""
@@ -218,7 +219,7 @@ def my_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Ten
     return q + k + v
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_cpu_offload_inference(device, mlp_config):
     """
     Test that the offload hook only blocks the move ONCE.
@@ -240,7 +241,7 @@ def test_cpu_offload_inference(device, mlp_config):
         # 1. First move (Should trigger offload logic)
         model.cuda()
         assert model.mlp.up_proj.weight.device.type == "cpu"
-        assert model.attention_proj.weight.device.type == "cuda"
+        assert is_cuda_alike_device(model.attention_proj.weight.device)
 
         with torch.no_grad():
             for num_tokens, hidden_size in test_shapes:
@@ -253,7 +254,7 @@ def test_cpu_offload_inference(device, mlp_config):
                 ), f"For input shape ({num_tokens}, {hidden_size}), output shape should be ({num_tokens}, {hidden_size}), but got {output.shape}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_cpu_offload_heuristic(device, mlp_config):
     """
     Test that the heuristic scheduler is working correctly.
@@ -270,7 +271,7 @@ def test_cpu_offload_heuristic(device, mlp_config):
         model = TransformerWrapper(mlp_config, mlp_cls=OffloadMLP)
         model.cuda()
         assert model.mlp.up_proj.weight.device.type == "cpu"
-        assert model.attention_proj.weight.device.type == "cuda"
+        assert is_cuda_alike_device(model.attention_proj.weight.device)
 
         with torch.no_grad():
             for num_tokens, hidden_size in test_shapes:
@@ -283,7 +284,7 @@ def test_cpu_offload_heuristic(device, mlp_config):
                 ), f"For input shape ({num_tokens}, {hidden_size}), output shape should be ({num_tokens}, {hidden_size}), but got {output.shape}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_cpu_offload_different_decoration_styles(device, mlp_config):
     """
     Test CPU offload with different decoration styles.

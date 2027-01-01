@@ -32,7 +32,7 @@ from magi_compiler import magi_compile
 from magi_compiler.config import CompileMode
 from tests.model_definition import RawNonModulePointwiseFusionChain
 from tests.perf_tests import cuda_benchmark, print_perf_comparison
-from tests.perf_tests.utils import assert_magi_vs_torch, assert_speedup
+from tests.perf_tests.utils import assert_magi_vs_torch, assert_speedup, is_gpu_available
 
 HIDDEN_SIZE = 4096
 NUM_TOKENS = 16384
@@ -55,7 +55,7 @@ class PointwiseFusionChain(nn.Module):
 
 @pytest.fixture(scope="module")
 def pointwise_device():
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device("cuda" if is_gpu_available() else "cpu")
 
 
 @pytest.fixture(scope="module")
@@ -80,7 +80,7 @@ def pointwise_baselines(pointwise_device, pointwise_input):
 # ── Tests ──────────────────────────────────────────────────────────────
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_pointwise_class_decoration(pointwise_device, pointwise_input, pointwise_baselines):
     """Pointwise chain: @magi_compile class decoration."""
     eager_result, torch_result = pointwise_baselines
@@ -105,7 +105,7 @@ def test_pointwise_class_decoration(pointwise_device, pointwise_input, pointwise
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "class")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_pointwise_instance_decoration(pointwise_device, pointwise_input, pointwise_baselines):
     """Pointwise chain: magi_compile(instance) decoration."""
     eager_result, torch_result = pointwise_baselines
@@ -127,7 +127,7 @@ def test_pointwise_instance_decoration(pointwise_device, pointwise_input, pointw
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "instance")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_pointwise_instance_torch_compile_mode(pointwise_device, pointwise_input, pointwise_baselines):
     """Pointwise chain: magi_compile(instance, mode=TORCH_COMPILE)."""
     eager_result, torch_result = pointwise_baselines
@@ -153,7 +153,7 @@ def test_pointwise_instance_torch_compile_mode(pointwise_device, pointwise_input
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "instance_tc")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_pointwise_function_decoration(pointwise_device, pointwise_input, pointwise_baselines):
     """Pointwise chain: @magi_compile function-level entry."""
     eager_result, torch_result = pointwise_baselines
@@ -178,7 +178,7 @@ def test_pointwise_function_decoration(pointwise_device, pointwise_input, pointw
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "function")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_pointwise_method_decoration(pointwise_device, pointwise_input, pointwise_baselines):
     """Pointwise chain: magi_compile(model.forward) method decoration."""
     eager_result, torch_result = pointwise_baselines
@@ -200,7 +200,7 @@ def test_pointwise_method_decoration(pointwise_device, pointwise_input, pointwis
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "method")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_pointwise_non_module_class_decoration_speedup(pointwise_device, pointwise_input):
     @magi_compile(dynamic_arg_dims={"inp": 0})
     class CompiledNonModulePointwise(RawNonModulePointwiseFusionChain):
@@ -223,7 +223,7 @@ def test_pointwise_non_module_class_decoration_speedup(pointwise_device, pointwi
     assert_speedup(speedup, eager_result, compiled_result, "pointwise_non_module_class", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_pointwise_non_module_instance_decoration_speedup(pointwise_device, pointwise_input):
     eager_obj = RawNonModulePointwiseFusionChain()
     inst_obj = RawNonModulePointwiseFusionChain()
@@ -242,7 +242,7 @@ def test_pointwise_non_module_instance_decoration_speedup(pointwise_device, poin
     assert_speedup(speedup, eager_result, compiled_result, "pointwise_non_module_instance", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_pointwise_non_module_method_decoration_speedup(pointwise_device, pointwise_input):
     eager_obj = RawNonModulePointwiseFusionChain()
     mtd_obj = RawNonModulePointwiseFusionChain()
@@ -261,7 +261,7 @@ def test_pointwise_non_module_method_decoration_speedup(pointwise_device, pointw
     assert_speedup(speedup, eager_result, compiled_result, "pointwise_non_module_method", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_pointwise_non_module_eager_vs_module_eager_speed(pointwise_device, pointwise_input):
     module_eager = PointwiseFusionChain().to(pointwise_device).eval()
     non_module_eager = RawNonModulePointwiseFusionChain()

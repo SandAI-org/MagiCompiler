@@ -35,8 +35,9 @@ import torch
 import torch.fx as fx
 
 from magi_compiler.passes.weight_offload import PlainParamSource, bind_host_slots_to_graph, insert_h2d_loads
+from magi_compiler.utils.device import is_cuda_alike_device, is_gpu_available
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+requires_cuda = pytest.mark.skipif(not is_gpu_available(), reason="requires an accelerator")
 
 _ALL_GATHER_OP = torch.ops._c10d_functional.all_gather_into_tensor.default
 _WAIT_TENSOR_OP = torch.ops._c10d_functional.wait_tensor.default
@@ -54,7 +55,8 @@ def dist_1rank():
     os.environ.setdefault("WORLD_SIZE", "1")
     created = False
     if not dist.is_initialized():
-        dist.init_process_group("gloo")
+        backend = "nccl" if is_gpu_available() else "gloo"
+        dist.init_process_group(backend)
         created = True
     try:
         torch.cuda.set_device(0)
@@ -548,13 +550,9 @@ def test_a_failed_host_registration_is_not_downgraded(monkeypatch):
     """A cudaHostRegister error must raise instead of returning pageable storage."""
     from magi_compiler.passes.weight_offload.runtime import host_memory_pool
 
-    cuda_runtime = torch.cuda.cudart()
-
     class _FailingRuntime:
-        cudaError = cuda_runtime.cudaError
-
         def cudaHostRegister(self, address, nbytes, flags):
-            return cuda_runtime.cudaError(2)
+            return 2
 
     monkeypatch.setattr(host_memory_pool.torch.cuda, "cudart", lambda: _FailingRuntime())
     with pytest.raises(RuntimeError, match="cudaHostRegister .* failed with error code 2"):
@@ -705,7 +703,7 @@ def test_bandwidth_probe_of_a_single_rank_world_issues_no_collective(monkeypatch
     for name in ("barrier", "all_reduce", "broadcast", "all_gather_object"):
         monkeypatch.setattr(dist, name, lambda *args, _name=name, **kwargs: collectives.append(_name))
     if probe_case == "setup-failed":
-        monkeypatch.setattr(bandwidth.torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(bandwidth, "is_gpu_available", lambda: True)
 
         def failing_empty(*args, **kwargs):
             raise RuntimeError("pinned allocation failed")
@@ -714,7 +712,7 @@ def test_bandwidth_probe_of_a_single_rank_world_issues_no_collective(monkeypatch
         with pytest.raises(RuntimeError, match="pinned allocation failed"):
             bandwidth.measure_h2d_bandwidth_bytes_per_ns()
     elif probe_case == "cuda-unavailable":
-        monkeypatch.setattr(bandwidth.torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(bandwidth, "is_gpu_available", lambda: False)
 
         def unexpected_allocation(*args, **kwargs):
             pytest.fail("CUDA-unavailable fallback must not allocate probe buffers")
@@ -733,7 +731,7 @@ def test_bandwidth_probe_takes_the_median_round(monkeypatch):
     round_ns = [4e6, 1e6, 3e6, 2e6, 5e6]
     rounds = iter(round_ns)
     monkeypatch.setattr(bandwidth, "H2D_PROBE_ROUNDS", len(round_ns))
-    monkeypatch.setattr(bandwidth.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(bandwidth, "is_gpu_available", lambda: True)
     monkeypatch.setattr(bandwidth, "_allocate_probe_buffers", lambda: (None, None))
     monkeypatch.setattr(bandwidth, "_measure_copy_time_ns", lambda *buffers: next(rounds))
 
@@ -883,9 +881,10 @@ def test_h2d_load_paces_retired_loads_without_throttling_live_loads(monkeypatch)
     tracker = retired_staging._RetiredStagingTracker()
     monkeypatch.setattr(retired_staging, "_RETIRED_STAGING", tracker)
 
-    # Hold the compute and load streams behind a ~250 ms sleep so no device event finishes while the host queues work.
-    sleep_cycles = 500_000_000
-    torch.cuda._sleep(sleep_cycles)
+    # Keep recorded events pending while the host queues work.  Querying the
+    # event is mocked instead of relying on the backend-specific duration of
+    # ``torch.cuda._sleep``.
+    monkeypatch.setattr(torch.cuda.Event, "query", lambda self: False)
     live_outputs = [h2d_op.H2D_LOAD(weight, slot) for weight, slot in zip(weights, slots)]
     assert len(tracker) == 0 and not synchronized_events, "live hoisted loads must never block the host"
 
@@ -964,7 +963,10 @@ def test_h2d_load_coalesces_same_wave_retirements_and_keeps_latest_load_event(mo
     tracker = retired_staging._RetiredStagingTracker()
     monkeypatch.setattr(retired_staging, "_RETIRED_STAGING", tracker)
 
-    torch.cuda._sleep(500_000_000)
+    # Keep recorded events pending while the host queues work.  Querying the
+    # event is mocked instead of relying on the backend-specific duration of
+    # ``torch.cuda._sleep``.
+    monkeypatch.setattr(torch.cuda.Event, "query", lambda self: False)
     live_outputs = [h2d_op.H2D_LOAD(weight, slot) for weight, slot in zip(weights, slots)]
     first_wave_latest_copy_event = recorded_copy_events[1]
 
@@ -1630,7 +1632,7 @@ def _assert_both_names_share_one_slot(root: torch.nn.Module) -> None:
     slots = set()
     for name in ("a", "b"):
         local = _registered_parameter(getattr(root.inner, name))._local_tensor
-        assert local.device.type == "cuda", f"{name} must be lowered against a CUDA parameter"
+        assert is_cuda_alike_device(local.device), f"{name} must be lowered against a CUDA parameter"
         assert local.untyped_storage().nbytes() == 0, f"{name} must carry no device bytes"
         slot = get_global_host_weight_store().slot_for_standin(local)
         assert slot is not None, f"{name} must resolve to a slot, or its reader gathers the empty stand-in"
@@ -1648,8 +1650,8 @@ def test_a_shard_below_the_floor_is_materialized_on_the_device(dist_1rank):
 
     root.to_empty(device=torch.device("cuda"))
 
-    assert _registered_parameter(root.inner.big)._local_tensor.device.type == "cuda"
-    assert _registered_parameter(root.inner.small)._local_tensor.device.type == "cuda"
+    assert is_cuda_alike_device(_registered_parameter(root.inner.big)._local_tensor.device)
+    assert is_cuda_alike_device(_registered_parameter(root.inner.small)._local_tensor.device)
 
 
 @requires_cuda
@@ -1681,7 +1683,7 @@ def test_device_moves_of_a_sharded_module_change_residency_not_tensors(dist_1ran
     root.inner.to("cpu")
 
     local = _registered_parameter(root.inner.big)._local_tensor
-    assert local.device.type == "cuda" and local.untyped_storage().nbytes() == 0
+    assert is_cuda_alike_device(local.device) and local.untyped_storage().nbytes() == 0
 
 
 @requires_cuda
@@ -1706,15 +1708,15 @@ def test_a_host_built_module_parks_on_its_first_move_and_moves_the_rest_with_tor
     slot = get_global_host_weight_store().slot_for_standin(module.big.weight)
     assert slot is not None and module.big.weight.untyped_storage().nbytes() == 0
     torch.testing.assert_close(get_global_host_weight_store().host_buffer(slot), expected)
-    assert module.small.weight.device.type == "cuda" and module.scale.device.type == "cuda"
+    assert is_cuda_alike_device(module.small.weight.device) and is_cuda_alike_device(module.scale.device)
 
     get_global_host_weight_store().make_weights_resident([slot])
     module.to("cpu")
-    assert not get_global_host_weight_store().is_resident(slot) and module.big.weight.device.type == "cuda"
+    assert not get_global_host_weight_store().is_resident(slot) and is_cuda_alike_device(module.big.weight.device)
     assert module.small.weight.device.type == "cpu" and module.scale.device.type == "cpu"
 
     module.to("cuda")
-    assert get_global_host_weight_store().is_resident(slot) and module.small.weight.device.type == "cuda"
+    assert get_global_host_weight_store().is_resident(slot) and is_cuda_alike_device(module.small.weight.device)
     torch.testing.assert_close(module.big.weight.detach().cpu(), expected)
 
 
@@ -2020,7 +2022,7 @@ def test_host_first_materializes_hands_off_and_binds_the_compiled_subtree(dist_1
     root.to_empty(device=torch.device("cuda"))
 
     assert _registered_parameter(root.inner.big)._local_tensor.device.type == "cpu"
-    assert root.eager.weight.device.type == "cuda", "the eager sibling must keep its device storage"
+    assert is_cuda_alike_device(root.eager.weight.device), "the eager sibling must keep its device storage"
 
     weight = _registered_parameter(root.inner.big)
     expected = torch.arange(weight._local_tensor.numel(), dtype=torch.bfloat16).reshape(weight._local_tensor.shape)
@@ -2030,7 +2032,7 @@ def test_host_first_materializes_hands_off_and_binds_the_compiled_subtree(dist_1
     assert handoff_host_weights_if_pending(root.inner) == 0, "handoff must not run twice"
 
     local = _registered_parameter(root.inner.big)._local_tensor
-    assert local.device.type == "cuda", "the graph is lowered against the parameter's device"
+    assert is_cuda_alike_device(local.device), "the graph is lowered against the parameter's device"
     assert local.untyped_storage().nbytes() == 0, "no device bytes until the graph loads them"
     assert local.shape == expected.shape and local.dtype == expected.dtype
 
@@ -2106,7 +2108,7 @@ def test_handoff_preserves_a_weight_shared_with_the_eager_subtree(dist_1rank, ea
     root.to_empty(device=torch.device("cuda"))
 
     shared = _registered_parameter(root.eager)._local_tensor
-    assert shared.device.type == "cuda", "materialize must leave the shared weight where the sibling put it"
+    assert is_cuda_alike_device(shared.device), "materialize must leave the shared weight where the sibling put it"
     assert shared.untyped_storage().nbytes() > 0, "a weight the eager prologue reads must keep its storage"
 
     # ``small`` is not shared with anything, so declining ``big`` must not cost it its offload.
@@ -2359,8 +2361,8 @@ def test_a_plain_parameter_below_the_floor_stays_on_the_device():
     _install_host_first_hooks(root.inner, min_shard_mib=1.0)  # 256x256 bf16 = 128 KiB
     root.to_empty(device=torch.device("cuda"))
 
-    assert root.inner.big.weight.device.type == "cuda"
-    assert root.inner.small.weight.device.type == "cuda"
+    assert is_cuda_alike_device(root.inner.big.weight.device)
+    assert is_cuda_alike_device(root.inner.small.weight.device)
 
 
 class _TransposedWeightModule(torch.nn.Module):
@@ -2420,7 +2422,7 @@ def test_plain_parameter_keeps_the_layout_to_empty_would_give_it(model_cls, memo
 
     (weight,) = root.inner.parameters()
     assert not weight.is_contiguous(), "the fixture must exercise a non-contiguous layout"
-    assert weight.device.type == "cuda", "a declined weight must keep its device storage"
+    assert is_cuda_alike_device(weight.device), "a declined weight must keep its device storage"
     assert weight.stride() == expected, "host-first must preserve the layout produced by to_empty"
     if memory_format is not None:
         assert weight.is_contiguous(memory_format=memory_format)
@@ -2440,7 +2442,7 @@ def test_plain_host_first_materializes_hands_off_and_binds_the_compiled_subtree(
     _install_host_first_hooks(root.inner)
     root.to_empty(device=torch.device("cuda"))
     assert root.inner.big.weight.device.type == "cpu"
-    assert root.eager.weight.device.type == "cuda", "the eager path must keep its device storage"
+    assert is_cuda_alike_device(root.eager.weight.device), "the eager path must keep its device storage"
 
     expected = torch.arange(root.inner.big.weight.numel(), dtype=torch.bfloat16).reshape(root.inner.big.weight.shape)
     with torch.no_grad():
@@ -2450,7 +2452,7 @@ def test_plain_host_first_materializes_hands_off_and_binds_the_compiled_subtree(
     assert handoff_host_weights_if_pending(root.inner) == 0, "handoff must not run twice"
 
     weight = root.inner.big.weight
-    assert weight.device.type == "cuda", "the graph is lowered against the parameter's device"
+    assert is_cuda_alike_device(weight.device), "the graph is lowered against the parameter's device"
     assert weight.untyped_storage().nbytes() == 0, "no device bytes until the graph loads them"
     assert weight.shape == expected.shape and weight.dtype == expected.dtype
     slot = get_global_host_weight_store().slot_for_standin(weight)

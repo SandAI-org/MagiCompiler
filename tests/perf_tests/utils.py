@@ -16,6 +16,7 @@ import functools
 
 import torch
 
+from magi_compiler.utils.device import is_gpu_available
 from tests.perf_tests import BenchmarkResult
 
 MAGI_VS_TORCH_THRESHOLD = 0.97
@@ -28,7 +29,7 @@ _PERF_CALIBRATED_GPUS = ("H100",)
 
 @functools.cache
 def is_perf_calibrated_gpu() -> bool:
-    if not torch.cuda.is_available():
+    if not is_gpu_available():
         return False
     name = torch.cuda.get_device_name(0)
     return any(kw in name for kw in _PERF_CALIBRATED_GPUS)
