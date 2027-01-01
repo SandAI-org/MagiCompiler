@@ -44,7 +44,7 @@ from magi_compiler import magi_compile
 from magi_compiler.utils.envs import IS_PT_212
 from tests.model_definition import VAEDecoderLike
 from tests.perf_tests import cuda_graph_benchmark, print_perf_comparison
-from tests.perf_tests.utils import assert_magi_vs_torch
+from tests.perf_tests.utils import assert_magi_vs_torch, is_gpu_available
 
 # WAN 2.2 VAE 540p latent: [C, T, H, W]; compiled with static shapes here.
 LATENT_C, LATENT_T, LATENT_H, LATENT_W = 48, 7, 34, 60
@@ -78,7 +78,7 @@ def _compile_torch(device: torch.device):
     return torch.compile(model, fullgraph=True, backend="inductor")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_conv_channels_last_vs_torch_compile(device, decoder_input):
     """Channels-last pass ON should beat vanilla torch.compile on the static path."""
     # Build isolated inputs so the three paths don't share state.

@@ -21,6 +21,35 @@ re-implement the same try/except dance around ``torch.cuda``.
 from typing import Optional, Tuple
 
 
+def is_musa() -> bool:
+    """Return whether the active PyTorch build targets MUSA."""
+    try:
+        import torch
+
+        return bool(hasattr(torch.version, "musa") and torch.version.musa is not None)
+    except (ImportError, AttributeError):
+        return False
+
+
+def is_gpu_available() -> bool:
+    """Return availability for the active CUDA-like accelerator."""
+    try:
+        import torch
+
+        accelerator = getattr(torch, "accelerator", None)
+        is_available = getattr(accelerator, "is_available", None)
+        if callable(is_available):
+            return bool(is_available())
+        return bool(torch.cuda.is_available())
+    except (ImportError, AttributeError, RuntimeError):
+        return False
+
+
+def is_cuda_alike_device(device: object) -> bool:
+    """Return whether a device uses the CUDA-like ``cuda`` or ``musa`` type."""
+    return getattr(device, "type", None) in {"cuda", "musa"}
+
+
 def device_capability(device: int = 0) -> Tuple[int, int]:
     """Return ``(major, minor)`` for the given CUDA device.
 
@@ -32,7 +61,7 @@ def device_capability(device: int = 0) -> Tuple[int, int]:
     try:
         import torch as _torch
 
-        if _torch.cuda.is_available():
+        if is_gpu_available():
             return _torch.cuda.get_device_capability(device)
     except Exception:
         pass

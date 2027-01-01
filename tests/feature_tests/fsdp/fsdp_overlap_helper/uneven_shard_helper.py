@@ -62,6 +62,13 @@ from typing import Sequence
 
 os.environ.setdefault("TORCH_SYMM_MEM_DISABLE_MULTICAST", "1")
 
+# This helper runs under torchrun, outside pytest's conftest. Import torchada
+# before torch so torch.cuda.device_count() is redirected in every worker.
+try:
+    import torchada  # noqa: F401
+except ImportError:
+    pass
+
 import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
 import torch.fx as fx  # noqa: E402

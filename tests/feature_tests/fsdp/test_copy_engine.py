@@ -21,7 +21,7 @@ decides nothing: it acts on ``node_meta.CE_BOUND``, which only binding sets, so 
 weight whose allocation never happened cannot be retargeted into an operator that
 would reject it at run time.
 
-Deliberately allocation-free, on a 1-rank gloo mesh: the allocation half is
+Deliberately allocation-free, on a 1-rank backend mesh: the allocation half is
 ``test_symm_bind.py``'s job, and keeping it out of here is what lets these run
 anywhere.
 """
@@ -34,7 +34,9 @@ import pytest
 import torch
 import torch.fx as fx
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+from magi_compiler.utils.device import is_gpu_available
+
+requires_cuda = pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 
 _ALL_GATHER_OP = torch.ops._c10d_functional.all_gather_into_tensor.default
 _WAIT_TENSOR_OP = torch.ops._c10d_functional.wait_tensor.default
@@ -53,7 +55,11 @@ def mesh_1rank():
     created = False
     torch.cuda.set_device(0)
     if not dist.is_initialized():
-        dist.init_process_group("gloo")
+        # Gloo cannot operate on accelerator tensors. torchada translates the
+        # NCCL request to MCCL on MUSA, so use the device backend whenever a
+        # CUDA-like accelerator is available.
+        backend = "nccl" if is_gpu_available() else "gloo"
+        dist.init_process_group(backend)
         created = True
     from torch.distributed.device_mesh import init_device_mesh
 

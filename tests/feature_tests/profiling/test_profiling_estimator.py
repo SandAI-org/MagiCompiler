@@ -46,9 +46,10 @@ from magi_compiler.profiling.runtime_estimator import (
     _realize_arg,
     _static,
 )
+from magi_compiler.utils.device import is_cuda_alike_device, is_gpu_available
 from magi_compiler.utils.envs import TORCH_VERSION
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+requires_cuda = pytest.mark.skipif(not is_gpu_available(), reason="requires an accelerator")
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +71,7 @@ def test_realize_tensor_node_builds_matching_tensor():
     assert isinstance(out, torch.Tensor)
     assert out.shape == (4, 8)
     assert out.dtype == torch.bfloat16
-    assert out.device.type == "cuda"
+    assert is_cuda_alike_device(out.device)
 
 
 @requires_cuda
@@ -85,7 +86,7 @@ def test_realize_float8_tensor_does_not_raise():
     assert isinstance(out, torch.Tensor)
     assert out.shape == (4, 8)
     assert out.dtype == torch.float8_e4m3fn
-    assert out.device.type == "cuda"
+    assert is_cuda_alike_device(out.device)
     assert torch.isfinite(out.float()).all()
 
 
@@ -356,7 +357,8 @@ def pg_1rank():
     os.environ.setdefault("WORLD_SIZE", "1")
     created = False
     if not dist.is_initialized():
-        dist.init_process_group("gloo")
+        backend = "nccl" if is_gpu_available() else "gloo"
+        dist.init_process_group(backend)
         created = True
     torch.cuda.set_device(0)
     yield

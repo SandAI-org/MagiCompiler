@@ -172,8 +172,10 @@ def _unbindable(param: Any, min_shard_bytes: int) -> str | None:
     if int(param.shape[0]) % int(param.device_mesh.size(0)):
         return "Shard(0) does not divide evenly across the mesh"
 
-    if local.device.type != "cuda":
-        return f"shard lives on {local.device.type}, not cuda"
+    from magi_compiler.utils.device import is_cuda_alike_device
+
+    if not is_cuda_alike_device(local.device):
+        return f"shard lives on {local.device.type}, not a CUDA-like device"
     if not local.is_contiguous():
         return "shard is not contiguous"
     if local.numel() * local.element_size() < min_shard_bytes:

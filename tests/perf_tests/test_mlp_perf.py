@@ -28,7 +28,7 @@ from magi_compiler import magi_compile
 from magi_compiler.config import CompileMode
 from tests.model_definition import MLPConfig, RawMLP, RawNonModuleMLP
 from tests.perf_tests import cuda_benchmark, print_perf_comparison
-from tests.perf_tests.utils import assert_speedup
+from tests.perf_tests.utils import assert_speedup, is_gpu_available
 
 HIDDEN_SIZE = 2048
 INTERMEDIATE_SIZE = 8192
@@ -45,7 +45,7 @@ def _build_config():
 
 @pytest.fixture(scope="module")
 def mlp_device():
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device("cuda" if is_gpu_available() else "cpu")
 
 
 @pytest.fixture(scope="module")
@@ -68,7 +68,7 @@ def mlp_baselines(mlp_device, mlp_input):
 # ── Tests ──────────────────────────────────────────────────────────────
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_mlp_class_decoration(mlp_device, mlp_input, mlp_baselines):
     """MLP block: @magi_compile class decoration."""
     eager_result, torch_result = mlp_baselines
@@ -93,7 +93,7 @@ def test_mlp_class_decoration(mlp_device, mlp_input, mlp_baselines):
     assert_speedup(magi_vs_eager, eager_result, magi_result, "class", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_mlp_instance_decoration(mlp_device, mlp_input, mlp_baselines):
     """MLP block: magi_compile(instance) decoration."""
     eager_result, torch_result = mlp_baselines
@@ -115,7 +115,7 @@ def test_mlp_instance_decoration(mlp_device, mlp_input, mlp_baselines):
     assert_speedup(magi_vs_eager, eager_result, magi_result, "instance", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_mlp_instance_torch_compile_mode(mlp_device, mlp_input, mlp_baselines):
     """MLP block: magi_compile(instance, mode=TORCH_COMPILE)."""
     eager_result, torch_result = mlp_baselines
@@ -141,7 +141,7 @@ def test_mlp_instance_torch_compile_mode(mlp_device, mlp_input, mlp_baselines):
     assert_speedup(magi_vs_eager, eager_result, magi_result, "instance_tc", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_mlp_function_decoration(mlp_device, mlp_input, mlp_baselines):
     """MLP block: @magi_compile function-level entry."""
     eager_result, torch_result = mlp_baselines
@@ -166,7 +166,7 @@ def test_mlp_function_decoration(mlp_device, mlp_input, mlp_baselines):
     assert_speedup(magi_vs_eager, eager_result, magi_result, "function", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_mlp_method_decoration(mlp_device, mlp_input, mlp_baselines):
     """MLP block: magi_compile(model.forward) method decoration."""
     eager_result, torch_result = mlp_baselines
@@ -188,7 +188,7 @@ def test_mlp_method_decoration(mlp_device, mlp_input, mlp_baselines):
     assert_speedup(magi_vs_eager, eager_result, magi_result, "method", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_non_module_mlp_class_decoration_speedup(mlp_device, mlp_input):
     base = RawNonModuleMLP(HIDDEN_SIZE, INTERMEDIATE_SIZE, mlp_device)
 
@@ -216,7 +216,7 @@ def test_non_module_mlp_class_decoration_speedup(mlp_device, mlp_input):
     assert_speedup(speedup, eager_result, compiled_result, "non_module_class", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_non_module_mlp_instance_decoration_speedup(mlp_device, mlp_input):
     base = RawNonModuleMLP(HIDDEN_SIZE, INTERMEDIATE_SIZE, mlp_device)
 
@@ -240,7 +240,7 @@ def test_non_module_mlp_instance_decoration_speedup(mlp_device, mlp_input):
     assert_speedup(speedup, eager_result, compiled_result, "non_module_instance", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_non_module_mlp_method_decoration_speedup(mlp_device, mlp_input):
     base = RawNonModuleMLP(HIDDEN_SIZE, INTERMEDIATE_SIZE, mlp_device)
 
@@ -264,7 +264,7 @@ def test_non_module_mlp_method_decoration_speedup(mlp_device, mlp_input):
     assert_speedup(speedup, eager_result, compiled_result, "non_module_method", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_non_module_mlp_eager_vs_module_eager_speed(mlp_device, mlp_input):
     config = _build_config()
     module_eager = RawMLP(config).to(mlp_device).eval()

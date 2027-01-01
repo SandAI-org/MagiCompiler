@@ -33,7 +33,7 @@ from magi_compiler import magi_compile
 from magi_compiler.config import CompileMode
 from tests.model_definition import RawNonModuleNormResidualActivation, RMSNorm
 from tests.perf_tests import cuda_benchmark, print_perf_comparison
-from tests.perf_tests.utils import assert_magi_vs_torch, assert_speedup
+from tests.perf_tests.utils import assert_magi_vs_torch, assert_speedup, is_gpu_available
 
 HIDDEN_SIZE = 4096
 NUM_TOKENS = 16384
@@ -54,7 +54,7 @@ class NormResidualActivation(nn.Module):
 
 @pytest.fixture(scope="module")
 def nra_device():
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device("cuda" if is_gpu_available() else "cpu")
 
 
 @pytest.fixture(scope="module")
@@ -81,7 +81,7 @@ def nra_baselines(nra_device, nra_inputs):
 # ── Tests ──────────────────────────────────────────────────────────────
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_norm_residual_class_decoration(nra_device, nra_inputs, nra_baselines):
     """Norm+residual+SiLU: @magi_compile class decoration."""
     eager_result, torch_result = nra_baselines
@@ -107,7 +107,7 @@ def test_norm_residual_class_decoration(nra_device, nra_inputs, nra_baselines):
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "class")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_norm_residual_instance_decoration(nra_device, nra_inputs, nra_baselines):
     """Norm+residual+SiLU: magi_compile(instance) decoration."""
     eager_result, torch_result = nra_baselines
@@ -130,7 +130,7 @@ def test_norm_residual_instance_decoration(nra_device, nra_inputs, nra_baselines
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "instance")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_norm_residual_instance_torch_compile_mode(nra_device, nra_inputs, nra_baselines):
     """Norm+residual+SiLU: magi_compile(instance, mode=TORCH_COMPILE)."""
     eager_result, torch_result = nra_baselines
@@ -159,7 +159,7 @@ def test_norm_residual_instance_torch_compile_mode(nra_device, nra_inputs, nra_b
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "instance_tc")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_norm_residual_function_decoration(nra_device, nra_inputs, nra_baselines):
     """Norm+residual+SiLU: @magi_compile function-level entry."""
     eager_result, torch_result = nra_baselines
@@ -185,7 +185,7 @@ def test_norm_residual_function_decoration(nra_device, nra_inputs, nra_baselines
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "function")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_norm_residual_method_decoration(nra_device, nra_inputs, nra_baselines):
     """Norm+residual+SiLU: magi_compile(model.forward) method decoration."""
     eager_result, torch_result = nra_baselines
@@ -208,7 +208,7 @@ def test_norm_residual_method_decoration(nra_device, nra_inputs, nra_baselines):
     assert_magi_vs_torch(magi_vs_torch, torch_result, magi_result, "method")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_norm_residual_non_module_class_decoration_speedup(nra_device, nra_inputs):
     x, residual = nra_inputs
 
@@ -238,7 +238,7 @@ def test_norm_residual_non_module_class_decoration_speedup(nra_device, nra_input
     assert_speedup(speedup, eager_result, compiled_result, "norm_residual_non_module_class", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_norm_residual_non_module_instance_decoration_speedup(nra_device, nra_inputs):
     x, residual = nra_inputs
 
@@ -264,7 +264,7 @@ def test_norm_residual_non_module_instance_decoration_speedup(nra_device, nra_in
     assert_speedup(speedup, eager_result, compiled_result, "norm_residual_non_module_instance", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_norm_residual_non_module_method_decoration_speedup(nra_device, nra_inputs):
     x, residual = nra_inputs
 
@@ -290,7 +290,7 @@ def test_norm_residual_non_module_method_decoration_speedup(nra_device, nra_inpu
     assert_speedup(speedup, eager_result, compiled_result, "norm_residual_non_module_method", SPEEDUP_VS_EAGER_THRESHOLD)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA support")
+@pytest.mark.skipif(not is_gpu_available(), reason="requires a CUDA-like accelerator")
 def test_norm_residual_non_module_eager_vs_module_eager_speed(nra_device, nra_inputs):
     x, residual = nra_inputs
 

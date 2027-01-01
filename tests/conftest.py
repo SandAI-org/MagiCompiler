@@ -12,19 +12,55 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import shutil
 
 import pytest
 import torch
+
+
+def _is_musa_build() -> bool:
+    return bool(hasattr(torch.version, "musa") and torch.version.musa is not None)
+
+
+if _is_musa_build():
+    # torchada deliberately preserves torch.cuda.is_available() == False by
+    # default. Enable only the Dynamo gate. Generic CUDA skip markers are
+    # removed below for MUSA, while torch.cuda availability stays unambiguous
+    # for Inductor's benchmark-device selection.
+    os.environ.setdefault("TORCHADA_DYNAMO_TENSOR_IS_CUDA", "1")
+    import torchada  # noqa: F401
 
 from magi_compiler.config import get_compile_config
 
 from .model_definition import MLPConfig, RMSNormConfig
 
 
+def _generic_gpu_skip(mark: pytest.Mark) -> bool:
+    if mark.name != "skipif" or not mark.args or mark.args[0] is not True:
+        return False
+    reason = str(mark.kwargs.get("reason", "")).lower()
+    if "cuda" not in reason:
+        return False
+    return not any(token in reason for token in (">=2", "two ", "2 gpu", "sm80", "sm90", "hopper"))
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:  # noqa: ARG001
+    """Run generic CUDA tests on MUSA while retaining hardware-specific skips."""
+    if not (_is_musa_build() and torch.musa.is_available()):
+        return
+    for item in items:
+        node: pytest.Node | None = item
+        while node is not None:
+            node.own_markers = [mark for mark in node.own_markers if not _generic_gpu_skip(mark)]
+            node = node.parent
+
+
 @pytest.fixture(scope="function")
 def device():
     """Device fixture"""
+    if _is_musa_build():
+        return torch.device("musa")
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
